@@ -1,0 +1,668 @@
+namespace cbrx.mcp
+
+priv const TEST_GAME_ROOT: str = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2"
+
+priv fn make_test_state(project_root: str) -> ServerState {
+    ServerState.new(project_root, [TEST_GAME_ROOT])
+}
+
+priv fn feed_and_dispatch(
+    mut state: ServerState,
+    mut session: mcp.Session,
+    msg: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    if session.feed(msg) is .Some(ev) {
+        handle_event(mut state, mut session, move ev)
+    }
+    let out_frames = session.take_outbound()
+    let texts: Vec<str> = Vec.with_capacity(out_frames.len())
+    for frame in move out_frames {
+        texts.push(frame.bytes.into_str_lossy())
+    }
+    texts
+}
+
+priv fn init_handshake(
+    mut state: ServerState,
+    mut session: mcp.Session,
+) -> std.json.Value needs { std.sys.Fs } fails { std.json.Bad } {
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"cbrx-test-client","version":"1.0.0"}}}"#
+    let init_replies = feed_and_dispatch(mut state, mut session, init_req)
+    assert init_replies.len() == 1
+    let init_val = std.json.Value.parse(init_replies[0])?
+
+    let initialized_note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    let note_replies = feed_and_dispatch(mut state, mut session, initialized_note)
+    assert note_replies.is_empty()
+    init_val
+}
+
+priv fn call_tool_rpc(
+    mut state: ServerState,
+    mut session: mcp.Session,
+    rpc_id: i64,
+    tool_name: str,
+    args_json: str,
+) -> std.json.Value needs { std.sys.Fs } fails { std.json.Bad } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id},\"method\":\"tools/call\",\"params\":{\"name\":\"${tool_name}\",\"arguments\":${args_json}}}"
+    let replies = feed_and_dispatch(mut state, mut session, req)
+    assert replies.len() == 1
+    std.json.Value.parse(replies[0])?
+}
+
+priv fn result_is_error(resp: std.json.Value) -> bool {
+    if resp.get_view("result") is .Some(res) {
+        if res.get_view("isError") is .Some(flag) {
+            return flag.as_bool() ?? false
+        }
+    }
+    false
+}
+
+priv fn result_first_text(resp: std.json.Value) -> str {
+    if resp.get_view("result") is .Some(res) {
+        if res.get_view("content") is .Some(content) {
+            if content.at_view(0) is .Some(block) {
+                if block.get_view("text") is .Some(t) {
+                    return t.as_str() ?? ""
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn result_second_image(resp: std.json.Value) -> (str, str) {
+    if resp.get_view("result") is .Some(res) {
+        if res.get_view("content") is .Some(content) {
+            if content.at_view(1) is .Some(block) {
+                let mime = if block.get_view("mimeType") is .Some(m) {
+                    m.as_str() ?? ""
+                } else {
+                    ""
+                }
+                let data = if block.get_view("data") is .Some(d) {
+                    d.as_str() ?? ""
+                } else {
+                    ""
+                }
+                return (mime, data)
+            }
+        }
+    }
+    ("", "")
+}
+
+test "mcp handshake tools resources and prompts catalog" {
+    provide { std.sys.MemFs } {
+        let state = make_test_state("E:\\04_Projects\\CustomRooms\\mcp_test")
+        let session = create_session()?
+
+        // 1. Handshake (initialize + notifications/initialized).
+        let init_val = init_handshake(mut state, mut session)?
+        assert init_val.get_view("error").is_none()
+        let .Some(init_res) = init_val.get_view("result") else { assert false; return }
+        let .Some(sinfo) = init_res.get_view("serverInfo") else { assert false; return }
+        let .Some(name_val) = sinfo.get_view("name") else { assert false; return }
+        assert (name_val.as_str() ?? "") == "cbrx-mcp"
+
+        // 2. tools/list verifies all 20 tools are registered.
+        let tools_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        )
+        assert tools_replies.len() == 1
+        let tools_val = std.json.Value.parse(tools_replies[0])?
+        let .Some(tools_res) = tools_val.get_view("result") else { assert false; return }
+        let .Some(tools_arr) = tools_res.get_view("tools") else {
+            assert false
+            return
+        }
+        assert tools_arr.len() == 20
+
+        let expected_tools: [str; 20] = [
+            "room_new",
+            "room_load",
+            "room_save",
+            "room_summary",
+            "room_inspect_objects",
+            "apply_batch",
+            "build_room_shell",
+            "place_relative",
+            "apply_lighting_preset",
+            "undo",
+            "redo",
+            "checkpoint_create",
+            "checkpoint_restore",
+            "checkpoint_list",
+            "render_views",
+            "render_diff",
+            "run_audit",
+            "probe_spatial",
+            "export_cb2",
+            "kb_search",
+        ]
+        for want in expected_tools {
+            let found = false
+            for i in 0u64..tools_arr.len() {
+                if tools_arr.at_view(i) is .Some(t) {
+                    if t.get_view("name") is .Some(n) && (n.as_str() ?? "") == want {
+                        found = true
+                        break
+                    }
+                }
+            }
+            assert found
+        }
+
+        // 3. resources/list verifies 4 active room resources + 5 KB articles = 9 total.
+        let res_list_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}"#,
+        )
+        assert res_list_replies.len() == 1
+        let res_list_val = std.json.Value.parse(res_list_replies[0])?
+        let .Some(res_res) = res_list_val.get_view("result") else { assert false; return }
+        let .Some(res_arr) = res_res.get_view("resources") else {
+            assert false
+            return
+        }
+        assert res_arr.len() == 9
+
+        // 4. resources/read docs://cb2/architecture.
+        let arch_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"docs://cb2/architecture"}}"#,
+        )
+        assert arch_replies.len() == 1
+        let arch_val = std.json.Value.parse(arch_replies[0])?
+        let .Some(arch_res) = arch_val.get_view("result") else { assert false; return }
+        let .Some(arch_contents) = arch_res.get_view("contents") else { assert false; return }
+        let .Some(arch_c0) = arch_contents.at_view(0) else {
+            assert false
+            return
+        }
+        let .Some(arch_t) = arch_c0.get_view("text") else { assert false; return }
+        let arch_text = arch_t.as_str() ?? ""
+        assert arch_text.contains("2048")
+        assert arch_text.contains("ROOM_SCALE")
+
+        // 5. resources/read room://active/summary, scene-graph, entities, audit.
+        let sum_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"room://active/summary"}}"#,
+        )
+        assert sum_replies.len() == 1
+        let sum_val = std.json.Value.parse(sum_replies[0])?
+        let .Some(sum_res) = sum_val.get_view("result") else { assert false; return }
+        let .Some(sum_contents) = sum_res.get_view("contents") else { assert false; return }
+        let .Some(sum_c0) = sum_contents.at_view(0) else {
+            assert false
+            return
+        }
+        let .Some(sum_t) = sum_c0.get_view("text") else { assert false; return }
+        let sum_text = sum_t.as_str() ?? ""
+        let sum_payload = std.json.decode<RoomSummaryPayload>(sum_text)?
+        assert sum_payload.session.room_name == "custom_lcz_hallway"
+        assert sum_payload.audit.ready_for_cb2
+
+        let sg_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"room://active/scene-graph"}}"#,
+        )
+        assert sg_replies.len() == 1
+        assert sg_replies[0].contains("floor_main") || sg_replies[0].contains("brushes")
+
+        let ent_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"room://active/entities"}}"#,
+        )
+        assert ent_replies.len() == 1
+        assert ent_replies[0].contains("anchors")
+
+        let aud_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"room://active/audit"}}"#,
+        )
+        assert aud_replies.len() == 1
+        assert aud_replies[0].contains("ready_for_cb2")
+
+        // 6. prompts/list + prompts/get.
+        let pr_list_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":9,"method":"prompts/list","params":{}}"#,
+        )
+        assert pr_list_replies.len() == 1
+        let pr_list_val = std.json.Value.parse(pr_list_replies[0])?
+        let .Some(pr_res) = pr_list_val.get_view("result") else { assert false; return }
+        let .Some(pr_arr) = pr_res.get_view("prompts") else {
+            assert false
+            return
+        }
+        assert pr_arr.len() == 4
+
+        let pr_get_replies = feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":10,"method":"prompts/get","params":{"name":"design_cb2_room","arguments":{"zone":"hcz","shape":"2C","theme":"cooling pipe corner"}}}"#,
+        )
+        assert pr_get_replies.len() == 1
+        let pr_get_val = std.json.Value.parse(pr_get_replies[0])?
+        let .Some(pr_get_res) = pr_get_val.get_view("result") else { assert false; return }
+        let .Some(pr_msgs) = pr_get_res.get_view("messages") else { assert false; return }
+        let .Some(msg0) = pr_msgs.at_view(0) else {
+            assert false
+            return
+        }
+        let .Some(msg0_content) = msg0.get_view("content") else { assert false; return }
+        let .Some(msg0_text) = msg0_content.get_view("text") else { assert false; return }
+        let pr_text = msg0_text.as_str() ?? ""
+        assert pr_text.contains("hcz")
+        assert pr_text.contains("2C")
+        assert pr_text.contains("cooling pipe corner")
+    }
+}
+
+test "end to end ai room creation audit render diff spatial and export" {
+    provide { std.sys.MemFs } {
+        let tmp_dir = "/cbrx_mcp_e2e"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+
+        let state = make_test_state(tmp_dir)
+        let session = create_session()?
+        let _ = init_handshake(mut state, mut session)?
+
+        // 1. Create a fresh HCZ Corner ("2C") room with canonical shell.
+        let new_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            10,
+            "room_new",
+            r#"{"name":"custom_hcz_corner","zone":"hcz","shape":"2C","build_shell":true,"wall_thickness":32.0,"corridor_half_width":256.0}"#,
+        )?
+        assert !result_is_error(new_resp)
+        let new_summary = std.json.decode<RoomSummaryPayload>(result_first_text(new_resp))?
+        assert new_summary.session.room_name == "custom_hcz_corner"
+        assert new_summary.session.zone == .Hcz
+        assert new_summary.session.shape == .Corner
+
+        // 2. Save checkpoint "v1" before architectural detailing.
+        let cp_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            11,
+            "checkpoint_create",
+            r#"{"name":"v1"}"#,
+        )?
+        assert !result_is_error(cp_resp)
+        assert result_first_text(cp_resp).contains("v1")
+
+        // 3. Apply atomic batch: pipes, wall trim, prop, tube light, ambient sound, with audit.
+        let batch_cmds: Vec<cbrx.commands.Command> = [
+            .AddPipeRun {
+                name: "coolant_pipe_west",
+                start: cbrx.math.Vec3.new(-210.0, 300.0, -700.0),
+                end: cbrx.math.Vec3.new(-210.0, 300.0, 120.0),
+                radius: 14.0,
+                tex: "metal_darker.jpg",
+            },
+            .AddWallTrim {
+                name: "south_baseboard_trim",
+                min_x: -248.0,
+                max_x: -224.0,
+                min_z: -720.0,
+                max_z: 180.0,
+                y_bottom: 0.0,
+                height: 24.0,
+                depth: 12.0,
+                tex: "metal_darker.jpg",
+            },
+            .AddEntity {
+                name: "hcz_cabinet",
+                group: "props",
+                pos: cbrx.math.Vec3.new(-196.0, 0.0, 160.0),
+                kind: .PropMesh(cbrx.schema.PropMeshData {
+                    model_name: "cabinet_a",
+                    has_collision: true,
+                }),
+            },
+            .AddEntity {
+                name: "hcz_tube_accent",
+                group: "lighting",
+                pos: cbrx.math.Vec3.new(260.0, 340.0, 0.0),
+                kind: .Light(cbrx.schema.PointLightData {
+                    range: 560.0,
+                    color: cbrx.math.ColorRgb.new(255.0, 196.0, 145.0),
+                    intensity: 0.65,
+                    tube_length: 0.4,
+                    scattering: 0.75,
+                }),
+            },
+            .AddEntity {
+                name: "hcz_ambience_drone",
+                group: "audio",
+                pos: cbrx.math.Vec3.new(0.0, 128.0, 0.0),
+                kind: .SoundEmitter(cbrx.schema.SoundEmitterData {
+                    sound_id: 1,
+                    range: 3.0,
+                }),
+            },
+        ]
+        let batch_args = ApplyBatchArgs {
+            label: "hcz_corner_detail_pass",
+            commands: batch_cmds,
+            include_audit: true,
+            include_render: false,
+            tile_w: 120,
+            tile_h: 90,
+        }
+        let batch_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            12,
+            "apply_batch",
+            std.json.encode(batch_args),
+        )?
+        assert !result_is_error(batch_resp)
+        let batch_payload = std.json.decode<BatchResultPayload>(result_first_text(batch_resp))?
+        assert batch_payload.outcome.created_ids.len() >= 5
+        assert batch_payload.audit.is_some()
+
+        // 4. Run full CB2 audit and verify ready_for_cb2 == true.
+        let audit_resp = call_tool_rpc(mut state, mut session, 13, "run_audit", "{}")?
+        assert !result_is_error(audit_resp)
+        let report = std.json.decode<cbrx.audit.AuditReport>(result_first_text(audit_resp))?
+        assert report.ready_for_cb2
+        assert report.error_count == 0
+
+        // 5. Render contact sheet via render_views and verify real PNG base64 image block.
+        let render_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            14,
+            "render_views",
+            r#"{"mode":"contact_sheet","pass":"lit","width":80,"height":60}"#,
+        )?
+        assert !result_is_error(render_resp)
+        let render_meta = std.json.decode<RenderViewsMeta>(result_first_text(render_resp))?
+        assert render_meta.image_width == 240
+        assert render_meta.image_height == 120
+        assert render_meta.png_bytes > 100
+        let (img_mime, img_b64) = result_second_image(render_resp)
+        assert img_mime == "image/png"
+        assert !img_b64.is_empty()
+        let decoded_png = std.enc.base64_decode_vec(img_b64, .Standard)?
+        assert decoded_png.len() >= 8
+        // PNG magic signature: 89 50 4E 47 0D 0A 1A 0A
+        assert decoded_png[0] == 137u8 && decoded_png[1] == 80u8 && decoded_png[2] == 78u8 && decoded_png[3] == 71u8
+
+        // 6. Render visual diff against checkpoint "v1" and verify non-zero changed pixels + PNG.
+        let diff_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            15,
+            "render_diff",
+            r#"{"checkpoint_name":"v1","tile_w":80,"tile_h":60,"tolerance":4}"#,
+        )?
+        assert !result_is_error(diff_resp)
+        let diff_meta = std.json.decode<RenderDiffMeta>(result_first_text(diff_resp))?
+        assert diff_meta.checkpoint_name == "v1"
+        assert diff_meta.diff.mismatched_pixels > 0
+        assert diff_meta.diff.changed_ratio > 0.0
+        let (diff_mime, diff_b64) = result_second_image(diff_resp)
+        assert diff_mime == "image/png"
+        assert !diff_b64.is_empty()
+
+        // 7. Probe spatial queries (floor height & downward raycast).
+        let floor_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            16,
+            "probe_spatial",
+            r#"{"op":"floor","origin":{"x":0.0,"y":128.0,"z":0.0},"max_dist":512.0}"#,
+        )?
+        assert !result_is_error(floor_resp)
+        let floor_res = std.json.decode<SpatialProbePayload>(result_first_text(floor_resp))?
+        assert floor_res.hit
+        assert floor_res.height_y is .Some(fy) && std.f64.abs(fy) < 1.0
+
+        let ray_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            17,
+            "probe_spatial",
+            r#"{"op":"raycast","origin":{"x":0.0,"y":128.0,"z":0.0},"dir":{"x":0.0,"y":-1.0,"z":0.0},"max_dist":512.0}"#,
+        )?
+        assert !result_is_error(ray_resp)
+        let ray_res = std.json.decode<SpatialProbePayload>(result_first_text(ray_resp))?
+        assert ray_res.hit
+        assert ray_res.ray_hit is .Some(rh) && std.f64.abs(rh.distance - 128.0) < 1.0
+
+        // 8. Export CB2 RoomMesh2.1 (.rmesh), Wavefront (.obj), AngelScript (.as), and merged rooms.ini into MemFs.
+        let rmesh_out = std.path.join(tmp_dir, "custom_hcz_corner.rmesh")
+        let obj_out = std.path.join(tmp_dir, "custom_hcz_corner.obj")
+        let as_out = std.path.join(tmp_dir, "room_custom_hcz_corner.as")
+        let stock_ini = std.path.join(tmp_dir, "stock_rooms.ini")
+        let merged_ini = std.path.join(tmp_dir, "merged_rooms.ini")
+        std.sys.write_text(stock_ini, "[room ambience]\nAmbience0 = rumble.ogg\n")?
+
+        let export_args = ExportCb2Args {
+            out_rmesh_path: rmesh_out.clone(),
+            out_obj_path: .Some(obj_out.clone()),
+            out_as_path: .Some(as_out.clone()),
+            stock_rooms_ini_path: .Some(stock_ini),
+            out_rooms_ini_path: .Some(merged_ini.clone()),
+            base_url: "http://127.0.0.1:8080/addons",
+        }
+        let exp_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            18,
+            "export_cb2",
+            std.json.encode(export_args),
+        )?
+        assert !result_is_error(exp_resp)
+        let exp_payload = std.json.decode<ExportCb2Payload>(result_first_text(exp_resp))?
+        assert exp_payload.rmesh_bytes > 0
+        assert exp_payload.visual_surface_count > 0
+        assert exp_payload.collision_surface_count == 1
+        assert exp_payload.addons_jsonc_snippet.contains("custom_hcz_corner")
+
+        assert std.sys.Fs.exists(rmesh_out)?
+        assert std.sys.Fs.exists(obj_out)?
+        assert std.sys.Fs.exists(as_out)?
+        assert std.sys.Fs.exists(merged_ini)?
+
+        // Verify exported .rmesh decodes cleanly via cbrx.formats.decode_rmesh!
+        let rmesh_bytes = std.sys.Fs.read(rmesh_out)?
+        let decoded_room = cbrx.formats.decode_rmesh(rmesh_bytes)?
+        assert decoded_room.target == .RoomMesh21
+        assert !decoded_room.raw_surfaces.is_empty()
+        assert !decoded_room.entities.is_empty()
+
+        let obj_text = std.sys.Fs.read_text(obj_out)?
+        assert obj_text.contains("v ")
+        assert obj_text.contains("f ")
+
+        let as_text = std.sys.Fs.read_text(as_out)?
+        assert as_text.contains("namespace Room_custom_hcz_corner")
+
+        let ini_text = std.sys.Fs.read_text(merged_ini)?
+        assert ini_text.contains("[room ambience]")
+        assert ini_text.contains("[custom_hcz_corner]")
+
+        // 9. Verify room_save + room_load round-trip (both .cbrx.json and .rmesh).
+        let json_out = std.path.join(tmp_dir, "custom_hcz_corner.cbrx.json")
+        let save_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            19,
+            "room_save",
+            std.json.encode(PathArg { path: json_out.clone() }),
+        )?
+        assert !result_is_error(save_resp)
+        assert std.sys.Fs.exists(json_out)?
+
+        let load_rmesh_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            20,
+            "room_load",
+            std.json.encode(PathArg { path: rmesh_out }),
+        )?
+        assert !result_is_error(load_rmesh_resp)
+        assert result_first_text(load_rmesh_resp).contains("\"format\":\"rmesh\"")
+
+        let load_json_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            21,
+            "room_load",
+            std.json.encode(PathArg { path: json_out }),
+        )?
+        assert !result_is_error(load_json_resp)
+        assert result_first_text(load_json_resp).contains("\"format\":\"cbrx.json\"")
+    }
+}
+
+test "safety rails reject writes inside readonly stock game roots" {
+    provide { std.sys.MemFs } {
+        let state = make_test_state("E:\\04_Projects\\CustomRooms\\safe_mod")
+        let session = create_session()?
+        let _ = init_handshake(mut state, mut session)?
+
+        let evil_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2\\GFX\\Map\\evil.rmesh"
+
+        // 1. room_save into protected stock game root MUST be rejected.
+        let save_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            30,
+            "room_save",
+            std.json.encode(PathArg { path: evil_path.clone() }),
+        )?
+        assert result_is_error(save_resp)
+        assert result_first_text(save_resp).contains("protected")
+
+        // 2. export_cb2 into protected stock game root MUST be rejected.
+        let exp_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            31,
+            "export_cb2",
+            std.json.encode(ExportCb2Args { out_rmesh_path: evil_path.clone() }),
+        )?
+        assert result_is_error(exp_resp)
+        assert result_first_text(exp_resp).contains("protected")
+
+        // 3. render_views save_png_path into protected game root MUST also be rejected.
+        let ren_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            32,
+            "render_views",
+            std.json.encode(RenderViewsArgs {
+                mode: "camera",
+                pass: "lit",
+                width: 64,
+                height: 48,
+                save_png_path: .Some(evil_path),
+            }),
+        )?
+        assert result_is_error(ren_resp)
+        assert result_first_text(ren_resp).contains("protected")
+    }
+}
+
+test "helper tools inspect place_relative lighting undo redo checkpoints and kb_search" {
+    provide { std.sys.MemFs } {
+        let state = make_test_state("E:\\04_Projects\\CustomRooms\\helper_test")
+        let session = create_session()?
+        let _ = init_handshake(mut state, mut session)?
+
+        // Inspect anchors to verify shell created center_floor.
+        let insp_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            40,
+            "room_inspect_objects",
+            r#"{"scope":"anchors","id":"center_floor"}"#,
+        )?
+        assert !result_is_error(insp_resp)
+        assert result_first_text(insp_resp).contains("center_floor")
+
+        // Place relative to center_floor.
+        let place_args = PlaceRelativeArgs {
+            anchor_name: "center_floor",
+            offset: cbrx.math.Vec3.new(64.0, 0.0, 0.0),
+            name: "rel_crate",
+            group: "props",
+            kind: .PropMesh(cbrx.schema.PropMeshData { model_name: "crate1" }),
+        }
+        let place_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            41,
+            "place_relative",
+            std.json.encode(place_args),
+        )?
+        assert !result_is_error(place_resp)
+        let after_place_ents = state.session.doc.entities.len()
+
+        // Undo & Redo.
+        let undo_resp = call_tool_rpc(mut state, mut session, 42, "undo", "{}")?
+        assert !result_is_error(undo_resp)
+        assert state.session.doc.entities.len() == after_place_ents - 1
+
+        let redo_resp = call_tool_rpc(mut state, mut session, 43, "redo", "{}")?
+        assert !result_is_error(redo_resp)
+        assert state.session.doc.entities.len() == after_place_ents
+
+        // Lighting preset + checkpoint restore + checkpoint list.
+        let _ = call_tool_rpc(mut state, mut session, 44, "checkpoint_create", r#"{"name":"pre_red"}"#)?
+        let light_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            45,
+            "apply_lighting_preset",
+            r#"{"preset":"hcz_emergency_red"}"#,
+        )?
+        assert !result_is_error(light_resp)
+
+        let list_resp = call_tool_rpc(mut state, mut session, 46, "checkpoint_list", "{}")?
+        assert !result_is_error(list_resp)
+        assert result_first_text(list_resp).contains("pre_red")
+
+        let rest_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            47,
+            "checkpoint_restore",
+            r#"{"name":"pre_red"}"#,
+        )?
+        assert !result_is_error(rest_resp)
+
+        // kb_search query returns matching articles + reference tables.
+        let kb_resp = call_tool_rpc(
+            mut state,
+            mut session,
+            48,
+            "kb_search",
+            r#"{"query":"ormmap"}"#,
+        )?
+        assert !result_is_error(kb_resp)
+        let kb_payload = std.json.decode<KbSearchPayload>(result_first_text(kb_resp))?
+        assert !kb_payload.articles.is_empty()
+        assert kb_payload.ambience_table.len() == 12
+        assert !kb_payload.keycard_table.is_empty()
+        assert kb_payload.commonness_table.len() == 15
+    }
+}

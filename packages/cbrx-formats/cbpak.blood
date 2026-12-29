@@ -1,0 +1,186 @@
+namespace cbrx.formats
+
+pub const CBPAK_MAGIC: i32 = 26534
+pub const CBPAK_MAX_FILE_BYTES: u64 = 268_435_456
+pub const CBPAK_MAX_PACK_BYTES: u64 = 1_431_655_765
+
+/// Single file entry stored in a CB2 `.cbpak` archive.
+@derive(Show)
+pub struct CbpakEntry {
+    pub path: str
+    pub md5_hex: str
+    pub data: Vec<u8>
+}
+
+/// Computes lowercase 32-character hexadecimal MD5 digest of `data`.
+pub fn md5_hex(data: [u8]) -> str {
+    let digest = std.crypto.md5(data)
+    std.enc.hex_str(digest)
+}
+
+priv fn cbpak_leaf_name(path: str) -> str {
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            last_sep = i + 1
+            found = true
+        }
+    }
+    if found { path[last_sep..path.len()].clone() } else { path.clone() }
+}
+
+priv fn cbpak_normalize_path(path: str) -> str {
+    let slash = path.replace("\\", "/")
+    let start: u64 = 0
+    while start < slash.len() && slash.byte(start) == '/' {
+        start += 1
+    }
+    let lower = std.text.ascii_lower_str(slash)
+    lower[start..lower.len()].clone()
+}
+
+/// Returns true if `path` has a blocked extension matching `CB2Toolkit`'s `CbpakService._blockedExtensions`
+/// (44 executable/script/office extensions plus `.cbpak`).
+pub fn is_blocked_cbpak_ext(path: str) -> bool {
+    let leaf = cbpak_leaf_name(path)
+    let dot_pos: u64 = 0
+    let found = false
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == '.' {
+            dot_pos = i
+            found = true
+        }
+    }
+    if !found || dot_pos + 1 >= leaf.len() {
+        return false
+    }
+    let raw_ext = leaf[dot_pos + 1..leaf.len()].clone()
+    let ext = std.text.ascii_lower_str(raw_ext)
+    ext == "cbpak"
+        || ext == "exe" || ext == "dll" || ext == "vbs" || ext == "vbe"
+        || ext == "wsf" || ext == "ws" || ext == "bat" || ext == "cmd"
+        || ext == "chm" || ext == "com" || ext == "out" || ext == "paf"
+        || ext == "pex" || ext == "ps1" || ext == "run" || ext == "prg"
+        || ext == "pif" || ext == "rtf" || ext == "pdf" || ext == "msc"
+        || ext == "msp" || ext == "jar" || ext == "js" || ext == "jse"
+        || ext == "scf" || ext == "lnk" || ext == "inf" || ext == "reg"
+        || ext == "doc" || ext == "xls" || ext == "ppt" || ext == "docm"
+        || ext == "dotm" || ext == "xlsm" || ext == "xltm" || ext == "xlam"
+        || ext == "pptm" || ext == "potm" || ext == "ppam" || ext == "ppsm"
+        || ext == "sldm" || ext == "wsc" || ext == "wsh" || ext == "vb"
+}
+
+/// Decodes a CB2 `.cbpak` binary archive into its constituent entries.
+pub fn decode_cbpak(bytes: [u8]) -> Vec<CbpakEntry> fails { FormatError } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.i32_le() else {
+        fail FormatError { message: "Unexpected EOF reading cbpak magic" }
+    }
+    if magic != CBPAK_MAGIC {
+        fail FormatError { message: "Invalid cbpak magic ${magic} (expected ${CBPAK_MAGIC})" }
+    }
+
+    let entries: Vec<CbpakEntry> = []
+    while r.remaining() > 0 {
+        let .Some(flag) = r.i32_le() else {
+            fail FormatError { message: "Unexpected EOF reading cbpak entry flag at offset ${r.pos()}" }
+        }
+        if flag == 0 {
+            break
+        }
+        if flag != 1 {
+            fail FormatError { message: "Invalid cbpak continuation flag ${flag} at offset ${r.pos()}" }
+        }
+
+        let line_buf = std.bytes.Bytes.new()
+        let saw_nl = false
+        while r.remaining() > 0 {
+            let .Some(b) = r.u8() else { break }
+            if b == '\n' {
+                saw_nl = true
+                break
+            }
+            if b != '\r' {
+                line_buf.push_byte(b)
+            }
+        }
+        if !saw_nl {
+            fail FormatError { message: "Unterminated cbpak metadata line at offset ${r.pos()}" }
+        }
+        let line = std.text.from_utf8_lossy(line_buf)
+
+        let path = line.clone()
+        let hash = ""
+        let sep_idx = line.find(":::") catch { NotFound => line.len() }
+        if sep_idx < line.len() {
+            path = line[0..sep_idx].clone()
+            hash = line[sep_idx + 3..line.len()].clone()
+        }
+
+        let .Some(raw_size) = r.i32_le() else {
+            fail FormatError { message: "Unexpected EOF reading cbpak size for '${path}'" }
+        }
+        let size = (raw_size.cast_unsigned() & 0x7FFF_FFFF).to_u64()
+        let .Some(payload) = r.take(size) else {
+            fail FormatError {
+                message: "Unexpected EOF reading ${size} bytes for cbpak entry '${path}'",
+            }
+        }
+
+        let data_buf = std.bytes.Bytes.with_capacity(size)
+        data_buf.push_bytes(payload)
+        entries.push(CbpakEntry {
+            path,
+            md5_hex: hash,
+            data: std.bytes.Bytes.into_vec(move data_buf),
+        })
+    }
+
+    entries
+}
+
+/// Encodes entries into a CB2 `.cbpak` binary archive.
+///
+/// Automatically filters `addons.jsonc`, blocked extensions (`is_blocked_cbpak_ext`), and files
+/// `>= CBPAK_MAX_FILE_BYTES`; normalizes paths to lowercase `/`-separated relative paths; and
+/// computes fresh lowercase MD5 hashes from each entry's raw bytes.
+pub fn encode_cbpak(entries: Vec<CbpakEntry>) -> Vec<u8> fails { FormatError } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_u32_le(CBPAK_MAGIC.cast_unsigned())
+
+    for entry in entries {
+        let norm_path = cbpak_normalize_path(entry.path)
+        if norm_path.is_empty() {
+            continue
+        }
+        let leaf = cbpak_leaf_name(norm_path)
+        if leaf == "addons.jsonc" {
+            continue
+        }
+        if is_blocked_cbpak_ext(norm_path) {
+            continue
+        }
+        if entry.data.len() >= CBPAK_MAX_FILE_BYTES {
+            continue
+        }
+
+        let hash = md5_hex(entry.data)
+        let meta = "${norm_path}:::${hash}\r\n"
+        let needed = 4 + meta.len() + 4 + entry.data.len() + 4
+        if out.len() + needed > CBPAK_MAX_PACK_BYTES {
+            fail FormatError {
+                message: "CBPAK archive exceeds CBPAK_MAX_PACK_BYTES (${CBPAK_MAX_PACK_BYTES} bytes)",
+            }
+        }
+
+        out.push_u32_le(1)
+        out.push_str(meta)
+        out.push_u32_le(entry.data.len().to_u32())
+        out.push_bytes(entry.data)
+    }
+
+    out.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}

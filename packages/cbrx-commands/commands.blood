@@ -1,0 +1,2034 @@
+namespace cbrx.commands
+
+/// Structured error returned when a command or transaction operation cannot be applied.
+@derive(Show, std.Json)
+pub struct CommandError {
+    pub code: str
+    pub message: str
+}
+
+/// Summary of document IDs created, modified, and deleted by a command or batch.
+@derive(Show, std.Json)
+pub struct CommandOutcome {
+    pub created_ids: Vec<str> = []
+    pub modified_ids: Vec<str> = []
+    pub deleted_ids: Vec<str> = []
+    pub summary: str = ""
+}
+
+/// Single-source-of-truth command set shared by GUI, CLI, MCP, and AI workflows.
+@derive(Show, std.Json)
+pub enum Command {
+    BuildRoomShell {
+        wall_thickness: f64 = 32.0
+        corridor_half_width: f64 = 256.0
+        clear_existing: bool = true
+    }
+    SetRoomMeta {
+        meta: cbrx.schema.RoomIniMeta
+        ceiling_height: f64
+    }
+    AddBox {
+        name: str
+        group: str = "architecture"
+        min: cbrx.math.Vec3
+        max: cbrx.math.Vec3
+        wall_tex: str
+        floor_tex: str
+        ceil_tex: str
+        solid_collision: bool = true
+    }
+    AddCylinder {
+        name: str
+        group: str = "architecture"
+        center: cbrx.math.Vec3
+        radius: f64
+        height: f64
+        sides: u64 = 12
+        tex: str
+    }
+    AddWedge {
+        name: str
+        group: str = "architecture"
+        min: cbrx.math.Vec3
+        max: cbrx.math.Vec3
+        slope_axis: str = "+x"
+        tex: str
+    }
+    AddStairs {
+        name: str
+        group: str = "architecture"
+        min: cbrx.math.Vec3
+        max: cbrx.math.Vec3
+        steps: u64 = 8
+        dir: str = "+z"
+        tex: str
+    }
+    AddArch {
+        name: str
+        group: str = "architecture"
+        center: cbrx.math.Vec3
+        outer_r: f64
+        inner_r: f64
+        depth: f64
+        segments: u64 = 8
+        tex: str
+    }
+    AddPipeRun {
+        name: str
+        start: cbrx.math.Vec3
+        end: cbrx.math.Vec3
+        radius: f64 = 12.0
+        tex: str = "metal_darker.jpg"
+    }
+    AddWallTrim {
+        name: str
+        min_x: f64
+        max_x: f64
+        min_z: f64
+        max_z: f64
+        y_bottom: f64
+        height: f64 = 24.0
+        depth: f64 = 8.0
+        tex: str = "metal_darker.jpg"
+    }
+    CarveOpening {
+        target_brush_id: str
+        hole: cbrx.math.Aabb
+    }
+    ClipBrush {
+        target_brush_id: str
+        plane: cbrx.math.Plane
+        keep: str = "front"
+    }
+    TranslateObject {
+        id: str
+        delta: cbrx.math.Vec3
+    }
+    DeleteObject {
+        id: str
+    }
+    ApplyMaterial {
+        target_brush_id: str
+        texture: str
+        alpha: bool = false
+        face_index: i64 = -1
+    }
+    ReplaceMaterial {
+        old_texture: str
+        new_texture: str
+    }
+    AddEntity {
+        name: str
+        group: str = "entities"
+        pos: cbrx.math.Vec3
+        kind: cbrx.schema.EntityKind
+    }
+    PlaceEntityRelative {
+        anchor_name: str
+        offset: cbrx.math.Vec3
+        name: str
+        group: str = "entities"
+        kind: cbrx.schema.EntityKind
+    }
+    UpdateEntityPos {
+        id: str
+        pos: cbrx.math.Vec3
+    }
+    AddAnchor {
+        anchor: cbrx.schema.Anchor
+    }
+    ApplyLightingPreset {
+        preset: str
+    }
+}
+
+/// Reversible before/after document snapshot for Undo/Redo history.
+@derive(Show)
+pub struct HistoryEntry {
+    pub label: str
+    pub before: cbrx.schema.RoomDocument
+    pub after: cbrx.schema.RoomDocument
+}
+
+/// Named room snapshot for variant branching and A/B architectural exploration.
+@derive(Show)
+pub struct Checkpoint {
+    pub name: str
+    pub doc: cbrx.schema.RoomDocument
+}
+
+/// Breakdown of scene entities by kind for compact LoD summaries.
+@derive(Show, std.Json)
+pub struct EntityCounts {
+    pub lights: u64 = 0
+    pub spotlights: u64 = 0
+    pub props: u64 = 0
+    pub save_screens: u64 = 0
+    pub waypoints: u64 = 0
+    pub sound_emitters: u64 = 0
+    pub reflection_probes: u64 = 0
+    pub doors: u64 = 0
+    pub item_spawns: u64 = 0
+    pub custom: u64 = 0
+}
+
+/// Compact LoD overview of an `EditorSession` (~200-300 tokens as JSON for MCP tools).
+@derive(Show, std.Json)
+pub struct SessionSummary {
+    pub room_name: str
+    pub zone: cbrx.schema.Zone
+    pub shape: cbrx.schema.RoomShape
+    pub target: cbrx.schema.RmeshTarget
+    pub ceiling_height: f64
+    pub bounds: cbrx.math.Aabb
+    pub fits_cb2_cell: bool
+    pub brush_count: u64
+    pub raw_surface_count: u64
+    pub entity_count: u64
+    pub entity_counts: EntityCounts
+    pub textures: Vec<str>
+    pub anchors: Vec<str>
+    pub checkpoints: Vec<str>
+    pub undo_depth: u64
+    pub redo_depth: u64
+    pub in_transaction: bool
+    pub transaction_label: str
+}
+
+/// Stateful transactional editor session with Undo/Redo, transactions, and variant checkpoints.
+@derive(Show)
+pub struct EditorSession {
+    pub doc: cbrx.schema.RoomDocument
+    pub undo_stack: Vec<HistoryEntry>
+    pub redo_stack: Vec<HistoryEntry>
+    pub checkpoints: Vec<Checkpoint>
+    pub active_tx_snapshot: Option<cbrx.schema.RoomDocument>
+    pub active_tx_label: str
+}
+
+priv fn cmd_err(code: str, message: str) -> CommandError {
+    CommandError {
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn is_valid_cardinal_axis(axis: str) -> bool {
+    axis == "+x" || axis == "x" || axis == "east"
+        || axis == "-x" || axis == "west"
+        || axis == "+z" || axis == "z" || axis == "north"
+        || axis == "-z" || axis == "south"
+}
+
+priv fn parse_clip_keep(keep: str) -> cbrx.csg.ClipKeep fails { CommandError } {
+    if keep == "front" {
+        return .Front
+    }
+    if keep == "back" {
+        return .Back
+    }
+    if keep == "both" {
+        return .Both
+    }
+    fail cmd_err("invalid_argument", "Invalid keep mode '${keep}'; expected 'front', 'back', or 'both'")
+}
+
+priv fn entity_id_prefix(kind: cbrx.schema.EntityKind) -> str {
+    match kind {
+        .Light(_) => "light"
+        .Spotlight(_) => "light"
+        .PropMesh(_) => "prop"
+        .SaveScreen(_) => "screen"
+        .Waypoint => "wp"
+        .SoundEmitter(_) => "snd"
+        .ReflectionProbe(_) => "probe"
+        .Door(_) => "door"
+        .ItemSpawn(_) => "item"
+        .Custom(_) => "ent"
+    }
+}
+
+priv fn is_lighting_entity(kind: cbrx.schema.EntityKind) -> bool {
+    match kind {
+        .Light(_) => true
+        .Spotlight(_) => true
+        .ReflectionProbe(_) => true
+        _ => false
+    }
+}
+
+priv fn find_brush_index(doc: cbrx.schema.RoomDocument, id: str) -> Option<u64> {
+    for i in 0u64..doc.brushes.len() {
+        if doc.brushes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_entity_index(doc: cbrx.schema.RoomDocument, id: str) -> Option<u64> {
+    for i in 0u64..doc.entities.len() {
+        if doc.entities[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_raw_surface_index(doc: cbrx.schema.RoomDocument, id: str) -> Option<u64> {
+    for i in 0u64..doc.raw_surfaces.len() {
+        if doc.raw_surfaces[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn replace_brush_at(
+    mut doc: cbrx.schema.RoomDocument,
+    idx: u64,
+    move replacement: Vec<cbrx.schema.Brush>,
+) {
+    let old = std.mem.replace(mut doc.brushes, [])
+    let repl = replacement
+    let next: Vec<cbrx.schema.Brush> = Vec.with_capacity(old.len() + repl.len())
+    let i: u64 = 0
+    for b in move old {
+        if i == idx {
+            let chunk = std.mem.replace(mut repl, [])
+            next.append_move(move chunk)
+        } else {
+            next.push(move b)
+        }
+        i += 1
+    }
+    doc.brushes = next
+}
+
+priv fn remove_brush_at(mut doc: cbrx.schema.RoomDocument, idx: u64) {
+    let old = std.mem.replace(mut doc.brushes, [])
+    let next: Vec<cbrx.schema.Brush> = Vec.with_capacity(old.len())
+    let i: u64 = 0
+    for b in move old {
+        if i != idx {
+            next.push(move b)
+        }
+        i += 1
+    }
+    doc.brushes = next
+}
+
+priv fn remove_entity_at(mut doc: cbrx.schema.RoomDocument, idx: u64) {
+    let old = std.mem.replace(mut doc.entities, [])
+    let next: Vec<cbrx.schema.Entity> = Vec.with_capacity(old.len())
+    let i: u64 = 0
+    for e in move old {
+        if i != idx {
+            next.push(move e)
+        }
+        i += 1
+    }
+    doc.entities = next
+}
+
+priv fn remove_raw_surface_at(mut doc: cbrx.schema.RoomDocument, idx: u64) {
+    let old = std.mem.replace(mut doc.raw_surfaces, [])
+    let next: Vec<cbrx.schema.RawSurface> = Vec.with_capacity(old.len())
+    let i: u64 = 0
+    for s in move old {
+        if i != idx {
+            next.push(move s)
+        }
+        i += 1
+    }
+    doc.raw_surfaces = next
+}
+
+priv fn make_brush_face(plane: cbrx.math.Plane, tex: str) -> cbrx.schema.BrushFace {
+    let (u_axis, v_axis) = cbrx.csg.default_uv_axes(plane.normal)
+    cbrx.schema.BrushFace {
+        plane,
+        material: cbrx.schema.FaceMaterial {
+            texture: tex.clone(),
+            u_axis,
+            v_axis,
+        },
+    }
+}
+
+/// Build an arbitrary-orientation N-sided convex prism brush from `p0` to `p1` along unit `dir`.
+priv fn make_oriented_prism(
+    id: str,
+    name: str,
+    move tags: Vec<str>,
+    p0: cbrx.math.Vec3,
+    p1: cbrx.math.Vec3,
+    dir: cbrx.math.Vec3,
+    u: cbrx.math.Vec3,
+    v: cbrx.math.Vec3,
+    radius: f64,
+    sides: u64,
+    tex: str,
+) -> cbrx.schema.Brush {
+    let mid = p0.lerp(p1, 0.5)
+    let faces: Vec<cbrx.schema.BrushFace> = Vec.with_capacity(sides + 2)
+    faces.push(make_brush_face(cbrx.math.Plane.from_normal_point(dir, p1), tex))
+    faces.push(make_brush_face(cbrx.math.Plane.from_normal_point(dir.neg(), p0), tex))
+
+    let step = std.f64.TAU / sides.to_f64()
+    for i in 0u64..sides {
+        let angle = (i.to_f64() + 0.5) * step
+        let normal = u.scale(std.f64.cos(angle)).add(v.scale(std.f64.sin(angle))).normalize()
+        let pt = mid.add(normal.scale(radius))
+        faces.push(make_brush_face(cbrx.math.Plane.from_normal_point(normal, pt), tex))
+    }
+
+    cbrx.schema.Brush {
+        id: id.clone(),
+        name: name.clone(),
+        group: "architecture",
+        tags,
+        faces,
+    }
+}
+
+/// Resolve an anchor-local offset `(right, up, forward)` into world space using the anchor's LHS frame.
+pub fn resolve_anchor_offset(anchor: cbrx.schema.Anchor, offset: cbrx.math.Vec3) -> cbrx.math.Vec3 {
+    let fwd = if anchor.forward.len() > 0.0001 {
+        anchor.forward.normalize()
+    } else {
+        cbrx.math.Vec3.new(0.0, 0.0, -1.0)
+    }
+    let raw_up = if anchor.up.len() > 0.0001 {
+        anchor.up.normalize()
+    } else {
+        cbrx.math.Vec3.unit_y()
+    }
+    let raw_right = raw_up.cross(fwd)
+    let right = if raw_right.len() > 0.0001 {
+        raw_right.normalize()
+    } else {
+        let fallback = if std.f64.abs(fwd.x) < 0.9 {
+            cbrx.math.Vec3.unit_x()
+        } else {
+            cbrx.math.Vec3.unit_z()
+        }
+        fallback.cross(fwd).normalize()
+    }
+    let up_orth = fwd.cross(right).normalize()
+
+    anchor.pos
+        .add(right.scale(offset.x))
+        .add(up_orth.scale(offset.y))
+        .add(fwd.scale(offset.z))
+}
+
+priv fn exec_build_room_shell(
+    mut doc: cbrx.schema.RoomDocument,
+    wall_thickness: f64,
+    corridor_half_width: f64,
+    clear_existing: bool,
+) -> CommandOutcome fails { CommandError } {
+    if wall_thickness <= 0.0 {
+        fail cmd_err("invalid_argument", "wall_thickness must be positive")
+    }
+
+    let deleted_ids: Vec<str> = []
+    if clear_existing {
+        let old_brushes = std.mem.replace(mut doc.brushes, [])
+        for b in move old_brushes {
+            deleted_ids.push(b.id)
+        }
+        let old_surfs = std.mem.replace(mut doc.raw_surfaces, [])
+        for s in move old_surfs {
+            deleted_ids.push(s.id)
+        }
+        let old_ents = std.mem.replace(mut doc.entities, [])
+        for e in move old_ents {
+            deleted_ids.push(e.id)
+        }
+        doc.anchors.clear()
+    }
+
+    let prev_b = doc.brushes.len()
+    let prev_e = doc.entities.len()
+    cbrx.csg.build_cb2_room_shell(mut doc, wall_thickness, corridor_half_width)
+
+    let created_ids: Vec<str> = []
+    for i in prev_b..doc.brushes.len() {
+        created_ids.push(doc.brushes[i].id.clone())
+    }
+    for i in prev_e..doc.entities.len() {
+        created_ids.push(doc.entities[i].id.clone())
+    }
+
+    let added_b = doc.brushes.len() - prev_b
+    let added_e = doc.entities.len() - prev_e
+    CommandOutcome {
+        created_ids,
+        deleted_ids,
+        summary: "Built CB2 room shell (${added_b} brushes, ${added_e} entities)",
+    }
+}
+
+priv fn exec_set_room_meta(
+    mut doc: cbrx.schema.RoomDocument,
+    meta: cbrx.schema.RoomIniMeta,
+    ceiling_height: f64,
+) -> CommandOutcome fails { CommandError } {
+    if meta.section_name.trim().is_empty() {
+        fail cmd_err("invalid_argument", "Room section_name cannot be empty")
+    }
+    if ceiling_height <= 0.0 {
+        fail cmd_err("invalid_argument", "ceiling_height must be positive")
+    }
+    doc.meta = meta.clone()
+    doc.ceiling_height = ceiling_height
+    CommandOutcome {
+        summary: "Updated room metadata '${doc.meta.section_name}' (ceiling=${ceiling_height})",
+    }
+}
+
+priv fn exec_add_box(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    group: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    wall_tex: str,
+    floor_tex: str,
+    ceil_tex: str,
+    solid_collision: bool,
+) -> CommandOutcome fails { CommandError } {
+    let preview = cbrx.csg.make_box("_tmp_box", min, max, wall_tex, floor_tex, ceil_tex)
+    if !cbrx.csg.is_brush_valid(preview) {
+        fail cmd_err("invalid_geometry", "AddBox '${name}' produced a degenerate brush")
+    }
+    let id = doc.alloc_id("brush")
+    preview.id = id.clone()
+    preview.name = name.clone()
+    preview.group = group.clone()
+    preview.solid_collision = solid_collision
+    doc.brushes.push(move preview)
+    CommandOutcome {
+        created_ids: [id.clone()],
+        summary: "Added box '${name}' (${id})",
+    }
+}
+
+priv fn exec_add_cylinder(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    group: str,
+    center: cbrx.math.Vec3,
+    radius: f64,
+    height: f64,
+    sides: u64,
+    tex: str,
+) -> CommandOutcome fails { CommandError } {
+    if radius <= 0.01 || height <= 0.01 {
+        fail cmd_err("invalid_argument", "AddCylinder '${name}' requires positive radius and height")
+    }
+    if sides < 3 {
+        fail cmd_err("invalid_argument", "AddCylinder '${name}' requires at least 3 sides")
+    }
+    let preview = cbrx.csg.make_cylinder("_tmp_cyl", center, radius, height, sides, tex)
+    if !cbrx.csg.is_brush_valid(preview) {
+        fail cmd_err("invalid_geometry", "AddCylinder '${name}' produced a degenerate brush")
+    }
+    let id = doc.alloc_id("brush")
+    preview.id = id.clone()
+    preview.name = name.clone()
+    preview.group = group.clone()
+    preview.tags = ["cylinder"]
+    doc.brushes.push(move preview)
+    CommandOutcome {
+        created_ids: [id.clone()],
+        summary: "Added cylinder '${name}' (${id})",
+    }
+}
+
+priv fn exec_add_wedge(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    group: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    slope_axis: str,
+    tex: str,
+) -> CommandOutcome fails { CommandError } {
+    if !is_valid_cardinal_axis(slope_axis) {
+        fail cmd_err("invalid_argument", "Invalid slope_axis '${slope_axis}'; expected +x, -x, +z, or -z")
+    }
+    let preview = cbrx.csg.make_wedge("_tmp_wedge", min, max, slope_axis, tex)
+    if !cbrx.csg.is_brush_valid(preview) {
+        fail cmd_err("invalid_geometry", "AddWedge '${name}' produced a degenerate brush")
+    }
+    let id = doc.alloc_id("brush")
+    preview.id = id.clone()
+    preview.name = name.clone()
+    preview.group = group.clone()
+    preview.tags = ["wedge"]
+    doc.brushes.push(move preview)
+    CommandOutcome {
+        created_ids: [id.clone()],
+        summary: "Added wedge '${name}' (${id})",
+    }
+}
+
+priv fn exec_add_stairs(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    group: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    steps: u64,
+    dir: str,
+    tex: str,
+) -> CommandOutcome fails { CommandError } {
+    if steps < 1 {
+        fail cmd_err("invalid_argument", "AddStairs '${name}' requires steps >= 1")
+    }
+    if !is_valid_cardinal_axis(dir) {
+        fail cmd_err("invalid_argument", "Invalid stair dir '${dir}'; expected +x, -x, +z, or -z")
+    }
+    let built = cbrx.csg.make_stairs("_tmp_stairs", min, max, steps, dir, tex)
+    if built.is_empty() {
+        fail cmd_err("invalid_geometry", "AddStairs '${name}' produced no brushes")
+    }
+    for b in built {
+        if !cbrx.csg.is_brush_valid(b) {
+            fail cmd_err("invalid_geometry", "AddStairs '${name}' produced a degenerate step brush")
+        }
+    }
+
+    let created_ids: Vec<str> = Vec.with_capacity(built.len())
+    let idx: u64 = 0
+    for step in move built {
+        let id = doc.alloc_id("brush")
+        step.id = id.clone()
+        step.name = "${name}_step_${idx}"
+        step.group = group.clone()
+        step.tags = ["stairs", name.clone()]
+        doc.brushes.push(move step)
+        created_ids.push(move id)
+        idx += 1
+    }
+    CommandOutcome {
+        created_ids,
+        summary: "Added ${idx}-step staircase '${name}'",
+    }
+}
+
+priv fn exec_add_arch(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    group: str,
+    center: cbrx.math.Vec3,
+    outer_r: f64,
+    inner_r: f64,
+    depth: f64,
+    segments: u64,
+    tex: str,
+) -> CommandOutcome fails { CommandError } {
+    if segments < 2 {
+        fail cmd_err("invalid_argument", "AddArch '${name}' requires segments >= 2")
+    }
+    if outer_r <= 0.01 || inner_r < 0.0 || outer_r <= inner_r + 0.01 || depth <= 0.01 {
+        fail cmd_err("invalid_argument", "AddArch '${name}' requires outer_r > inner_r >= 0 and depth > 0")
+    }
+    let built = cbrx.csg.make_arch("_tmp_arch", center, outer_r, inner_r, depth, segments, tex)
+    if built.is_empty() {
+        fail cmd_err("invalid_geometry", "AddArch '${name}' produced no valid segments")
+    }
+    for b in built {
+        if !cbrx.csg.is_brush_valid(b) {
+            fail cmd_err("invalid_geometry", "AddArch '${name}' produced a degenerate arch segment")
+        }
+    }
+
+    let created_ids: Vec<str> = Vec.with_capacity(built.len())
+    let idx: u64 = 0
+    for seg in move built {
+        let id = doc.alloc_id("brush")
+        seg.id = id.clone()
+        seg.name = "${name}_seg_${idx}"
+        seg.group = group.clone()
+        seg.tags = ["arch", name.clone()]
+        doc.brushes.push(move seg)
+        created_ids.push(move id)
+        idx += 1
+    }
+    CommandOutcome {
+        created_ids,
+        summary: "Added ${idx}-segment arch '${name}'",
+    }
+}
+
+priv fn exec_add_pipe_run(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    start: cbrx.math.Vec3,
+    end: cbrx.math.Vec3,
+    radius: f64,
+    tex: str,
+) -> CommandOutcome fails { CommandError } {
+    let axis = end.sub(start)
+    let length = axis.len()
+    if length < 1.0 {
+        fail cmd_err("invalid_geometry", "AddPipeRun '${name}' length must be >= 1.0")
+    }
+    if radius < 1.0 {
+        fail cmd_err("invalid_argument", "AddPipeRun '${name}' radius must be >= 1.0")
+    }
+
+    let dir = axis.scale(1.0 / length)
+    let ref_v = if std.f64.abs(dir.y) < 0.9 {
+        cbrx.math.Vec3.unit_y()
+    } else {
+        cbrx.math.Vec3.unit_x()
+    }
+    let u = ref_v.cross(dir).normalize()
+    let v = dir.cross(u).normalize()
+    let sides: u64 = 8
+
+    let parts: Vec<cbrx.schema.Brush> = []
+    let flange_len = 8.0
+    let flange_r = radius + std.f64.max(4.0, radius * 0.35)
+
+    if length >= 48.0 {
+        let s1 = start.add(dir.scale(flange_len))
+        let e1 = end.sub(dir.scale(flange_len))
+
+        parts.push(make_oriented_prism(
+            "_tmp_flange_start",
+            "${name}_flange_start",
+            move ["pipe", "flange", name.clone()],
+            start,
+            s1,
+            dir,
+            u,
+            v,
+            flange_r,
+            sides,
+            tex,
+        ))
+
+        if length >= 320.0 {
+            let mid = start.lerp(end, 0.5)
+            let m0 = mid.sub(dir.scale(0.5 * flange_len))
+            let m1 = mid.add(dir.scale(0.5 * flange_len))
+            parts.push(make_oriented_prism(
+                "_tmp_pipe_a",
+                "${name}_shaft_a",
+                move ["pipe", name.clone()],
+                s1,
+                m0,
+                dir,
+                u,
+                v,
+                radius,
+                sides,
+                tex,
+            ))
+            parts.push(make_oriented_prism(
+                "_tmp_flange_mid",
+                "${name}_flange_mid",
+                move ["pipe", "flange", name.clone()],
+                m0,
+                m1,
+                dir,
+                u,
+                v,
+                flange_r,
+                sides,
+                tex,
+            ))
+            parts.push(make_oriented_prism(
+                "_tmp_pipe_b",
+                "${name}_shaft_b",
+                move ["pipe", name.clone()],
+                m1,
+                e1,
+                dir,
+                u,
+                v,
+                radius,
+                sides,
+                tex,
+            ))
+        } else {
+            parts.push(make_oriented_prism(
+                "_tmp_pipe_shaft",
+                "${name}_shaft",
+                move ["pipe", name.clone()],
+                s1,
+                e1,
+                dir,
+                u,
+                v,
+                radius,
+                sides,
+                tex,
+            ))
+        }
+
+        parts.push(make_oriented_prism(
+            "_tmp_flange_end",
+            "${name}_flange_end",
+            move ["pipe", "flange", name.clone()],
+            e1,
+            end,
+            dir,
+            u,
+            v,
+            flange_r,
+            sides,
+            tex,
+        ))
+    } else {
+        parts.push(make_oriented_prism(
+            "_tmp_pipe_shaft",
+            name,
+            move ["pipe", name.clone()],
+            start,
+            end,
+            dir,
+            u,
+            v,
+            radius,
+            sides,
+            tex,
+        ))
+    }
+
+    for p in parts {
+        if !cbrx.csg.is_brush_valid(p) {
+            fail cmd_err("invalid_geometry", "AddPipeRun '${name}' produced a degenerate segment")
+        }
+    }
+
+    let created_ids: Vec<str> = Vec.with_capacity(parts.len())
+    for part in move parts {
+        let id = doc.alloc_id("brush")
+        part.id = id.clone()
+        doc.brushes.push(move part)
+        created_ids.push(move id)
+    }
+    let count = created_ids.len()
+    CommandOutcome {
+        created_ids,
+        summary: "Added pipe run '${name}' (${count} brushes)",
+    }
+}
+
+priv fn push_trim_piece(
+    mut parts: Vec<cbrx.schema.Brush>,
+    name: str,
+    suffix: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    tex: str,
+) {
+    let b = cbrx.csg.make_uniform_box("_tmp_trim", min, max, tex)
+    b.name = "${name}_${suffix}"
+    b.group = "architecture"
+    b.tags = ["trim", name.clone()]
+    parts.push(move b)
+}
+
+priv fn exec_add_wall_trim(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    min_x: f64,
+    max_x: f64,
+    min_z: f64,
+    max_z: f64,
+    y_bottom: f64,
+    height: f64,
+    depth: f64,
+    tex: str,
+) -> CommandOutcome fails { CommandError } {
+    if height <= 0.01 || depth <= 0.01 {
+        fail cmd_err("invalid_argument", "AddWallTrim '${name}' requires positive height and depth")
+    }
+    let lo_x = std.f64.min(min_x, max_x)
+    let hi_x = std.f64.max(min_x, max_x)
+    let lo_z = std.f64.min(min_z, max_z)
+    let hi_z = std.f64.max(min_z, max_z)
+    let dx = hi_x - lo_x
+    let dz = hi_z - lo_z
+    let y_top = y_bottom + height
+
+    let parts: Vec<cbrx.schema.Brush> = []
+    if dx > 2.0 * depth + 0.01 && dz > 2.0 * depth + 0.01 {
+        push_trim_piece(
+            mut parts,
+            name,
+            "north",
+            cbrx.math.Vec3.new(lo_x, y_bottom, hi_z - depth),
+            cbrx.math.Vec3.new(hi_x, y_top, hi_z),
+            tex,
+        )
+        push_trim_piece(
+            mut parts,
+            name,
+            "south",
+            cbrx.math.Vec3.new(lo_x, y_bottom, lo_z),
+            cbrx.math.Vec3.new(hi_x, y_top, lo_z + depth),
+            tex,
+        )
+        push_trim_piece(
+            mut parts,
+            name,
+            "east",
+            cbrx.math.Vec3.new(hi_x - depth, y_bottom, lo_z + depth),
+            cbrx.math.Vec3.new(hi_x, y_top, hi_z - depth),
+            tex,
+        )
+        push_trim_piece(
+            mut parts,
+            name,
+            "west",
+            cbrx.math.Vec3.new(lo_x, y_bottom, lo_z + depth),
+            cbrx.math.Vec3.new(lo_x + depth, y_top, hi_z - depth),
+            tex,
+        )
+    } else if dx > 0.01 && dz <= 0.01 {
+        push_trim_piece(
+            mut parts,
+            name,
+            "strip",
+            cbrx.math.Vec3.new(lo_x, y_bottom, lo_z - 0.5 * depth),
+            cbrx.math.Vec3.new(hi_x, y_top, lo_z + 0.5 * depth),
+            tex,
+        )
+    } else if dz > 0.01 && dx <= 0.01 {
+        push_trim_piece(
+            mut parts,
+            name,
+            "strip",
+            cbrx.math.Vec3.new(lo_x - 0.5 * depth, y_bottom, lo_z),
+            cbrx.math.Vec3.new(lo_x + 0.5 * depth, y_top, hi_z),
+            tex,
+        )
+    } else if dx > 0.01 && dz > 0.01 {
+        push_trim_piece(
+            mut parts,
+            name,
+            "strip",
+            cbrx.math.Vec3.new(lo_x, y_bottom, lo_z),
+            cbrx.math.Vec3.new(hi_x, y_top, hi_z),
+            tex,
+        )
+    } else {
+        fail cmd_err("invalid_geometry", "AddWallTrim '${name}' requires non-zero span in X or Z")
+    }
+
+    for p in parts {
+        if !cbrx.csg.is_brush_valid(p) {
+            fail cmd_err("invalid_geometry", "AddWallTrim '${name}' produced a degenerate trim piece")
+        }
+    }
+
+    let created_ids: Vec<str> = Vec.with_capacity(parts.len())
+    for part in move parts {
+        let id = doc.alloc_id("brush")
+        part.id = id.clone()
+        doc.brushes.push(move part)
+        created_ids.push(move id)
+    }
+    let count = created_ids.len()
+    CommandOutcome {
+        created_ids,
+        summary: "Added wall trim '${name}' (${count} brushes)",
+    }
+}
+
+priv fn exec_carve_opening(
+    mut doc: cbrx.schema.RoomDocument,
+    target_brush_id: str,
+    hole: cbrx.math.Aabb,
+) -> CommandOutcome fails { CommandError } {
+    if hole.is_empty() {
+        fail cmd_err("invalid_argument", "CarveOpening hole AABB cannot be empty")
+    }
+    let .Some(idx) = find_brush_index(doc, target_brush_id) else {
+        fail cmd_err("not_found", "Brush '${target_brush_id}' not found")
+    }
+    if doc.brushes[idx].locked {
+        fail cmd_err("locked", "Brush '${target_brush_id}' is locked")
+    }
+
+    let orig_name = doc.brushes[idx].name.clone()
+    let pieces = cbrx.csg.carve_aabb(doc.brushes[idx], hole)
+
+    if pieces.len() == 1 && pieces[0].id == target_brush_id {
+        return CommandOutcome {
+            summary: "CarveOpening had no overlap with '${target_brush_id}'",
+        }
+    }
+
+    let created_ids: Vec<str> = Vec.with_capacity(pieces.len())
+    let replacement: Vec<cbrx.schema.Brush> = Vec.with_capacity(pieces.len())
+    let p_idx: u64 = 0
+    for piece in move pieces {
+        let new_id = doc.alloc_id("brush")
+        piece.id = new_id.clone()
+        if !orig_name.is_empty() {
+            piece.name = "${orig_name}_p${p_idx}"
+        }
+        created_ids.push(move new_id)
+        replacement.push(move piece)
+        p_idx += 1
+    }
+
+    replace_brush_at(mut doc, idx, move replacement)
+    CommandOutcome {
+        created_ids,
+        deleted_ids: [target_brush_id.clone()],
+        summary: "Carved opening in '${target_brush_id}' into ${p_idx} pieces",
+    }
+}
+
+priv fn exec_clip_brush(
+    mut doc: cbrx.schema.RoomDocument,
+    target_brush_id: str,
+    plane: cbrx.math.Plane,
+    keep: str,
+) -> CommandOutcome fails { CommandError } {
+    let keep_mode = parse_clip_keep(keep)?
+    if plane.normal.len() < 0.0000001 {
+        fail cmd_err("invalid_argument", "ClipBrush plane normal cannot be zero")
+    }
+    let .Some(idx) = find_brush_index(doc, target_brush_id) else {
+        fail cmd_err("not_found", "Brush '${target_brush_id}' not found")
+    }
+    if doc.brushes[idx].locked {
+        fail cmd_err("locked", "Brush '${target_brush_id}' is locked")
+    }
+
+    let orig_name = doc.brushes[idx].name.clone()
+    let pieces = cbrx.csg.clip_brush(doc.brushes[idx], plane, keep_mode)
+
+    if pieces.len() == 1 && pieces[0].id == target_brush_id {
+        return CommandOutcome {
+            summary: "ClipBrush '${target_brush_id}' kept intact",
+        }
+    }
+
+    let created_ids: Vec<str> = Vec.with_capacity(pieces.len())
+    let replacement: Vec<cbrx.schema.Brush> = Vec.with_capacity(pieces.len())
+    let p_idx: u64 = 0
+    for piece in move pieces {
+        let new_id = doc.alloc_id("brush")
+        piece.id = new_id.clone()
+        if !orig_name.is_empty() {
+            piece.name = "${orig_name}_clip_${p_idx}"
+        }
+        created_ids.push(move new_id)
+        replacement.push(move piece)
+        p_idx += 1
+    }
+
+    replace_brush_at(mut doc, idx, move replacement)
+    CommandOutcome {
+        created_ids,
+        deleted_ids: [target_brush_id.clone()],
+        summary: "Clipped '${target_brush_id}' (${keep}) into ${p_idx} pieces",
+    }
+}
+
+priv fn shift_entity_reflection_probe(mut ent: cbrx.schema.Entity, delta: cbrx.math.Vec3) {
+    match ent.kind {
+        .ReflectionProbe(rp) => {
+            let shifted = cbrx.math.Aabb {
+                min: rp.bounds.min.add(delta),
+                max: rp.bounds.max.add(delta),
+            }
+            ent.kind = .ReflectionProbe(cbrx.schema.ReflectionProbeData { bounds: shifted })
+        }
+        _ => {}
+    }
+}
+
+priv fn exec_translate_object(
+    mut doc: cbrx.schema.RoomDocument,
+    id: str,
+    delta: cbrx.math.Vec3,
+) -> CommandOutcome fails { CommandError } {
+    if find_brush_index(doc, id) is .Some(b_idx) {
+        if doc.brushes[b_idx].locked {
+            fail cmd_err("locked", "Brush '${id}' is locked")
+        }
+        for face in mut doc.brushes[b_idx].faces {
+            face.plane.dist += face.plane.normal.dot(delta)
+        }
+        return CommandOutcome {
+            modified_ids: [id.clone()],
+            summary: "Translated brush '${id}' by (${delta.x}, ${delta.y}, ${delta.z})",
+        }
+    }
+
+    if find_entity_index(doc, id) is .Some(e_idx) {
+        doc.entities[e_idx].pos = doc.entities[e_idx].pos.add(delta)
+        shift_entity_reflection_probe(mut doc.entities[e_idx], delta)
+        return CommandOutcome {
+            modified_ids: [id.clone()],
+            summary: "Translated entity '${id}' by (${delta.x}, ${delta.y}, ${delta.z})",
+        }
+    }
+
+    if find_raw_surface_index(doc, id) is .Some(s_idx) {
+        for v in mut doc.raw_surfaces[s_idx].vertices {
+            v.pos = v.pos.add(delta)
+        }
+        return CommandOutcome {
+            modified_ids: [id.clone()],
+            summary: "Translated raw surface '${id}' by (${delta.x}, ${delta.y}, ${delta.z})",
+        }
+    }
+
+    fail cmd_err("not_found", "Object '${id}' not found")
+}
+
+priv fn exec_delete_object(
+    mut doc: cbrx.schema.RoomDocument,
+    id: str,
+) -> CommandOutcome fails { CommandError } {
+    if find_brush_index(doc, id) is .Some(b_idx) {
+        if doc.brushes[b_idx].locked {
+            fail cmd_err("locked", "Brush '${id}' is locked")
+        }
+        remove_brush_at(mut doc, b_idx)
+        return CommandOutcome {
+            deleted_ids: [id.clone()],
+            summary: "Deleted brush '${id}'",
+        }
+    }
+
+    if find_entity_index(doc, id) is .Some(e_idx) {
+        remove_entity_at(mut doc, e_idx)
+        return CommandOutcome {
+            deleted_ids: [id.clone()],
+            summary: "Deleted entity '${id}'",
+        }
+    }
+
+    if find_raw_surface_index(doc, id) is .Some(s_idx) {
+        remove_raw_surface_at(mut doc, s_idx)
+        return CommandOutcome {
+            deleted_ids: [id.clone()],
+            summary: "Deleted raw surface '${id}'",
+        }
+    }
+
+    fail cmd_err("not_found", "Object '${id}' not found")
+}
+
+priv fn exec_apply_material(
+    mut doc: cbrx.schema.RoomDocument,
+    target_brush_id: str,
+    texture: str,
+    alpha: bool,
+    face_index: i64,
+) -> CommandOutcome fails { CommandError } {
+    if texture.trim().is_empty() {
+        fail cmd_err("invalid_argument", "ApplyMaterial texture cannot be empty")
+    }
+    let .Some(idx) = find_brush_index(doc, target_brush_id) else {
+        fail cmd_err("not_found", "Brush '${target_brush_id}' not found")
+    }
+    if doc.brushes[idx].locked {
+        fail cmd_err("locked", "Brush '${target_brush_id}' is locked")
+    }
+
+    if face_index == -1 {
+        for f in mut doc.brushes[idx].faces {
+            f.material.texture = texture.clone()
+            f.material.alpha = alpha
+        }
+        return CommandOutcome {
+            modified_ids: [target_brush_id.clone()],
+            summary: "Applied material '${texture}' to all faces of '${target_brush_id}'",
+        }
+    }
+
+    if face_index < 0 || face_index.to_u64() >= doc.brushes[idx].faces.len() {
+        fail cmd_err(
+            "invalid_argument",
+            "face_index ${face_index} out of range for brush '${target_brush_id}'",
+        )
+    }
+
+    let fi = face_index.to_u64()
+    doc.brushes[idx].faces[fi].material.texture = texture.clone()
+    doc.brushes[idx].faces[fi].material.alpha = alpha
+    CommandOutcome {
+        modified_ids: [target_brush_id.clone()],
+        summary: "Applied material '${texture}' to face ${face_index} of '${target_brush_id}'",
+    }
+}
+
+priv fn exec_replace_material(
+    mut doc: cbrx.schema.RoomDocument,
+    old_texture: str,
+    new_texture: str,
+) -> CommandOutcome fails { CommandError } {
+    if old_texture.trim().is_empty() || new_texture.trim().is_empty() {
+        fail cmd_err("invalid_argument", "ReplaceMaterial textures cannot be empty")
+    }
+
+    let modified_ids: Vec<str> = []
+    let face_hits: u64 = 0
+    let surf_hits: u64 = 0
+
+    for b in mut doc.brushes {
+        if b.locked {
+            continue
+        }
+        let changed = false
+        for f in mut b.faces {
+            if f.material.texture == old_texture {
+                f.material.texture = new_texture.clone()
+                changed = true
+                face_hits += 1
+            }
+        }
+        if changed {
+            modified_ids.push(b.id.clone())
+        }
+    }
+
+    for s in mut doc.raw_surfaces {
+        if s.texture == old_texture {
+            s.texture = new_texture.clone()
+            modified_ids.push(s.id.clone())
+            surf_hits += 1
+        }
+    }
+
+    CommandOutcome {
+        modified_ids,
+        summary: "Replaced '${old_texture}' with '${new_texture}' (${face_hits} faces, ${surf_hits} surfaces)",
+    }
+}
+
+priv fn exec_add_entity(
+    mut doc: cbrx.schema.RoomDocument,
+    name: str,
+    group: str,
+    pos: cbrx.math.Vec3,
+    kind: cbrx.schema.EntityKind,
+) -> CommandOutcome {
+    let prefix = entity_id_prefix(kind)
+    let id = doc.alloc_id(prefix)
+    doc.entities.push(cbrx.schema.Entity {
+        id: id.clone(),
+        name: name.clone(),
+        group: group.clone(),
+        tags: [],
+        pos,
+        kind: kind.clone(),
+    })
+    CommandOutcome {
+        created_ids: [id.clone()],
+        summary: "Added entity '${name}' (${id})",
+    }
+}
+
+priv fn exec_place_entity_relative(
+    mut doc: cbrx.schema.RoomDocument,
+    anchor_name: str,
+    offset: cbrx.math.Vec3,
+    name: str,
+    group: str,
+    kind: cbrx.schema.EntityKind,
+) -> CommandOutcome fails { CommandError } {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..doc.anchors.len() {
+        if doc.anchors[i].name == anchor_name {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(a_idx) = found_idx else {
+        fail cmd_err("anchor_not_found", "Anchor '${anchor_name}' not found in document")
+    }
+
+    let world_pos = resolve_anchor_offset(doc.anchors[a_idx], offset)
+    let prefix = entity_id_prefix(kind)
+    let id = doc.alloc_id(prefix)
+    doc.entities.push(cbrx.schema.Entity {
+        id: id.clone(),
+        name: name.clone(),
+        group: group.clone(),
+        tags: ["anchor:${anchor_name}"],
+        pos: world_pos,
+        kind: kind.clone(),
+    })
+    CommandOutcome {
+        created_ids: [id.clone()],
+        summary: "Placed entity '${name}' (${id}) relative to anchor '${anchor_name}'",
+    }
+}
+
+priv fn exec_update_entity_pos(
+    mut doc: cbrx.schema.RoomDocument,
+    id: str,
+    pos: cbrx.math.Vec3,
+) -> CommandOutcome fails { CommandError } {
+    let .Some(e_idx) = find_entity_index(doc, id) else {
+        fail cmd_err("not_found", "Entity '${id}' not found")
+    }
+    let delta = pos.sub(doc.entities[e_idx].pos)
+    doc.entities[e_idx].pos = pos
+    shift_entity_reflection_probe(mut doc.entities[e_idx], delta)
+    CommandOutcome {
+        modified_ids: [id.clone()],
+        summary: "Updated entity '${id}' position to (${pos.x}, ${pos.y}, ${pos.z})",
+    }
+}
+
+priv fn exec_add_anchor(
+    mut doc: cbrx.schema.RoomDocument,
+    anchor: cbrx.schema.Anchor,
+) -> CommandOutcome fails { CommandError } {
+    if anchor.name.trim().is_empty() {
+        fail cmd_err("invalid_argument", "Anchor name cannot be empty")
+    }
+    for i in 0u64..doc.anchors.len() {
+        if doc.anchors[i].name == anchor.name {
+            doc.anchors[i] = anchor.clone()
+            return CommandOutcome {
+                modified_ids: [anchor.name.clone()],
+                summary: "Updated anchor '${anchor.name}'",
+            }
+        }
+    }
+    let aname = anchor.name.clone()
+    doc.anchors.push(anchor.clone())
+    CommandOutcome {
+        created_ids: [aname.clone()],
+        summary: "Added anchor '${aname}'",
+    }
+}
+
+priv fn push_preset_entity(
+    mut doc: cbrx.schema.RoomDocument,
+    mut created_ids: Vec<str>,
+    prefix: str,
+    name: str,
+    move tags: Vec<str>,
+    pos: cbrx.math.Vec3,
+    move kind: cbrx.schema.EntityKind,
+) {
+    let id = doc.alloc_id(prefix)
+    doc.entities.push(cbrx.schema.Entity {
+        id: id.clone(),
+        name: name.clone(),
+        group: "lighting",
+        tags,
+        pos,
+        kind,
+    })
+    created_ids.push(move id)
+}
+
+priv fn compute_probe_bounds(doc: cbrx.schema.RoomDocument, h: f64) -> cbrx.math.Aabb {
+    let bounds = cbrx.csg.document_aabb(doc)
+    if bounds.is_empty() {
+        return cbrx.math.Aabb.from_min_max(
+            cbrx.math.Vec3.new(-992.0, 0.0, -992.0),
+            cbrx.math.Vec3.new(992.0, h, 992.0),
+        )
+    }
+    let sz = bounds.size()
+    let min_x = if sz.x > 64.0 { bounds.min.x + 16.0 } else { bounds.min.x }
+    let max_x = if sz.x > 64.0 { bounds.max.x - 16.0 } else { bounds.max.x }
+    let min_z = if sz.z > 64.0 { bounds.min.z + 16.0 } else { bounds.min.z }
+    let max_z = if sz.z > 64.0 { bounds.max.z - 16.0 } else { bounds.max.z }
+    cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(min_x, 0.0, min_z),
+        cbrx.math.Vec3.new(max_x, h, max_z),
+    )
+}
+
+priv fn exit_light_pos(side: cbrx.schema.Side, y: f64) -> (cbrx.math.Vec3, f64) {
+    let d = 512.0
+    match side {
+        .North => (cbrx.math.Vec3.new(0.0, y, d), 0.0)
+        .South => (cbrx.math.Vec3.new(0.0, y, -d), 0.0)
+        .East => (cbrx.math.Vec3.new(d, y, 0.0), 90.0)
+        .West => (cbrx.math.Vec3.new(-d, y, 0.0), 90.0)
+    }
+}
+
+priv fn exec_apply_lighting_preset(
+    mut doc: cbrx.schema.RoomDocument,
+    preset: str,
+) -> CommandOutcome fails { CommandError } {
+    let valid = preset == "lcz_sterile"
+        || preset == "hcz_emergency_red"
+        || preset == "ez_dim_office"
+        || preset == "breach_blackout"
+    if !valid {
+        fail cmd_err(
+            "invalid_argument",
+            "Unknown lighting preset '${preset}'; expected 'lcz_sterile', 'hcz_emergency_red', 'ez_dim_office', or 'breach_blackout'",
+        )
+    }
+
+    let deleted_ids: Vec<str> = []
+    let old_ents = std.mem.replace(mut doc.entities, [])
+    let kept_ents: Vec<cbrx.schema.Entity> = Vec.with_capacity(old_ents.len())
+    for ent in move old_ents {
+        if is_lighting_entity(ent.kind) {
+            deleted_ids.push(ent.id)
+        } else {
+            kept_ents.push(move ent)
+        }
+    }
+    doc.entities = kept_ents
+
+    let h = if doc.ceiling_height >= 128.0 { doc.ceiling_height } else { 384.0 }
+    let lamp_y = h - 16.0
+    let tube_y = h - 24.0
+    let exits = doc.meta.shape.exit_sides()
+    let probe_bounds = compute_probe_bounds(doc, h)
+
+    let created_ids: Vec<str> = []
+
+    if preset == "lcz_sterile" {
+        push_preset_entity(
+            mut doc,
+            mut created_ids,
+            "light",
+            "lcz_ceiling_spot_center",
+            move ["lighting", "preset:lcz_sterile", "ceiling"],
+            cbrx.math.Vec3.new(0.0, lamp_y, 0.0),
+            move cbrx.schema.EntityKind.Spotlight(cbrx.schema.SpotlightData {
+                range: 950.0,
+                color: cbrx.math.ColorRgb.new(230.0, 242.0, 255.0),
+                intensity: 0.85,
+                has_sprite: true,
+                casts_shadows: true,
+                pitch: -90.0,
+                yaw: 0.0,
+                outer_cone_angle: 140.0,
+                scattering: 0.8,
+            }),
+        )
+        if exits.is_empty() {
+            let zs: Vec<f64> = [-384.0, 384.0]
+            for i in 0u64..zs.len() {
+                push_preset_entity(
+                    mut doc,
+                    mut created_ids,
+                    "light",
+                    "lcz_tube_${i}",
+                    move ["lighting", "preset:lcz_sterile", "tube"],
+                    cbrx.math.Vec3.new(0.0, tube_y, zs[i]),
+                    move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                        range: 650.0,
+                        color: cbrx.math.ColorRgb.new(225.0, 240.0, 255.0),
+                        intensity: 0.6,
+                        scattering: 0.6,
+                        tube_length: 0.45,
+                        tube_pitch: 0.0,
+                        tube_yaw: 0.0,
+                    }),
+                )
+            }
+        } else {
+            for side in exits {
+                let (pos, yaw) = exit_light_pos(side, tube_y)
+                push_preset_entity(
+                    mut doc,
+                    mut created_ids,
+                    "light",
+                    "lcz_tube_${side.name()}",
+                    move ["lighting", "preset:lcz_sterile", "tube"],
+                    pos,
+                    move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                        range: 650.0,
+                        color: cbrx.math.ColorRgb.new(225.0, 240.0, 255.0),
+                        intensity: 0.6,
+                        scattering: 0.6,
+                        tube_length: 0.45,
+                        tube_pitch: 0.0,
+                        tube_yaw: yaw,
+                    }),
+                )
+            }
+        }
+    } else if preset == "hcz_emergency_red" {
+        push_preset_entity(
+            mut doc,
+            mut created_ids,
+            "light",
+            "hcz_emergency_spot_center",
+            move ["lighting", "preset:hcz_emergency_red", "emergency"],
+            cbrx.math.Vec3.new(0.0, lamp_y, 0.0),
+            move cbrx.schema.EntityKind.Spotlight(cbrx.schema.SpotlightData {
+                range: 850.0,
+                color: cbrx.math.ColorRgb.new(255.0, 55.0, 55.0),
+                intensity: 0.8,
+                has_sprite: true,
+                casts_shadows: true,
+                pitch: -90.0,
+                yaw: 0.0,
+                outer_cone_angle: 130.0,
+                scattering: 1.0,
+            }),
+        )
+        push_preset_entity(
+            mut doc,
+            mut created_ids,
+            "light",
+            "hcz_amber_fill",
+            move ["lighting", "preset:hcz_emergency_red", "fill"],
+            cbrx.math.Vec3.new(0.0, h * 0.45, 0.0),
+            move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                range: 700.0,
+                color: cbrx.math.ColorRgb.new(255.0, 195.0, 140.0),
+                intensity: 0.28,
+                casts_shadows: false,
+                scattering: 0.35,
+                tube_length: 0.0,
+            }),
+        )
+        if exits.is_empty() {
+            let zs: Vec<f64> = [-384.0, 384.0]
+            for i in 0u64..zs.len() {
+                push_preset_entity(
+                    mut doc,
+                    mut created_ids,
+                    "light",
+                    "hcz_red_tube_${i}",
+                    move ["lighting", "preset:hcz_emergency_red", "tube"],
+                    cbrx.math.Vec3.new(0.0, tube_y, zs[i]),
+                    move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                        range: 550.0,
+                        color: cbrx.math.ColorRgb.new(255.0, 48.0, 48.0),
+                        intensity: 0.55,
+                        scattering: 0.9,
+                        tube_length: 0.35,
+                        tube_pitch: 0.0,
+                        tube_yaw: 0.0,
+                    }),
+                )
+            }
+        } else {
+            for side in exits {
+                let (pos, yaw) = exit_light_pos(side, tube_y)
+                push_preset_entity(
+                    mut doc,
+                    mut created_ids,
+                    "light",
+                    "hcz_red_tube_${side.name()}",
+                    move ["lighting", "preset:hcz_emergency_red", "tube"],
+                    pos,
+                    move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                        range: 550.0,
+                        color: cbrx.math.ColorRgb.new(255.0, 48.0, 48.0),
+                        intensity: 0.55,
+                        scattering: 0.9,
+                        tube_length: 0.35,
+                        tube_pitch: 0.0,
+                        tube_yaw: yaw,
+                    }),
+                )
+            }
+        }
+    } else if preset == "ez_dim_office" {
+        push_preset_entity(
+            mut doc,
+            mut created_ids,
+            "light",
+            "ez_office_spot_center",
+            move ["lighting", "preset:ez_dim_office", "ceiling"],
+            cbrx.math.Vec3.new(0.0, lamp_y, 0.0),
+            move cbrx.schema.EntityKind.Spotlight(cbrx.schema.SpotlightData {
+                range: 850.0,
+                color: cbrx.math.ColorRgb.new(255.0, 240.0, 215.0),
+                intensity: 0.65,
+                has_sprite: true,
+                casts_shadows: true,
+                pitch: -90.0,
+                yaw: 0.0,
+                outer_cone_angle: 135.0,
+                scattering: 0.7,
+            }),
+        )
+        if exits.is_empty() {
+            let xs: Vec<f64> = [-256.0, 256.0]
+            for i in 0u64..xs.len() {
+                push_preset_entity(
+                    mut doc,
+                    mut created_ids,
+                    "light",
+                    "ez_fluorescent_tube_${i}",
+                    move ["lighting", "preset:ez_dim_office", "tube"],
+                    cbrx.math.Vec3.new(xs[i], tube_y, 0.0),
+                    move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                        range: 520.0,
+                        color: cbrx.math.ColorRgb.new(255.0, 232.0, 198.0),
+                        intensity: 0.45,
+                        scattering: 0.5,
+                        tube_length: 0.5,
+                        tube_pitch: 0.0,
+                        tube_yaw: 90.0,
+                    }),
+                )
+            }
+        } else {
+            for side in exits {
+                let (pos, yaw) = exit_light_pos(side, tube_y)
+                push_preset_entity(
+                    mut doc,
+                    mut created_ids,
+                    "light",
+                    "ez_fluorescent_tube_${side.name()}",
+                    move ["lighting", "preset:ez_dim_office", "tube"],
+                    pos,
+                    move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                        range: 520.0,
+                        color: cbrx.math.ColorRgb.new(255.0, 232.0, 198.0),
+                        intensity: 0.45,
+                        scattering: 0.5,
+                        tube_length: 0.5,
+                        tube_pitch: 0.0,
+                        tube_yaw: yaw,
+                    }),
+                )
+            }
+        }
+    } else {
+        // breach_blackout: minimal cool overhead silhouette light + faint emergency red strip.
+        push_preset_entity(
+            mut doc,
+            mut created_ids,
+            "light",
+            "blackout_dim_spot_center",
+            move ["lighting", "preset:breach_blackout", "blackout"],
+            cbrx.math.Vec3.new(0.0, lamp_y, 0.0),
+            move cbrx.schema.EntityKind.Spotlight(cbrx.schema.SpotlightData {
+                range: 650.0,
+                color: cbrx.math.ColorRgb.new(130.0, 150.0, 185.0),
+                intensity: 0.25,
+                has_sprite: false,
+                casts_shadows: true,
+                pitch: -90.0,
+                yaw: 0.0,
+                outer_cone_angle: 110.0,
+                scattering: 0.9,
+            }),
+        )
+        if exits.is_empty() {
+            push_preset_entity(
+                mut doc,
+                mut created_ids,
+                "light",
+                "blackout_exit_strip",
+                move ["lighting", "preset:breach_blackout", "tube"],
+                cbrx.math.Vec3.new(0.0, std.f64.min(240.0, tube_y), -320.0),
+                move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                    range: 420.0,
+                    color: cbrx.math.ColorRgb.new(220.0, 40.0, 40.0),
+                    intensity: 0.3,
+                    scattering: 0.85,
+                    tube_length: 0.25,
+                    tube_pitch: 0.0,
+                    tube_yaw: 0.0,
+                }),
+            )
+        } else {
+            let strip_y = std.f64.min(240.0, tube_y)
+            for side in exits {
+                let (pos, yaw) = exit_light_pos(side, strip_y)
+                push_preset_entity(
+                    mut doc,
+                    mut created_ids,
+                    "light",
+                    "blackout_exit_strip_${side.name()}",
+                    move ["lighting", "preset:breach_blackout", "tube"],
+                    pos,
+                    move cbrx.schema.EntityKind.Light(cbrx.schema.PointLightData {
+                        range: 420.0,
+                        color: cbrx.math.ColorRgb.new(220.0, 40.0, 40.0),
+                        intensity: 0.3,
+                        scattering: 0.85,
+                        tube_length: 0.25,
+                        tube_pitch: 0.0,
+                        tube_yaw: yaw,
+                    }),
+                )
+            }
+        }
+    }
+
+    push_preset_entity(
+        mut doc,
+        mut created_ids,
+        "probe",
+        "reflectionprobe_${preset}",
+        move ["lighting", "reflectionprobe", "preset:${preset}"],
+        probe_bounds.center(),
+        move cbrx.schema.EntityKind.ReflectionProbe(cbrx.schema.ReflectionProbeData {
+            bounds: probe_bounds,
+        }),
+    )
+
+    let created_n = created_ids.len()
+    let deleted_n = deleted_ids.len()
+    CommandOutcome {
+        created_ids,
+        deleted_ids,
+        summary: "Applied lighting preset '${preset}' (created ${created_n}, replaced ${deleted_n})",
+    }
+}
+
+/// Apply a single `Command` directly to a `RoomDocument` without modifying session history.
+pub fn apply_command(
+    mut doc: cbrx.schema.RoomDocument,
+    cmd: Command,
+) -> CommandOutcome fails { CommandError } {
+    match cmd {
+        .BuildRoomShell { wall_thickness, corridor_half_width, clear_existing } => {
+            exec_build_room_shell(mut doc, wall_thickness, corridor_half_width, clear_existing)?
+        }
+        .SetRoomMeta { meta, ceiling_height } => {
+            exec_set_room_meta(mut doc, meta, ceiling_height)?
+        }
+        .AddBox { name, group, min, max, wall_tex, floor_tex, ceil_tex, solid_collision } => {
+            exec_add_box(mut doc, name, group, min, max, wall_tex, floor_tex, ceil_tex, solid_collision)?
+        }
+        .AddCylinder { name, group, center, radius, height, sides, tex } => {
+            exec_add_cylinder(mut doc, name, group, center, radius, height, sides, tex)?
+        }
+        .AddWedge { name, group, min, max, slope_axis, tex } => {
+            exec_add_wedge(mut doc, name, group, min, max, slope_axis, tex)?
+        }
+        .AddStairs { name, group, min, max, steps, dir, tex } => {
+            exec_add_stairs(mut doc, name, group, min, max, steps, dir, tex)?
+        }
+        .AddArch { name, group, center, outer_r, inner_r, depth, segments, tex } => {
+            exec_add_arch(mut doc, name, group, center, outer_r, inner_r, depth, segments, tex)?
+        }
+        .AddPipeRun { name, start, end, radius, tex } => {
+            exec_add_pipe_run(mut doc, name, start, end, radius, tex)?
+        }
+        .AddWallTrim { name, min_x, max_x, min_z, max_z, y_bottom, height, depth, tex } => {
+            exec_add_wall_trim(mut doc, name, min_x, max_x, min_z, max_z, y_bottom, height, depth, tex)?
+        }
+        .CarveOpening { target_brush_id, hole } => {
+            exec_carve_opening(mut doc, target_brush_id, hole)?
+        }
+        .ClipBrush { target_brush_id, plane, keep } => {
+            exec_clip_brush(mut doc, target_brush_id, plane, keep)?
+        }
+        .TranslateObject { id, delta } => {
+            exec_translate_object(mut doc, id, delta)?
+        }
+        .DeleteObject { id } => {
+            exec_delete_object(mut doc, id)?
+        }
+        .ApplyMaterial { target_brush_id, texture, alpha, face_index } => {
+            exec_apply_material(mut doc, target_brush_id, texture, alpha, face_index)?
+        }
+        .ReplaceMaterial { old_texture, new_texture } => {
+            exec_replace_material(mut doc, old_texture, new_texture)?
+        }
+        .AddEntity { name, group, pos, kind } => {
+            exec_add_entity(mut doc, name, group, pos, kind)
+        }
+        .PlaceEntityRelative { anchor_name, offset, name, group, kind } => {
+            exec_place_entity_relative(mut doc, anchor_name, offset, name, group, kind)?
+        }
+        .UpdateEntityPos { id, pos } => {
+            exec_update_entity_pos(mut doc, id, pos)?
+        }
+        .AddAnchor { anchor } => {
+            exec_add_anchor(mut doc, anchor)?
+        }
+        .ApplyLightingPreset { preset } => {
+            exec_apply_lighting_preset(mut doc, preset)?
+        }
+    }
+}
+
+/// Create a fresh transactional `EditorSession` initialized with `doc`.
+pub fn EditorSession.new(doc: cbrx.schema.RoomDocument) -> EditorSession {
+    EditorSession {
+        doc: doc.clone(),
+        undo_stack: [],
+        redo_stack: [],
+        checkpoints: [],
+        active_tx_snapshot: .None,
+        active_tx_label: "",
+    }
+}
+
+/// Execute a single `Command` atomically. Records an undo entry unless a transaction is active.
+pub fn EditorSession.execute(
+    mut s: EditorSession,
+    label: str,
+    cmd: Command,
+) -> CommandOutcome fails { CommandError } {
+    let before = s.doc.clone()
+    let outcome = apply_command(mut s.doc, cmd) catch {
+        CommandError { code, message } => {
+            s.doc = before
+            fail CommandError { code, message }
+        }
+    }
+
+    if s.active_tx_snapshot.is_none() {
+        s.undo_stack.push(HistoryEntry {
+            label: label.clone(),
+            before,
+            after: s.doc.clone(),
+        })
+        s.redo_stack.clear()
+    }
+    outcome
+}
+
+/// Execute a batch of commands atomically: any failure rolls back all earlier edits in the batch
+/// and leaves `undo_stack` and `redo_stack` untouched.
+pub fn EditorSession.execute_batch(
+    mut s: EditorSession,
+    label: str,
+    cmds: Vec<Command>,
+) -> CommandOutcome fails { CommandError } {
+    if cmds.is_empty() {
+        return CommandOutcome {
+            summary: "Executed empty batch '${label}'",
+        }
+    }
+
+    let before = s.doc.clone()
+    let created_ids: Vec<str> = []
+    let modified_ids: Vec<str> = []
+    let deleted_ids: Vec<str> = []
+
+    for i in 0u64..cmds.len() {
+        let out = apply_command(mut s.doc, cmds[i]) catch {
+            CommandError { code, message } => {
+                s.doc = before
+                fail CommandError {
+                    code,
+                    message: "Batch '${label}' failed at command #${i}: ${message}",
+                }
+            }
+        }
+        created_ids.append_move(move out.created_ids)
+        modified_ids.append_move(move out.modified_ids)
+        deleted_ids.append_move(move out.deleted_ids)
+    }
+
+    if s.active_tx_snapshot.is_none() {
+        s.undo_stack.push(HistoryEntry {
+            label: label.clone(),
+            before,
+            after: s.doc.clone(),
+        })
+        s.redo_stack.clear()
+    }
+
+    CommandOutcome {
+        created_ids,
+        modified_ids,
+        deleted_ids,
+        summary: "Executed batch '${label}' (${cmds.len()} commands)",
+    }
+}
+
+/// Begin an explicit multi-command transaction that commits as one grouped Undo step.
+pub fn EditorSession.begin_transaction(
+    mut s: EditorSession,
+    label: str,
+) fails { CommandError } {
+    if s.active_tx_snapshot.is_some() {
+        fail cmd_err(
+            "transaction_active",
+            "Transaction '${s.active_tx_label}' is already active",
+        )
+    }
+    s.active_tx_snapshot = .Some(s.doc.clone())
+    s.active_tx_label = label.clone()
+}
+
+/// Commit the active transaction as a single grouped entry on `undo_stack`.
+pub fn EditorSession.commit_transaction(mut s: EditorSession) fails { CommandError } {
+    let snap = std.mem.replace(mut s.active_tx_snapshot, .None)
+    let .Some(before) = snap else {
+        fail cmd_err("no_active_transaction", "No active transaction to commit")
+    }
+    let tx_label = std.mem.replace(mut s.active_tx_label, "")
+    s.undo_stack.push(HistoryEntry {
+        label: tx_label,
+        before,
+        after: s.doc.clone(),
+    })
+    s.redo_stack.clear()
+}
+
+/// Roll back all edits since `begin_transaction`, restoring the pre-transaction document cleanly.
+pub fn EditorSession.rollback_transaction(mut s: EditorSession) fails { CommandError } {
+    let snap = std.mem.replace(mut s.active_tx_snapshot, .None)
+    let .Some(before) = snap else {
+        fail cmd_err("no_active_transaction", "No active transaction to rollback")
+    }
+    s.doc = before
+    s.active_tx_label = ""
+}
+
+/// Undo the most recent history entry, returning `true` if state was reverted.
+pub fn EditorSession.undo(mut s: EditorSession) -> bool {
+    if s.active_tx_snapshot.is_some() {
+        return false
+    }
+    let .Some(entry) = (try s.undo_stack.pop()).ok() else {
+        return false
+    }
+    s.doc = entry.before.clone()
+    s.redo_stack.push(move entry)
+    true
+}
+
+/// Redo the most recently undone history entry, returning `true` if state was re-applied.
+pub fn EditorSession.redo(mut s: EditorSession) -> bool {
+    if s.active_tx_snapshot.is_some() {
+        return false
+    }
+    let .Some(entry) = (try s.redo_stack.pop()).ok() else {
+        return false
+    }
+    s.doc = entry.after.clone()
+    s.undo_stack.push(move entry)
+    true
+}
+
+/// Save (or overwrite) a named room checkpoint for variant branching.
+pub fn EditorSession.create_checkpoint(mut s: EditorSession, name: str) {
+    for cp in mut s.checkpoints {
+        if cp.name == name {
+            cp.doc = s.doc.clone()
+            return
+        }
+    }
+    s.checkpoints.push(Checkpoint {
+        name: name.clone(),
+        doc: s.doc.clone(),
+    })
+}
+
+/// Restore a named checkpoint into `s.doc` (recorded as an undoable step when outside a transaction).
+pub fn EditorSession.restore_checkpoint(mut s: EditorSession, name: str) -> bool {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..s.checkpoints.len() {
+        if s.checkpoints[i].name == name {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return false
+    }
+    let before = s.doc.clone()
+    s.doc = s.checkpoints[idx].doc.clone()
+    if s.active_tx_snapshot.is_none() {
+        s.undo_stack.push(HistoryEntry {
+            label: "restore_checkpoint:${name}",
+            before,
+            after: s.doc.clone(),
+        })
+        s.redo_stack.clear()
+    }
+    true
+}
+
+/// List all saved checkpoint names in creation order.
+pub fn EditorSession.list_checkpoints(s: EditorSession) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(s.checkpoints.len())
+    for cp in s.checkpoints {
+        names.push(cp.name.clone())
+    }
+    names
+}
+
+priv fn push_unique_str(mut out: Vec<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    for existing in out {
+        if existing == val {
+            return
+        }
+    }
+    out.push(val.clone())
+}
+
+/// Build a typed compact LoD overview of the session's room document and history state.
+pub fn EditorSession.summary(s: EditorSession) -> SessionSummary {
+    let counts = EntityCounts {}
+    for ent in s.doc.entities {
+        match ent.kind {
+            .Light(_) => { counts.lights += 1 }
+            .Spotlight(_) => { counts.spotlights += 1 }
+            .PropMesh(_) => { counts.props += 1 }
+            .SaveScreen(_) => { counts.save_screens += 1 }
+            .Waypoint => { counts.waypoints += 1 }
+            .SoundEmitter(_) => { counts.sound_emitters += 1 }
+            .ReflectionProbe(_) => { counts.reflection_probes += 1 }
+            .Door(_) => { counts.doors += 1 }
+            .ItemSpawn(_) => { counts.item_spawns += 1 }
+            .Custom(_) => { counts.custom += 1 }
+        }
+    }
+
+    let textures: Vec<str> = []
+    for b in s.doc.brushes {
+        for f in b.faces {
+            push_unique_str(mut textures, f.material.texture)
+        }
+    }
+    for surf in s.doc.raw_surfaces {
+        push_unique_str(mut textures, surf.texture)
+    }
+
+    let anchors: Vec<str> = Vec.with_capacity(s.doc.anchors.len())
+    for a in s.doc.anchors {
+        anchors.push(a.name.clone())
+    }
+
+    let bounds = cbrx.csg.document_aabb(s.doc)
+    SessionSummary {
+        room_name: s.doc.meta.section_name.clone(),
+        zone: s.doc.meta.zone,
+        shape: s.doc.meta.shape,
+        target: s.doc.target,
+        ceiling_height: s.doc.ceiling_height,
+        bounds,
+        fits_cb2_cell: bounds.fits_cb2_cell(0.1),
+        brush_count: s.doc.brushes.len(),
+        raw_surface_count: s.doc.raw_surfaces.len(),
+        entity_count: s.doc.entities.len(),
+        entity_counts: counts,
+        textures,
+        anchors,
+        checkpoints: s.list_checkpoints(),
+        undo_depth: s.undo_stack.len(),
+        redo_depth: s.redo_stack.len(),
+        in_transaction: s.active_tx_snapshot.is_some(),
+        transaction_label: s.active_tx_label.clone(),
+    }
+}
+
+/// Encode a compact (~200-300 token) JSON LoD overview of the session for MCP inspection.
+pub fn EditorSession.summary_json(s: EditorSession) -> str {
+    std.json.encode(s.summary())
+}

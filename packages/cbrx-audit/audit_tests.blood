@@ -1,0 +1,521 @@
+namespace cbrx.audit
+
+priv fn has_issue_code(report: AuditReport, code: str) -> bool {
+    for iss in report.issues {
+        if iss.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_issue(report: AuditReport, code: str) -> Option<AuditIssue> {
+    for iss in report.issues {
+        if iss.code == code {
+            return .Some(iss.clone())
+        }
+    }
+    .None
+}
+
+test "fresh lcz hallway shell is cb2 ready and flags low visual detail" {
+    let doc = cbrx.schema.RoomDocument.new("lcz_hall_fresh", .Lcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    let report = run_audit(doc)
+    assert report.ready_for_cb2
+    assert report.error_count == 0
+    assert report.warning_count == 0
+    assert report.geometry_score == 100
+    assert report.aesthetic_count >= 1
+    assert has_issue_code(report, "LOW_VISUAL_DETAIL")
+    assert report.summary.contains("READY FOR CB2")
+    assert report.summary.contains("\n")
+
+    let .Some(low_detail) = find_issue(report, "LOW_VISUAL_DETAIL") else {
+        assert false
+        return
+    }
+    assert low_detail.severity == .Aesthetic
+    assert low_detail.category == .Aesthetics
+    assert !low_detail.suggested_fix.is_empty()
+}
+
+test "enriched room scores higher on detail and beauty than bare shell" {
+    let bare = cbrx.schema.RoomDocument.new("lcz_hall_bare", .Lcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut bare, 16.0, 256.0)
+    let bare_report = run_audit(bare)
+
+    let rich = cbrx.schema.RoomDocument.new("lcz_hall_rich", .Lcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut rich, 16.0, 256.0)
+
+    // Add flush wall baseboards/trim along both corridor walls (no overlap with shell walls at +-256).
+    let trim_e = cbrx.csg.make_uniform_box(
+        rich.alloc_id("trim"),
+        cbrx.math.Vec3.new(248.0, 0.0, -960.0),
+        cbrx.math.Vec3.new(256.0, 24.0, 960.0),
+        "metal_darker.jpg",
+    )
+    trim_e.name = "baseboard_east"
+    trim_e.group = "trim"
+    trim_e.tags = ["trim"]
+    rich.brushes.push(trim_e)
+
+    let trim_w = cbrx.csg.make_uniform_box(
+        rich.alloc_id("trim"),
+        cbrx.math.Vec3.new(-256.0, 0.0, -960.0),
+        cbrx.math.Vec3.new(-248.0, 24.0, 960.0),
+        "metal_darker.jpg",
+    )
+    trim_w.name = "baseboard_west"
+    trim_w.group = "trim"
+    trim_w.tags = ["trim"]
+    rich.brushes.push(trim_w)
+
+    // Add an overhead pipe run tucked cleanly under the east upper wall.
+    let pipe = cbrx.csg.make_uniform_box(
+        rich.alloc_id("pipe"),
+        cbrx.math.Vec3.new(224.0, 720.0, -960.0),
+        cbrx.math.Vec3.new(248.0, 744.0, 960.0),
+        "metal_darker.jpg",
+    )
+    pipe.name = "ceiling_pipe_east"
+    pipe.group = "pipes"
+    pipe.tags = ["pipe"]
+    rich.brushes.push(pipe)
+
+    // Add ceiling lamp prop models and balanced vestibule spotlights for rhythmic horror pools.
+    let lamp_c_id = rich.alloc_id("prop")
+    rich.entities.push(cbrx.schema.Entity {
+        id: lamp_c_id,
+        name: "lamp_center",
+        group: "props",
+        tags: ["lamp"],
+        pos: cbrx.math.Vec3.new(0.0, 796.0, 0.0),
+        kind: .PropMesh(cbrx.schema.PropMeshData {
+            model_name: "lamp_c",
+            has_collision: false,
+            color: cbrx.math.ColorRgb.new(230.0, 242.0, 255.0),
+        }),
+    })
+
+    let lamp_n_id = rich.alloc_id("prop")
+    rich.entities.push(cbrx.schema.Entity {
+        id: lamp_n_id,
+        name: "lamp_north",
+        group: "props",
+        tags: ["lamp"],
+        pos: cbrx.math.Vec3.new(0.0, 796.0, 640.0),
+        kind: .PropMesh(cbrx.schema.PropMeshData {
+            model_name: "lamp_c",
+            has_collision: false,
+            color: cbrx.math.ColorRgb.new(230.0, 242.0, 255.0),
+        }),
+    })
+
+    let spot_n_id = rich.alloc_id("light")
+    rich.entities.push(cbrx.schema.Entity {
+        id: spot_n_id,
+        name: "spot_north",
+        group: "lighting",
+        pos: cbrx.math.Vec3.new(0.0, 760.0, 640.0),
+        kind: .Spotlight(cbrx.schema.SpotlightData {
+            range: 950.0,
+            color: cbrx.math.ColorRgb.new(230.0, 242.0, 255.0),
+            intensity: 0.85,
+            pitch: -90.0,
+            outer_cone_angle: 140.0,
+            casts_shadows: true,
+        }),
+    })
+
+    let spot_s_id = rich.alloc_id("light")
+    rich.entities.push(cbrx.schema.Entity {
+        id: spot_s_id,
+        name: "spot_south",
+        group: "lighting",
+        pos: cbrx.math.Vec3.new(0.0, 760.0, -640.0),
+        kind: .Spotlight(cbrx.schema.SpotlightData {
+            range: 950.0,
+            color: cbrx.math.ColorRgb.new(230.0, 242.0, 255.0),
+            intensity: 0.85,
+            pitch: -90.0,
+            outer_cone_angle: 140.0,
+            casts_shadows: true,
+        }),
+    })
+
+    let fill_id = rich.alloc_id("light")
+    rich.entities.push(cbrx.schema.Entity {
+        id: fill_id,
+        name: "amb_fill_center",
+        group: "lighting",
+        pos: cbrx.math.Vec3.new(0.0, 220.0, 0.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 640.0,
+            color: cbrx.math.ColorRgb.new(210.0, 225.0, 245.0),
+            intensity: 0.25,
+        }),
+    })
+
+    // Add valid CB2 ambience sound emitter (3 = ventilation).
+    let sfx_id = rich.alloc_id("sfx")
+    rich.entities.push(cbrx.schema.Entity {
+        id: sfx_id,
+        name: "vent_hum",
+        group: "audio",
+        pos: cbrx.math.Vec3.new(0.0, 320.0, 0.0),
+        kind: .SoundEmitter(cbrx.schema.SoundEmitterData {
+            sound_id: 3,
+            range: 3.0,
+        }),
+    })
+
+    let rich_report = run_audit(rich)
+    assert rich_report.ready_for_cb2
+    assert rich_report.error_count == 0
+    assert rich_report.warning_count == 0
+    assert !has_issue_code(rich_report, "LOW_VISUAL_DETAIL")
+    assert !has_issue_code(rich_report, "ZONE_PALETTE_MISMATCH")
+    assert rich_report.detail_score > bare_report.detail_score
+    assert rich_report.lighting_score >= bare_report.lighting_score
+    assert rich_report.beauty_score > bare_report.beauty_score
+}
+
+test "broken room catches blocked doorway no lights overflow disconnected waypoints and zfighting" {
+    let doc = cbrx.schema.RoomDocument.new("broken_hcz", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Remove all Light, Spotlight, and ReflectionProbe entities.
+    let kept_ents: Vec<cbrx.schema.Entity> = []
+    for ent in doc.entities {
+        let drop = match ent.kind {
+            .Light(_) => true
+            .Spotlight(_) => true
+            .ReflectionProbe(_) => true
+            _ => false
+        }
+        if !drop {
+            kept_ents.push(ent.clone())
+        }
+    }
+    doc.entities = kept_ents
+
+    // 1. Blocked South doorway.
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "south_door_blocker",
+        cbrx.math.Vec3.new(-120.0, 0.0, -1016.0),
+        cbrx.math.Vec3.new(120.0, 320.0, -980.0),
+        "metal3.jpg",
+    ))
+
+    // 2. Partition wall splitting North/South waypoints -> WAYPOINTS_DISCONNECTED.
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "mid_partition",
+        cbrx.math.Vec3.new(-256.0, 0.0, -328.0),
+        cbrx.math.Vec3.new(256.0, 384.0, -312.0),
+        "metal3.jpg",
+    ))
+
+    // 3. Cell overflow brush extending to X = 1300 -> CELL_OVERFLOW.
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "overflow_wing",
+        cbrx.math.Vec3.new(900.0, 0.0, -128.0),
+        cbrx.math.Vec3.new(1300.0, 256.0, 128.0),
+        "metal3.jpg",
+    ))
+
+    // 4. Coplanar z-fighting pair inside the room -> Z_FIGHTING.
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "zfight_a",
+        cbrx.math.Vec3.new(-128.0, 0.0, 120.0),
+        cbrx.math.Vec3.new(0.0, 128.0, 152.0),
+        "metal3.jpg",
+    ))
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "zfight_b",
+        cbrx.math.Vec3.new(-64.0, 0.0, 120.0),
+        cbrx.math.Vec3.new(64.0, 128.0, 152.0),
+        "metal_darker.jpg",
+    ))
+
+    let report = run_audit(doc)
+    assert !report.ready_for_cb2
+    assert report.error_count >= 5
+    assert report.summary.contains("NOT READY FOR CB2")
+
+    let required_errors: Vec<str> = [
+        "DOORWAY_BLOCKED",
+        "NO_LIGHTS",
+        "CELL_OVERFLOW",
+        "WAYPOINTS_DISCONNECTED",
+        "Z_FIGHTING",
+    ]
+    for code in required_errors {
+        let .Some(iss) = find_issue(report, code) else {
+            assert false
+            return
+        }
+        assert iss.severity == .Error
+        assert !iss.suggested_fix.is_empty()
+    }
+
+    let .Some(blocked) = find_issue(report, "DOORWAY_BLOCKED") else {
+        assert false
+        return
+    }
+    assert blocked.object_ids.len() == 1
+    assert blocked.object_ids[0] == "south_door_blocker"
+    assert blocked.inspect_camera.target.z < -1000.0
+    assert blocked.inspect_camera.pos.z > blocked.inspect_camera.target.z
+
+    assert has_issue_code(report, "MISSING_REFLECTION_PROBE")
+}
+
+test "zone palette mismatch flags whitewall in hcz and metal in lcz" {
+    let hcz_doc = cbrx.schema.RoomDocument.new("hcz_white_mismatch", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut hcz_doc, 16.0, 256.0)
+    // Paint all HCZ walls with white LCZ concrete.
+    for bi in 0u64..hcz_doc.brushes.len() {
+        for fi in 0u64..hcz_doc.brushes[bi].faces.len() {
+            if hcz_doc.brushes[bi].faces[fi].material.texture == "metal3.jpg" {
+                hcz_doc.brushes[bi].faces[fi].material.texture = "whitewall.png"
+            }
+        }
+    }
+
+    let hcz_report = run_audit(hcz_doc)
+    assert has_issue_code(hcz_report, "ZONE_PALETTE_MISMATCH")
+    let .Some(pm) = find_issue(hcz_report, "ZONE_PALETTE_MISMATCH") else {
+        assert false
+        return
+    }
+    assert pm.category == .Materials
+    assert !pm.object_ids.is_empty()
+    assert !pm.suggested_fix.is_empty()
+
+    let lcz_doc = cbrx.schema.RoomDocument.new("lcz_metal_mismatch", .Lcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut lcz_doc, 16.0, 256.0)
+    for bi in 0u64..lcz_doc.brushes.len() {
+        for fi in 0u64..lcz_doc.brushes[bi].faces.len() {
+            if lcz_doc.brushes[bi].faces[fi].material.texture == "whitewall.png" {
+                lcz_doc.brushes[bi].faces[fi].material.texture = "metal3.jpg"
+            }
+        }
+    }
+
+    let lcz_report = run_audit(lcz_doc)
+    assert has_issue_code(lcz_report, "ZONE_PALETTE_MISMATCH")
+}
+
+test "secondary checks cover empty room invalid brush bad section itemspawn sound uv lighting and json" {
+    // 1. Empty room with invalid section name.
+    let empty_doc = cbrx.schema.RoomDocument.new("bad section [name]", .Ez, .DeadEnd)
+    let empty_rep = run_audit(empty_doc)
+    assert !empty_rep.ready_for_cb2
+    assert empty_rep.geometry_score == 0
+    assert empty_rep.lighting_score == 0
+    assert empty_rep.detail_score == 0
+    assert has_issue_code(empty_rep, "EMPTY_ROOM")
+    assert has_issue_code(empty_rep, "BAD_SECTION_NAME")
+    assert has_issue_code(empty_rep, "MISSING_EXIT_WAYPOINT")
+    assert has_issue_code(empty_rep, "MISSING_CENTER_WAYPOINT")
+
+    // 2. Invalid brush, stretched UV, ItemSpawn, unknown sound ID, overexposure, and floor shift.
+    let doc = cbrx.schema.RoomDocument.new("audit_extras", .Ez, .DeadEnd)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Degenerate brush (< 4 faces).
+    doc.brushes.push(cbrx.schema.Brush {
+        id: "bad_brush_1",
+        faces: [],
+    })
+
+    // Stretched UV on a valid brush.
+    let stretched = cbrx.csg.make_uniform_box(
+        "stretched_pillar",
+        cbrx.math.Vec3.new(180.0, 0.0, -200.0),
+        cbrx.math.Vec3.new(220.0, 200.0, -160.0),
+        "officewall.jpg",
+    )
+    stretched.faces[0].material.u_scale = 6.0
+    stretched.faces[0].material.v_scale = 1.0
+    doc.brushes.push(stretched)
+
+    // ItemSpawn and invalid sound ID (99).
+    doc.entities.push(cbrx.schema.Entity {
+        id: "item_1",
+        pos: cbrx.math.Vec3.new(0.0, 40.0, 0.0),
+        kind: .ItemSpawn(cbrx.schema.ItemSpawnData {
+            item_template: "Level 1 Key Card",
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "sfx_bad",
+        pos: cbrx.math.Vec3.new(0.0, 200.0, 0.0),
+        kind: .SoundEmitter(cbrx.schema.SoundEmitterData {
+            sound_id: 99,
+            range: 4.0,
+        }),
+    })
+
+    // Blow out lighting across the corridor for OVEREXPOSED.
+    doc.entities.push(cbrx.schema.Entity {
+        id: "mega_light_1",
+        pos: cbrx.math.Vec3.new(0.0, 180.0, 0.0),
+        kind: .Light(cbrx.schema.PointLightData { range: 1200.0, intensity: 2.0 }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "mega_light_2",
+        pos: cbrx.math.Vec3.new(0.0, 180.0, -512.0),
+        kind: .Light(cbrx.schema.PointLightData { range: 1200.0, intensity: 2.0 }),
+    })
+
+    let rep = run_audit(doc)
+    assert !rep.ready_for_cb2
+    assert has_issue_code(rep, "INVALID_BRUSH")
+    assert has_issue_code(rep, "STRETCHED_UV")
+    assert has_issue_code(rep, "COMPANION_AS_NEEDED")
+    assert has_issue_code(rep, "UNKNOWN_SOUND_ID")
+    assert has_issue_code(rep, "OVEREXPOSED")
+
+    // 3. JSON serialization round-trip of full AuditReport.
+    let encoded = std.json.encode(rep)
+    let decoded = std.json.decode<AuditReport>(encoded)?
+    assert decoded.ready_for_cb2 == rep.ready_for_cb2
+    assert decoded.error_count == rep.error_count
+    assert decoded.warning_count == rep.warning_count
+    assert decoded.aesthetic_count == rep.aesthetic_count
+    assert decoded.beauty_score == rep.beauty_score
+    assert decoded.geometry_score == rep.geometry_score
+    assert decoded.lighting_score == rep.lighting_score
+    assert decoded.detail_score == rep.detail_score
+    assert decoded.issues.len() == rep.issues.len()
+    assert decoded.summary == rep.summary
+}
+
+test "flat lighting floor misalignment and cell overflow warning with disable_overlap_check" {
+    // Floor shifted up by 48 units + disable_overlap_check overflow + flat uniform lighting.
+    let doc = cbrx.schema.RoomDocument.new("flat_shifted", .Hcz, .DeadEnd)
+    doc.meta.disable_overlap_check = true
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Shift floor_center up to Y = 48 (breaks Y = 0.0 seam).
+    let rebuilt: Vec<cbrx.schema.Brush> = []
+    for b in doc.brushes {
+        if b.name == "floor_center" {
+            let shifted = cbrx.csg.make_box(
+                b.id,
+                cbrx.math.Vec3.new(-272.0, 32.0, -1024.0),
+                cbrx.math.Vec3.new(272.0, 48.0, 272.0),
+                "metal3.jpg",
+                "metalfloor.jpg",
+                "metal_darker.jpg",
+            )
+            shifted.name = b.name.clone()
+            shifted.tags = ["shell"]
+            rebuilt.push(shifted)
+        } else {
+            rebuilt.push(b.clone())
+        }
+    }
+    doc.brushes = rebuilt
+
+    // Add an overflowing brush while disable_overlap_check == true -> Warning (not Error).
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "allowed_overflow",
+        cbrx.math.Vec3.new(960.0, 0.0, -64.0),
+        cbrx.math.Vec3.new(1200.0, 128.0, 64.0),
+        "metal3.jpg",
+    ))
+
+    // Replace lighting with evenly distributed dim omni lights -> FLAT_LIGHTING.
+    let non_lights: Vec<cbrx.schema.Entity> = []
+    for ent in doc.entities {
+        let is_l = match ent.kind {
+            .Light(_) => true
+            .Spotlight(_) => true
+            _ => false
+        }
+        if !is_l {
+            non_lights.push(ent.clone())
+        }
+    }
+    doc.entities = non_lights
+    let zs: Vec<f64> = [-800.0, -400.0, 0.0]
+    for z in zs {
+        doc.entities.push(cbrx.schema.Entity {
+            id: doc.alloc_id("flat_l"),
+            pos: cbrx.math.Vec3.new(0.0, 240.0, z),
+            kind: .Light(cbrx.schema.PointLightData {
+                range: 2400.0,
+                intensity: 0.2,
+            }),
+        })
+    }
+
+    let rep = run_audit(doc)
+    assert has_issue_code(rep, "FLOOR_MISALIGNED")
+    assert has_issue_code(rep, "FLAT_LIGHTING")
+    let .Some(ov) = find_issue(rep, "CELL_OVERFLOW") else {
+        assert false
+        return
+    }
+    assert ov.severity == .Warning
+}
+
+test "non-coplanar brush overlap dark corners uv aspect ratio and legacy rmesh target" {
+    let doc = cbrx.schema.RoomDocument.new("edge_checks", .Lcz, .Hallway)
+    doc.target = .RoomMesh2
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Remove reflection probe: RoomMesh2 target should NOT emit MISSING_REFLECTION_PROBE.
+    let kept: Vec<cbrx.schema.Entity> = []
+    for ent in doc.entities {
+        if !(ent.kind is .ReflectionProbe(_)) {
+            kept.push(ent.clone())
+        }
+    }
+    doc.entities = kept
+
+    // Add non-coplanar volumetrically overlapping pair -> BRUSH_OVERLAP Warning (not Z_FIGHTING).
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "ov_box_a",
+        cbrx.math.Vec3.new(120.0, 10.0, -40.0),
+        cbrx.math.Vec3.new(200.0, 110.0, 40.0),
+        "concretefloor.jpg",
+    ))
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "ov_box_b",
+        cbrx.math.Vec3.new(160.0, 30.0, -20.0),
+        cbrx.math.Vec3.new(230.0, 90.0, 20.0),
+        "concretefloor.jpg",
+    ))
+
+    // Add a brush whose u_scale/v_scale are individually in [0.25..4.0] but aspect ratio > 2.5.
+    let aspect_box = cbrx.csg.make_uniform_box(
+        "aspect_uv_box",
+        cbrx.math.Vec3.new(-220.0, 10.0, -40.0),
+        cbrx.math.Vec3.new(-160.0, 90.0, 40.0),
+        "concretefloor.jpg",
+    )
+    aspect_box.faces[0].material.u_scale = 1.0
+    aspect_box.faces[0].material.v_scale = 0.35
+    doc.brushes.push(aspect_box)
+
+    let rep = run_audit(doc)
+    assert rep.ready_for_cb2
+    assert rep.error_count == 0
+    assert !has_issue_code(rep, "MISSING_REFLECTION_PROBE")
+    assert !has_issue_code(rep, "Z_FIGHTING")
+    assert has_issue_code(rep, "BRUSH_OVERLAP")
+    assert has_issue_code(rep, "DARK_CORNERS")
+    assert has_issue_code(rep, "STRETCHED_UV")
+
+    let .Some(ov_iss) = find_issue(rep, "BRUSH_OVERLAP") else {
+        assert false
+        return
+    }
+    assert ov_iss.severity == .Warning
+    assert ov_iss.category == .Geometry
+}

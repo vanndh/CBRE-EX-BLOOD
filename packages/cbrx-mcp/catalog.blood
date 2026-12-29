@@ -1,0 +1,329 @@
+namespace cbrx.mcp
+
+priv struct ToolDef {
+    name: str
+    title: str
+    description: str
+    schema_raw: str
+    read_only: bool
+    destructive: bool
+    idempotent: bool
+}
+
+priv fn make_tool(move def: ToolDef) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(def.schema_raw)?
+    let t = mcp.Tool.new(move def.name, move def.description, move schema)
+        .with_title(move def.title)
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(def.read_only),
+            destructive_hint: .Some(def.destructive),
+            idempotent_hint: .Some(def.idempotent),
+            open_world_hint: .Some(false),
+        })
+    t
+}
+
+/// Builds the full list of active room and CB2 Knowledge Base resources exposed by `cbrx.mcp`.
+pub fn build_resource_list() -> Vec<mcp.Resource> {
+    let items: Vec<mcp.Resource> = [
+        mcp.Resource {
+            uri: "room://active/summary",
+            name: "active-room-summary",
+            title: .Some("Active Room Summary"),
+            description: .Some("Compact (~300-token) LoD overview of the active CB2 room, bounds, entity counts, anchors, checkpoints, and audit scores."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "room://active/scene-graph",
+            name: "active-room-scene-graph",
+            title: .Some("Active Room Scene Graph"),
+            description: .Some("Structured brush/surface hierarchy, groups, tags, textures, and bounding boxes for the active room."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "room://active/entities",
+            name: "active-room-entities",
+            title: .Some("Active Room Entities"),
+            description: .Some("Full JSON list of entities and semantic anchors in the active CB2 room."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "room://active/audit",
+            name: "active-room-audit",
+            title: .Some("Active Room Audit Report"),
+            description: .Some("Deterministic CB2 compliance, geometry, doorway, waypoint, lighting, and horror-aesthetics audit report."),
+            mime_type: .Some("application/json"),
+        },
+    ]
+
+    let articles = cbrx.kb.list_articles()
+    for art in move articles {
+        let res_name = art.uri.replace("docs://", "").replace("/", "-")
+        items.push(mcp.Resource {
+            uri: art.uri,
+            name: res_name,
+            title: .Some(art.title),
+            description: .Some(art.summary),
+            mime_type: .Some("text/markdown"),
+        })
+    }
+    items
+}
+
+/// Builds the curated MCP prompt templates for AI-assisted CB2 room design.
+pub fn build_prompt_list() -> Vec<mcp.Prompt> {
+    [
+        mcp.Prompt {
+            name: "design_cb2_room",
+            title: .Some("Design SCP: CB2 Room"),
+            description: .Some("End-to-end guided workflow for creating a production-quality CB2 v2.1.5 room with shell, architecture detail, lighting, audit, and visual verification."),
+            arguments: [
+                mcp.Prompt.Argument {
+                    name: "zone",
+                    description: .Some("CB2 facility zone: lcz, hcz, ez, or other"),
+                    required: .Some(true),
+                },
+                mcp.Prompt.Argument {
+                    name: "shape",
+                    description: .Some("rooms.ini Shape: 1, 2, 2C, 3, 4, or custom"),
+                    required: .Some(true),
+                },
+                mcp.Prompt.Argument {
+                    name: "theme",
+                    description: .Some("Architectural and narrative theme (e.g. 'flooded maintenance junction', 'sterile observation corridor')"),
+                    required: .Some(true),
+                },
+            ],
+        },
+        mcp.Prompt {
+            name: "relight_horror_room",
+            title: .Some("Relight CB2 Horror Room"),
+            description: .Some("Iterative PBR lighting and mood pass using lighting presets, spotlights, tube lights, lux heatmap inspection, and visual diff."),
+            arguments: [
+                mcp.Prompt.Argument {
+                    name: "mood",
+                    description: .Some("Target lighting mood (e.g. 'clinical tension', 'red containment lockdown', 'post-breach blackout')"),
+                    required: .Some(true),
+                },
+            ],
+        },
+        mcp.Prompt {
+            name: "fix_audit_issues",
+            title: .Some("Fix CB2 Audit Issues"),
+            description: .Some("Systematically inspect run_audit findings, repair all errors and warnings via atomic apply_batch calls, and re-verify readiness."),
+            arguments: [],
+        },
+        mcp.Prompt {
+            name: "port_legacy_room",
+            title: .Some("Port Legacy Room to CB2 RoomMesh2.1"),
+            description: .Some("Import a legacy .rmesh or .cbrx.json room, modernize lighting/probes/waypoints for CB2 v2.1.5, audit, and export safely."),
+            arguments: [
+                mcp.Prompt.Argument {
+                    name: "source_path",
+                    description: .Some("Filesystem path to the source .rmesh or .cbrx.json file"),
+                    required: .Some(true),
+                },
+                mcp.Prompt.Argument {
+                    name: "shape",
+                    description: .Some("Target rooms.ini Shape: 1, 2, 2C, 3, 4, or custom"),
+                    required: .Some(true),
+                },
+            ],
+        },
+    ]
+}
+
+/// Builds the complete validated `mcp.Catalog` with all 20 CBRE-EX tools, resources, and prompts.
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        make_tool(ToolDef {
+            name: "room_new",
+            title: "Create New CB2 Room",
+            description: "Create a new SCP: CB2 room document in the active session, optionally generating a canonical 2048x2048 leak-free room shell with doorways, waypoints, anchors, starter lighting, and reflection probe.",
+            schema_raw: r#"{"type":"object","properties":{"name":{"type":"string","description":"rooms.ini section_name (e.g. custom_hcz_corner)"},"zone":{"type":"string","enum":["lcz","hcz","ez","other"],"description":"Facility zone (default lcz)"},"shape":{"type":"string","enum":["1","2","2C","3","4","custom"],"description":"CB2 Shape exit layout (default 2)"},"build_shell":{"type":"boolean","default":true,"description":"Build canonical CB2 shell immediately"},"wall_thickness":{"type":"number","default":32.0,"description":"Shell wall/floor/ceiling thickness in room units"},"corridor_half_width":{"type":"number","default":256.0,"description":"Corridor half-width in room units (0 or >=960 for full cell)"}},"required":["name"]}"#, 
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+        })?,
+        make_tool(ToolDef {
+            name: "room_load",
+            title: "Load Room File",
+            description: "Load an existing .cbrx.json source document OR import a binary CB2/legacy .rmesh file automatically based on file extension.",
+            schema_raw: r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to a .cbrx.json or .rmesh file on disk"}},"required":["path"]}"#,
+            read_only: false,
+            destructive: true,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "room_save",
+            title: "Save Room Document",
+            description: "Write the active room document as pretty-printed .cbrx.json. Refuses any path inside configured read-only stock game roots.",
+            schema_raw: r#"{"type":"object","properties":{"path":{"type":"string","description":"Output .cbrx.json path outside protected game roots"}},"required":["path"]}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "room_summary",
+            title: "Active Room Summary",
+            description: "Return a compact (~300-token) LoD overview of the active room including zone, shape, bounds, counts, textures, anchors, checkpoints, undo/redo depths, and audit scores.",
+            schema_raw: r#"{"type":"object","properties":{}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "room_inspect_objects",
+            title: "Inspect Room Objects",
+            description: "Inspect detailed brushes (with AABBs/faces), entities, and/or semantic anchors in the active room, optionally filtered by group or exact id.",
+            schema_raw: r#"{"type":"object","properties":{"scope":{"type":"string","enum":["brushes","entities","anchors","all"],"default":"all","description":"Which object collection to inspect"},"group":{"type":"string","description":"Optional group name filter"},"id":{"type":"string","description":"Optional exact object id or anchor name filter"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "apply_batch",
+            title: "Apply Atomic Command Batch",
+            description: "Atomically execute a sequence of cbrx.commands.Command operations as a single undoable transaction. Rolls back completely on any error. Optionally attaches an AuditReport and a 3x2 base64 PNG contact sheet.",
+            schema_raw: r#"{"type":"object","properties":{"label":{"type":"string","description":"Human-readable undo label for this batch"},"commands":{"type":"array","items":{"type":"object"},"description":"Ordered array of cbrx.commands.Command JSON objects"},"include_audit":{"type":"boolean","default":true,"description":"Include AuditReport summary in response"},"include_render":{"type":"boolean","default":false,"description":"Attach a 3x2 lit contact sheet PNG image block"},"tile_w":{"type":"integer","default":240,"minimum":32,"maximum":1024},"tile_h":{"type":"integer","default":180,"minimum":32,"maximum":1024}},"required":["label","commands"]}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+        })?,
+        make_tool(ToolDef {
+            name: "build_room_shell",
+            title: "Build CB2 Room Shell",
+            description: "Generate a canonical 2048x2048 CB2 room shell matching the active document's zone, shape, and ceiling height, complete with 192x320 doorway cutouts, waypoints, anchors, lighting, and reflection probe.",
+            schema_raw: r#"{"type":"object","properties":{"wall_thickness":{"type":"number","default":32.0},"corridor_half_width":{"type":"number","default":256.0},"clear_existing":{"type":"boolean","default":true}}}"#,
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+        })?,
+        make_tool(ToolDef {
+            name: "place_relative",
+            title: "Place Entity Relative to Anchor",
+            description: "Place a typed CB2 entity (Light, Spotlight, PropMesh, SaveScreen, Waypoint, SoundEmitter, ReflectionProbe, Door, ItemSpawn, Custom) at a local (right, up, forward) offset from a named semantic anchor.",
+            schema_raw: r#"{"type":"object","properties":{"anchor_name":{"type":"string","description":"Name of an existing room anchor (e.g. center_floor, doorway_south)"},"offset":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"],"description":"Anchor-local offset (x=right, y=up, z=forward)"},"name":{"type":"string","description":"Entity label"},"group":{"type":"string","default":"entities"},"kind":{"type":"object","description":"cbrx.schema.EntityKind JSON payload"}},"required":["anchor_name","offset","name","kind"]}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+        })?,
+        make_tool(ToolDef {
+            name: "apply_lighting_preset",
+            title: "Apply CB2 Lighting Preset",
+            description: "Replace room lighting and reflection probe with a curated CB2 Deferred PBR horror lighting preset.",
+            schema_raw: r#"{"type":"object","properties":{"preset":{"type":"string","enum":["lcz_sterile","hcz_emergency_red","ez_dim_office","breach_blackout"],"description":"Curated CB2 PBR lighting preset name"}},"required":["preset"]}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "undo",
+            title: "Undo Last Edit",
+            description: "Revert the most recent command or batch on the editor undo stack.",
+            schema_raw: r#"{"type":"object","properties":{}}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+        })?,
+        make_tool(ToolDef {
+            name: "redo",
+            title: "Redo Last Undone Edit",
+            description: "Re-apply the most recently undone command or batch from the redo stack.",
+            schema_raw: r#"{"type":"object","properties":{}}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+        })?,
+        make_tool(ToolDef {
+            name: "checkpoint_create",
+            title: "Create Named Checkpoint",
+            description: "Save or overwrite a named snapshot of the current room document for A/B branching and visual diffing.",
+            schema_raw: r#"{"type":"object","properties":{"name":{"type":"string","description":"Unique checkpoint label (e.g. v1, before_relight)"}},"required":["name"]}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "checkpoint_restore",
+            title: "Restore Named Checkpoint",
+            description: "Restore a previously saved named checkpoint into the active document as an undoable step.",
+            schema_raw: r#"{"type":"object","properties":{"name":{"type":"string","description":"Name of checkpoint to restore"}},"required":["name"]}"#,
+            read_only: false,
+            destructive: true,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "checkpoint_list",
+            title: "List Checkpoints",
+            description: "Return the list of all saved checkpoint names in creation order.",
+            schema_raw: r#"{"type":"object","properties":{}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "render_views",
+            title: "Render Visual Room Views",
+            description: "Render the active room offscreen as either a 3x2 multi-angle contact sheet or a custom camera view in lit, normals, lux, collision, or wireframe pass. Returns a real image/png visual content block plus metadata.",
+            schema_raw: r#"{"type":"object","properties":{"mode":{"type":"string","enum":["contact_sheet","camera"],"default":"contact_sheet"},"pass":{"type":"string","enum":["lit","normals","lux","collision","wireframe"],"default":"lit"},"width":{"type":"integer","default":240,"minimum":32,"maximum":1024},"height":{"type":"integer","default":180,"minimum":32,"maximum":1024},"camera_pos":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]},"camera_target":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]},"fov_deg":{"type":"number","default":75.0},"save_png_path":{"type":"string","description":"Optional path to also write the rendered PNG on disk (blocked inside protected game roots)"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "render_diff",
+            title: "Render Visual Diff Against Checkpoint",
+            description: "Render a 3x2 contact sheet of both a saved checkpoint and the active room, returning a highlighted visual diff PNG (cyan=brightened/added, magenta=darkened/occluded) plus VisualDiffSummary JSON.",
+            schema_raw: r#"{"type":"object","properties":{"checkpoint_name":{"type":"string","description":"Saved checkpoint name to compare against"},"tile_w":{"type":"integer","default":200,"minimum":32,"maximum":1024},"tile_h":{"type":"integer","default":150,"minimum":32,"maximum":1024},"tolerance":{"type":"integer","default":8,"minimum":0,"maximum":255}},"required":["checkpoint_name"]}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "run_audit",
+            title: "Run CB2 Room Audit",
+            description: "Run the deterministic CB2 structural, 2048 cell, 192x320 doorway, waypoint connectivity, lighting exposure, material palette, and horror-aesthetics audit.",
+            schema_raw: r#"{"type":"object","properties":{}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "probe_spatial",
+            title: "Spatial Geometry Probe",
+            description: "Query the room's BVH spatial index: raycast, line-of-sight (los), floor height below, ceiling height above, or player/NPC capsule clearance.",
+            schema_raw: r#"{"type":"object","properties":{"op":{"type":"string","enum":["raycast","los","floor","ceiling","capsule"]},"origin":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]},"dir":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]},"target":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]},"max_dist":{"type":"number","default":2048.0},"radius":{"type":"number","default":32.0},"height":{"type":"number","default":160.0}},"required":["op","origin"]}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "export_cb2",
+            title: "Export CB2 RoomMesh2.1 Package",
+            description: "Triangulate all brushes and raw surfaces and export a byte-accurate CB2 RoomMesh2.1 .rmesh binary, optional Wavefront .obj, optional companion AngelScript .as spawner, addons.jsonc snippet, and optional full-stock-merged rooms.ini. Strictly refuses any output path inside readonly_game_roots.",
+            schema_raw: r#"{"type":"object","properties":{"out_rmesh_path":{"type":"string","description":"Destination .rmesh output path"},"out_obj_path":{"type":"string","description":"Optional Wavefront .obj export path"},"out_as_path":{"type":"string","description":"Optional companion AngelScript .as export path"},"stock_rooms_ini_path":{"type":"string","description":"Optional read-only stock Data/rooms.ini path to merge onto"},"out_rooms_ini_path":{"type":"string","description":"Optional output path for the full-stock-merged rooms.ini"},"base_url":{"type":"string","default":"http://127.0.0.1:8080","description":"Base HTTP content URL for the generated addons.jsonc snippet"}},"required":["out_rmesh_path"]}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+        })?,
+        make_tool(ToolDef {
+            name: "kb_search",
+            title: "Search CB2 Knowledge Base",
+            description: "Query curated CB2 v2.1.5 architecture, Deferred PBR lighting, LoadRMesh entity, DoorKeycards, room ambience, Commonness sums, .cbpak, and AngelScript documentation.",
+            schema_raw: r#"{"type":"object","properties":{"query":{"type":"string","default":"","description":"Case-insensitive search keyword (empty lists all articles)"},"uri":{"type":"string","description":"Optional exact docs://cb2/* URI to fetch full article"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        })?,
+    ]
+
+    let resources = build_resource_list()
+    let prompts = build_prompt_list()
+
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools,
+        resources: .Static { items: resources },
+        prompts: .Static { items: prompts },
+    })?
+}

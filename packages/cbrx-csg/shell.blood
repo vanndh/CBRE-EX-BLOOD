@@ -1,0 +1,484 @@
+namespace cbrx.csg
+
+priv fn has_side(sides: Vec<cbrx.schema.Side>, target: cbrx.schema.Side) -> bool {
+    for s in sides {
+        if s == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_shell_box(
+    mut doc: cbrx.schema.RoomDocument,
+    label: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    wall_tex: str,
+    floor_tex: str,
+    ceil_tex: str,
+) {
+    let bid = doc.alloc_id("brush")
+    let b = make_box(bid, min, max, wall_tex, floor_tex, ceil_tex)
+    b.name = label.clone()
+    b.group = "architecture"
+    b.tags = ["shell"]
+    doc.brushes.push(b)
+}
+
+priv fn push_carved_wall(
+    mut doc: cbrx.schema.RoomDocument,
+    label: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    doorway: cbrx.math.Aabb,
+    wall_tex: str,
+    floor_tex: str,
+    ceil_tex: str,
+) {
+    let raw = make_box("_tmp_wall", min, max, wall_tex, floor_tex, ceil_tex)
+    let carved = carve_aabb(raw, doorway)
+    carved.reverse()
+    let idx: u64 = 0
+    while (try carved.pop()).ok() is .Some(piece) {
+        piece.id = doc.alloc_id("brush")
+        piece.name = "${label}_${idx}"
+        piece.group = "architecture"
+        piece.tags = ["shell", "doorway_wall"]
+        doc.brushes.push(piece)
+        idx += 1
+    }
+}
+
+priv fn doorway_aabb(side: cbrx.schema.Side, inner_cell: f64) -> cbrx.math.Aabb {
+    let half_cell = cbrx.math.CELL_HALF
+    let dw = cbrx.math.DOOR_HALF_WIDTH
+    let dh = cbrx.math.DOOR_HEIGHT
+    match side {
+        .North => cbrx.math.Aabb.from_min_max(
+            cbrx.math.Vec3.new(-dw, 0.0, inner_cell - 1.0),
+            cbrx.math.Vec3.new(dw, dh, half_cell + 1.0),
+        )
+        .South => cbrx.math.Aabb.from_min_max(
+            cbrx.math.Vec3.new(-dw, 0.0, -half_cell - 1.0),
+            cbrx.math.Vec3.new(dw, dh, -inner_cell + 1.0),
+        )
+        .East => cbrx.math.Aabb.from_min_max(
+            cbrx.math.Vec3.new(inner_cell - 1.0, 0.0, -dw),
+            cbrx.math.Vec3.new(half_cell + 1.0, dh, dw),
+        )
+        .West => cbrx.math.Aabb.from_min_max(
+            cbrx.math.Vec3.new(-half_cell - 1.0, 0.0, -dw),
+            cbrx.math.Vec3.new(-inner_cell + 1.0, dh, dw),
+        )
+    }
+}
+
+/// Populate `doc` with a leak-free, canonical CB2 2048x2048 (-1024..1024) room shell,
+/// canonical 192x320 doorway openings, waypoints, semantic anchors, starter spotlight, and reflection probe.
+pub fn build_cb2_room_shell(
+    mut doc: cbrx.schema.RoomDocument,
+    wall_thickness: f64,
+    corridor_half_width: f64,
+) {
+    let half_cell = cbrx.math.CELL_HALF
+    let t = if wall_thickness > 1.0 { wall_thickness } else { 16.0 }
+    let inner_cell = half_cell - t
+    let h = if doc.ceiling_height >= cbrx.math.DOOR_HEIGHT + 16.0 {
+        doc.ceiling_height
+    } else {
+        let def_h = doc.meta.zone.default_ceiling()
+        doc.ceiling_height = def_h
+        def_h
+    }
+
+    let wall_tex = doc.meta.zone.default_wall_tex()
+    let floor_tex = doc.meta.zone.default_floor_tex()
+    let ceil_tex = doc.meta.zone.default_ceiling_tex()
+
+    let exits = doc.meta.shape.exit_sides()
+    let has_n = has_side(exits, .North)
+    let has_s = has_side(exits, .South)
+    let has_e = has_side(exits, .East)
+    let has_w = has_side(exits, .West)
+
+    let use_full_cell = corridor_half_width <= 0.0 || corridor_half_width >= inner_cell - t
+    let hw = if use_full_cell {
+        inner_cell
+    } else {
+        std.f64.max(corridor_half_width, cbrx.math.DOOR_HALF_WIDTH)
+    }
+    let outer_hw = hw + t
+
+    if use_full_cell {
+        // Full 2048x2048 cell shell.
+        push_shell_box(
+            mut doc,
+            "floor_main",
+            cbrx.math.Vec3.new(-half_cell, -t, -half_cell),
+            cbrx.math.Vec3.new(half_cell, 0.0, half_cell),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        )
+        push_shell_box(
+            mut doc,
+            "ceiling_main",
+            cbrx.math.Vec3.new(-half_cell, h, -half_cell),
+            cbrx.math.Vec3.new(half_cell, h + t, half_cell),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        )
+
+        let n_min = cbrx.math.Vec3.new(-half_cell, 0.0, inner_cell)
+        let n_max = cbrx.math.Vec3.new(half_cell, h, half_cell)
+        if has_n {
+            push_carved_wall(mut doc, "wall_north", n_min, n_max, doorway_aabb(.North, inner_cell), wall_tex, floor_tex, ceil_tex)
+        } else {
+            push_shell_box(mut doc, "wall_north", n_min, n_max, wall_tex, floor_tex, ceil_tex)
+        }
+
+        let s_min = cbrx.math.Vec3.new(-half_cell, 0.0, -half_cell)
+        let s_max = cbrx.math.Vec3.new(half_cell, h, -inner_cell)
+        if has_s {
+            push_carved_wall(mut doc, "wall_south", s_min, s_max, doorway_aabb(.South, inner_cell), wall_tex, floor_tex, ceil_tex)
+        } else {
+            push_shell_box(mut doc, "wall_south", s_min, s_max, wall_tex, floor_tex, ceil_tex)
+        }
+
+        let e_min = cbrx.math.Vec3.new(inner_cell, 0.0, -inner_cell)
+        let e_max = cbrx.math.Vec3.new(half_cell, h, inner_cell)
+        if has_e {
+            push_carved_wall(mut doc, "wall_east", e_min, e_max, doorway_aabb(.East, inner_cell), wall_tex, floor_tex, ceil_tex)
+        } else {
+            push_shell_box(mut doc, "wall_east", e_min, e_max, wall_tex, floor_tex, ceil_tex)
+        }
+
+        let w_min = cbrx.math.Vec3.new(-half_cell, 0.0, -inner_cell)
+        let w_max = cbrx.math.Vec3.new(-inner_cell, h, inner_cell)
+        if has_w {
+            push_carved_wall(mut doc, "wall_west", w_min, w_max, doorway_aabb(.West, inner_cell), wall_tex, floor_tex, ceil_tex)
+        } else {
+            push_shell_box(mut doc, "wall_west", w_min, w_max, wall_tex, floor_tex, ceil_tex)
+        }
+    } else {
+        // Shaped corridor shell tailored to `doc.meta.shape` and `corridor_half_width`.
+        let z_min = if has_s { -half_cell } else { -outer_hw }
+        let z_max = if has_n { half_cell } else { outer_hw }
+
+        // Floor slabs (non-overlapping central/N-S strip + optional E/W extensions).
+        push_shell_box(
+            mut doc,
+            "floor_center",
+            cbrx.math.Vec3.new(-outer_hw, -t, z_min),
+            cbrx.math.Vec3.new(outer_hw, 0.0, z_max),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        )
+        push_shell_box(
+            mut doc,
+            "ceiling_center",
+            cbrx.math.Vec3.new(-outer_hw, h, z_min),
+            cbrx.math.Vec3.new(outer_hw, h + t, z_max),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        )
+        if has_e {
+            push_shell_box(
+                mut doc,
+                "floor_east",
+                cbrx.math.Vec3.new(outer_hw, -t, -outer_hw),
+                cbrx.math.Vec3.new(half_cell, 0.0, outer_hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "ceiling_east",
+                cbrx.math.Vec3.new(outer_hw, h, -outer_hw),
+                cbrx.math.Vec3.new(half_cell, h + t, outer_hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        }
+        if has_w {
+            push_shell_box(
+                mut doc,
+                "floor_west",
+                cbrx.math.Vec3.new(-half_cell, -t, -outer_hw),
+                cbrx.math.Vec3.new(-outer_hw, 0.0, outer_hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "ceiling_west",
+                cbrx.math.Vec3.new(-half_cell, h, -outer_hw),
+                cbrx.math.Vec3.new(-outer_hw, h + t, outer_hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        }
+
+        // North arm or closed hub north wall (covers NE and NW corner pillars).
+        if has_n {
+            push_carved_wall(
+                mut doc,
+                "wall_north_door",
+                cbrx.math.Vec3.new(-outer_hw, 0.0, inner_cell),
+                cbrx.math.Vec3.new(outer_hw, h, half_cell),
+                doorway_aabb(.North, inner_cell),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_north_arm_west",
+                cbrx.math.Vec3.new(-outer_hw, 0.0, hw),
+                cbrx.math.Vec3.new(-hw, h, inner_cell),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_north_arm_east",
+                cbrx.math.Vec3.new(hw, 0.0, hw),
+                cbrx.math.Vec3.new(outer_hw, h, inner_cell),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        } else {
+            push_shell_box(
+                mut doc,
+                "wall_north_closed",
+                cbrx.math.Vec3.new(-outer_hw, 0.0, hw),
+                cbrx.math.Vec3.new(outer_hw, h, outer_hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        }
+
+        // South arm or closed hub south wall (covers SE and SW corner pillars).
+        if has_s {
+            push_carved_wall(
+                mut doc,
+                "wall_south_door",
+                cbrx.math.Vec3.new(-outer_hw, 0.0, -half_cell),
+                cbrx.math.Vec3.new(outer_hw, h, -inner_cell),
+                doorway_aabb(.South, inner_cell),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_south_arm_west",
+                cbrx.math.Vec3.new(-outer_hw, 0.0, -inner_cell),
+                cbrx.math.Vec3.new(-hw, h, -hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_south_arm_east",
+                cbrx.math.Vec3.new(hw, 0.0, -inner_cell),
+                cbrx.math.Vec3.new(outer_hw, h, -hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        } else {
+            push_shell_box(
+                mut doc,
+                "wall_south_closed",
+                cbrx.math.Vec3.new(-outer_hw, 0.0, -outer_hw),
+                cbrx.math.Vec3.new(outer_hw, h, -hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        }
+
+        // East arm or closed hub east wall (connects flush to NE and SE corner pillars).
+        if has_e {
+            push_carved_wall(
+                mut doc,
+                "wall_east_door",
+                cbrx.math.Vec3.new(inner_cell, 0.0, -outer_hw),
+                cbrx.math.Vec3.new(half_cell, h, outer_hw),
+                doorway_aabb(.East, inner_cell),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_east_arm_north",
+                cbrx.math.Vec3.new(outer_hw, 0.0, hw),
+                cbrx.math.Vec3.new(inner_cell, h, outer_hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_east_arm_south",
+                cbrx.math.Vec3.new(outer_hw, 0.0, -outer_hw),
+                cbrx.math.Vec3.new(inner_cell, h, -hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        } else {
+            push_shell_box(
+                mut doc,
+                "wall_east_closed",
+                cbrx.math.Vec3.new(hw, 0.0, -hw),
+                cbrx.math.Vec3.new(outer_hw, h, hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        }
+
+        // West arm or closed hub west wall (connects flush to NW and SW corner pillars).
+        if has_w {
+            push_carved_wall(
+                mut doc,
+                "wall_west_door",
+                cbrx.math.Vec3.new(-half_cell, 0.0, -outer_hw),
+                cbrx.math.Vec3.new(-inner_cell, h, outer_hw),
+                doorway_aabb(.West, inner_cell),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_west_arm_north",
+                cbrx.math.Vec3.new(-inner_cell, 0.0, hw),
+                cbrx.math.Vec3.new(-outer_hw, h, outer_hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+            push_shell_box(
+                mut doc,
+                "wall_west_arm_south",
+                cbrx.math.Vec3.new(-inner_cell, 0.0, -outer_hw),
+                cbrx.math.Vec3.new(-outer_hw, h, -hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        } else {
+            push_shell_box(
+                mut doc,
+                "wall_west_closed",
+                cbrx.math.Vec3.new(-outer_hw, 0.0, -hw),
+                cbrx.math.Vec3.new(-hw, h, hw),
+                wall_tex,
+                floor_tex,
+                ceil_tex,
+            )
+        }
+    }
+
+    // Canonical navigation waypoints: center + every exit side.
+    let wp_center_id = doc.alloc_id("wp")
+    doc.entities.push(cbrx.schema.Entity {
+        id: wp_center_id,
+        name: "waypoint_center",
+        group: "navigation",
+        tags: ["waypoint", "center"],
+        pos: cbrx.math.Vec3.new(0.0, cbrx.math.WAYPOINT_Y, 0.0),
+        kind: .Waypoint,
+    })
+
+    // Named semantic anchors: center_floor, center_ceiling, plus doorway_<side>.
+    doc.anchors.push(cbrx.schema.Anchor {
+        name: "center_floor",
+        pos: cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        forward: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+        up: cbrx.math.Vec3.unit_y(),
+        tags: ["center", "floor"],
+    })
+    doc.anchors.push(cbrx.schema.Anchor {
+        name: "center_ceiling",
+        pos: cbrx.math.Vec3.new(0.0, h, 0.0),
+        forward: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+        up: cbrx.math.Vec3.unit_y().neg(),
+        tags: ["center", "ceiling"],
+    })
+
+    for side in exits {
+        let sname = side.name()
+        let wp_id = doc.alloc_id("wp")
+        doc.entities.push(cbrx.schema.Entity {
+            id: wp_id,
+            name: "waypoint_${sname}",
+            group: "navigation",
+            tags: ["waypoint", "exit", sname.clone()],
+            pos: side.waypoint_pos(),
+            kind: .Waypoint,
+        })
+        doc.anchors.push(cbrx.schema.Anchor {
+            name: "doorway_${sname}",
+            pos: side.exit_center(),
+            forward: side.inward_normal(),
+            up: cbrx.math.Vec3.unit_y(),
+            tags: ["doorway", sname],
+        })
+    }
+
+    // Starter ceiling spotlight pointing straight downward (pitch = -90, range = 900, intensity = 0.85).
+    let spot_id = doc.alloc_id("light")
+    doc.entities.push(cbrx.schema.Entity {
+        id: spot_id,
+        name: "ceiling_spotlight_center",
+        group: "lighting",
+        tags: ["lighting", "ceiling"],
+        pos: cbrx.math.Vec3.new(0.0, h - 16.0, 0.0),
+        kind: .Spotlight(cbrx.schema.SpotlightData {
+            range: 900.0,
+            intensity: 0.85,
+            pitch: -90.0,
+            yaw: 0.0,
+            outer_cone_angle: 140.0,
+            has_sprite: true,
+            casts_shadows: true,
+            scattering: 1.0,
+        }),
+    })
+
+    // Starter RoomMesh2.1 reflectionprobe covering the room interior volume.
+    let probe_min_x = if use_full_cell || has_w { -inner_cell } else { -hw }
+    let probe_max_x = if use_full_cell || has_e { inner_cell } else { hw }
+    let probe_min_z = if use_full_cell || has_s { -inner_cell } else { -hw }
+    let probe_max_z = if use_full_cell || has_n { inner_cell } else { hw }
+    let probe_bounds = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(probe_min_x, 0.0, probe_min_z),
+        cbrx.math.Vec3.new(probe_max_x, h, probe_max_z),
+    )
+    let probe_id = doc.alloc_id("probe")
+    doc.entities.push(cbrx.schema.Entity {
+        id: probe_id,
+        name: "reflectionprobe_interior",
+        group: "lighting",
+        tags: ["lighting", "reflectionprobe"],
+        pos: probe_bounds.center(),
+        kind: .ReflectionProbe(cbrx.schema.ReflectionProbeData { bounds: probe_bounds }),
+    })
+}

@@ -1,0 +1,239 @@
+namespace cbrx.mcp
+
+pub const VERSION: str = "0.1.0"
+
+/// Live server state holding the active transactional room editor session, safety policy, and file path.
+@derive(Show)
+pub struct ServerState {
+    pub session: cbrx.commands.EditorSession
+    pub policy: cbrx.acp.SafetyPolicy
+    pub active_file: str
+}
+
+/// Constructs a fresh `ServerState` pre-populated with a ready-to-edit LCZ Hallway CB2 room shell.
+pub fn ServerState.new(project_root: str, readonly_game_roots: Vec<str>) -> ServerState {
+    let doc = cbrx.schema.RoomDocument.new("custom_lcz_hallway", .Lcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 32.0, 256.0)
+    ServerState {
+        session: cbrx.commands.EditorSession.new(doc),
+        policy: cbrx.acp.SafetyPolicy {
+            project_root: project_root.clone(),
+            readonly_game_roots: readonly_game_roots.clone(),
+        },
+        active_file: "",
+    }
+}
+
+priv fn prompt_arg(args: Vec<(str, str)>, key: str, fallback: str) -> str {
+    for pair in args {
+        if pair.0 == key && !pair.1.trim().is_empty() {
+            return pair.1.trim()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn read_resource_contents(state: ServerState, uri: str) -> Option<mcp.Resource.Contents> {
+    if uri == "room://active/summary" {
+        let json = std.json.encode(build_room_summary_payload(state))
+        return .Some(.Text {
+            uri: uri.clone(),
+            mime_type: .Some("application/json"),
+            text: json,
+        })
+    }
+    if uri == "room://active/scene-graph" {
+        let json = build_scene_graph_json(state.session.doc)
+        return .Some(.Text {
+            uri: uri.clone(),
+            mime_type: .Some("application/json"),
+            text: json,
+        })
+    }
+    if uri == "room://active/entities" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("room_name", state.session.doc.meta.section_name)
+        w.field("entities", state.session.doc.entities)
+        w.field("anchors", state.session.doc.anchors)
+        w.end_object()
+        return .Some(.Text {
+            uri: uri.clone(),
+            mime_type: .Some("application/json"),
+            text: w.finish(),
+        })
+    }
+    if uri == "room://active/audit" {
+        let json = std.json.encode(cbrx.audit.run_audit(state.session.doc))
+        return .Some(.Text {
+            uri: uri.clone(),
+            mime_type: .Some("application/json"),
+            text: json,
+        })
+    }
+    if cbrx.kb.get_article(uri) is .Some(art) {
+        return .Some(.Text {
+            uri: art.uri,
+            mime_type: .Some("text/markdown"),
+            text: art.content,
+        })
+    }
+    .None
+}
+
+priv fn build_prompt_result(req: mcp.Prompt.Get) -> Option<mcp.Prompt.Result> {
+    if req.name == "design_cb2_room" {
+        let zone = prompt_arg(req.arguments, "zone", "hcz")
+        let shape = prompt_arg(req.arguments, "shape", "2C")
+        let theme = prompt_arg(req.arguments, "theme", "industrial containment junction")
+        let text = "Design a production-quality SCP: Containment Breach 2 (v2.1.5) room for zone='${zone}', shape='${shape}', theme='${theme}'.\n\nFollow this disciplined CBRE-EX workflow:\n1. Read docs://cb2/architecture and docs://cb2/aesthetics-guide (or call kb_search) to lock in zone textures, ceiling height, and 2048x2048 / 192x320 doorway specs.\n2. Call room_new with zone='${zone}', shape='${shape}', build_shell=true, then save checkpoint_create(name='shell_v1').\n3. Use atomic apply_batch calls to break up bare walls with pilasters, baseboards, ceiling beams, pipe runs, zone-authentic props, ambient sound emitters (0..11), and purposeful Deferred PBR lighting + reflection probe.\n4. Call run_audit and iterate until ready_for_cb2 == true with 0 errors and high beauty/detail/lighting scores.\n5. Visually inspect via render_views (lit contact_sheet and lux pass) and render_diff against 'shell_v1'.\n6. Export cleanly via export_cb2 to a project output directory (never into read-only stock game folders)."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Guided CB2 v2.1.5 room design workflow"),
+            messages: [
+                mcp.Prompt.Message {
+                    role: .User,
+                    content: .Text { text },
+                },
+            ],
+        })
+    }
+
+    if req.name == "relight_horror_room" {
+        let mood = prompt_arg(req.arguments, "mood", "tense industrial horror")
+        let text = "Perform a Deferred PBR horror relighting pass on the active room with target mood='${mood}'.\n\nSteps:\n1. Call checkpoint_create(name='before_relight') and read docs://cb2/lighting-pbr.\n2. Inspect room://active/entities and render_views(mode='contact_sheet', pass='lux') to diagnose dark crushes and blown-out hotspots.\n3. Start from apply_lighting_preset if helpful, then refine via apply_batch using downward ceiling spotlights (pitch=-90, casts_shadows=true), PBR Tube Lights (tube_length 0.25..0.5), subtle corner fill, and a bounding ReflectionProbe.\n4. Verify with run_audit, render_views(pass='lit'), render_views(pass='lux'), and render_diff(checkpoint_name='before_relight')."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Iterative CB2 PBR horror relighting workflow"),
+            messages: [
+                mcp.Prompt.Message {
+                    role: .User,
+                    content: .Text { text },
+                },
+            ],
+        })
+    }
+
+    if req.name == "fix_audit_issues" {
+        let text = "Audit and repair all CB2 compliance and quality issues in the active room.\n\nSteps:\n1. Call run_audit and room_summary.\n2. Prioritize every severity='Error' item (CELL_OVERFLOW, DOORWAY_BLOCKED, MISSING_EXIT_WAYPOINT, WAYPOINTS_DISCONNECTED, INVALID_BRUSH, Z_FIGHTING, BAD_SECTION_NAME), then resolve Warning and Aesthetic findings.\n3. Apply grouped fixes atomically with apply_batch(include_audit=true).\n4. Re-run run_audit and render_views(mode='contact_sheet', pass='lit') to visually confirm ready_for_cb2 == true with zero errors."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Systematic CB2 audit repair workflow"),
+            messages: [
+                mcp.Prompt.Message {
+                    role: .User,
+                    content: .Text { text },
+                },
+            ],
+        })
+    }
+
+    if req.name == "port_legacy_room" {
+        let source_path = prompt_arg(req.arguments, "source_path", "room.rmesh")
+        let shape = prompt_arg(req.arguments, "shape", "2")
+        let text = "Port legacy room '${source_path}' to CB2 v2.1.5 RoomMesh2.1 (target shape='${shape}').\n\nSteps:\n1. Call room_load(path='${source_path}') and checkpoint_create(name='imported_raw').\n2. Read docs://cb2/lighting-pbr and docs://cb2/entities-and-doors.\n3. Update metadata (SetRoomMeta with shape='${shape}') and upgrade lighting/probes/waypoints via apply_batch (ensure RoomMesh2.1 ReflectionProbe, valid SoundEmitter IDs 0..11, and connected Y=32 waypoints).\n4. Run run_audit, inspect render_views and render_diff(checkpoint_name='imported_raw'), and export RoomMesh2.1 + companion AngelScript via export_cb2 outside protected game directories."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Legacy .rmesh to CB2 RoomMesh2.1 porting workflow"),
+            messages: [
+                mcp.Prompt.Message {
+                    role: .User,
+                    content: .Text { text },
+                },
+            ],
+        })
+    }
+
+    .None
+}
+
+/// Dispatches a single MCP `Event` against `state` and queues the reply on `session`.
+pub fn handle_event(
+    mut state: ServerState,
+    mut session: mcp.Session,
+    move ev: mcp.Event,
+) needs { std.sys.Fs } {
+    match move ev {
+        .Initialized { .. } => {}
+        .CallTool { call } => {
+            let call_id = call.id
+            let res = dispatch_tool(mut state, call)
+            let _ = session.reply_tool(call_id, move res)
+        }
+        .ListResources { request } => {
+            let _ = session.reply_resources(
+                request.id,
+                mcp.Page { items: build_resource_list() },
+            )
+        }
+        .ReadResource { request } => {
+            if read_resource_contents(state, request.uri) is .Some(contents) {
+                let _ = session.reply_resource_contents(request.id, [contents])
+            } else {
+                let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+            }
+        }
+        .ListPrompts { request } => {
+            let _ = session.reply_prompts(
+                request.id,
+                mcp.Page { items: build_prompt_list() },
+            )
+        }
+        .GetPrompt { request } => {
+            let req_id = request.id
+            let req_name = request.name.clone()
+            if build_prompt_result(request) is .Some(prompt_res) {
+                let _ = session.reply_prompt(req_id, move prompt_res)
+            } else {
+                let _ = session.reply_error(
+                    req_id,
+                    jsonrpc.RpcError {
+                        code: jsonrpc.ERR_INVALID_PARAMS,
+                        message: "Unknown prompt: '${req_name}'",
+                    },
+                )
+            }
+        }
+        .Cancelled { .. } => {}
+        .LogLevelChanged { .. } => {}
+    }
+}
+
+/// Creates a validated `mcp.Session` configured for the CBRE-EX-BLOOD MCP server.
+pub fn create_session() -> mcp.Session fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("cbrx-mcp", VERSION.clone())
+    cfg.instructions = .Some(
+        "CBRE-EX-BLOOD MCP server for AI-driven SCP: Containment Breach 2 (v2.1.5) room design. Use room_summary and docs://cb2/* first, edit via atomic apply_batch, verify with run_audit + render_views/render_diff, and export via export_cb2 outside protected stock game roots.",
+    )
+    cfg.logging = .Enabled { initial: .Info }
+    let catalog = build_catalog()?
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+/// Error returned by the `cbrx.mcp` stdio server loop.
+@derive(Show)
+pub struct ServerError {
+    pub message: str
+}
+
+/// Runs the newline-delimited JSON-RPC MCP stdio loop until stdin EOF or stdout broken pipe.
+pub fn serve_stdio(mut state: ServerState) needs { std.sys.Fs, std.sys.Stdio } fails { ServerError } {
+    let session = create_session() catch {
+        err => fail ServerError { message: "MCP session init failed: ${err}" }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next_ev = runner.next(mut session) catch {
+            err => fail ServerError { message: "MCP stdio read failed: ${err}" }
+        }
+        let .Some(ev) = move next_ev else {
+            break
+        }
+        handle_event(mut state, mut session, move ev)
+        let ok = runner.flush(mut session) catch {
+            err => fail ServerError { message: "MCP stdio write failed: ${err}" }
+        }
+        if !ok {
+            break
+        }
+    }
+    let _ = runner.flush(mut session) catch {
+        err => fail ServerError { message: "MCP stdio final flush failed: ${err}" }
+    }
+}

@@ -1,0 +1,69 @@
+namespace cbrx.formats
+
+priv fn obj_clean_f64(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x == 0.0 {
+        return 0.0
+    }
+    x
+}
+
+priv fn obj_sanitize_token(s: str, fallback: str) -> str {
+    let t = s.trim()
+    if t.is_empty() {
+        return fallback.clone()
+    }
+    t.replace(" ", "_").replace("\t", "_")
+}
+
+/// Encodes `RawSurface` geometry into Wavefront OBJ text (`o`, `usemtl`, `v`, `vt`, `vn`, `f`).
+pub fn encode_obj(surfaces: Vec<cbrx.schema.RawSurface>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("# Exported by CBRE-EX-BLOOD (cbrx.formats)\n")
+
+    let v_offset: u64 = 1
+    let surf_idx: u64 = 0
+
+    for s in surfaces {
+        let obj_name = if !s.name.is_empty() {
+            obj_sanitize_token(s.name, "surface_${surf_idx}")
+        } else {
+            obj_sanitize_token(s.id, "surface_${surf_idx}")
+        }
+        let mat_name = obj_sanitize_token(s.texture, "default")
+
+        b.push_str("o ${obj_name}\n")
+        b.push_str("usemtl ${mat_name}\n")
+
+        for v in s.vertices {
+            let px = obj_clean_f64(v.pos.x)
+            let py = obj_clean_f64(v.pos.y)
+            let pz = obj_clean_f64(v.pos.z)
+            b.push_str("v ${px} ${py} ${pz}\n")
+        }
+        for v in s.vertices {
+            let u = obj_clean_f64(v.uv.x)
+            let vv = obj_clean_f64(v.uv.y)
+            b.push_str("vt ${u} ${vv}\n")
+        }
+        for v in s.vertices {
+            let nx = obj_clean_f64(v.normal.x)
+            let ny = obj_clean_f64(v.normal.y)
+            let nz = obj_clean_f64(v.normal.z)
+            b.push_str("vn ${nx} ${ny} ${nz}\n")
+        }
+
+        let i: u64 = 0
+        while i + 2 < s.indices.len() {
+            let a = v_offset + s.indices[i].to_u64()
+            let bb = v_offset + s.indices[i + 1].to_u64()
+            let c = v_offset + s.indices[i + 2].to_u64()
+            b.push_str("f ${a}/${a}/${a} ${bb}/${bb}/${bb} ${c}/${c}/${c}\n")
+            i += 3
+        }
+
+        v_offset += s.vertices.len()
+        surf_idx += 1
+    }
+
+    b.finish()
+}

@@ -1,0 +1,269 @@
+namespace cbrx.kb
+
+test "knowledge base articles catalog and lookup" {
+    let all = list_articles()
+    assert all.len() == 5
+
+    let expected_uris: Vec<str> = [
+        "docs://cb2/architecture",
+        "docs://cb2/lighting-pbr",
+        "docs://cb2/entities-and-doors",
+        "docs://cb2/delivery-and-scripting",
+        "docs://cb2/aesthetics-guide",
+    ]
+    for i in 0..expected_uris.len() {
+        let .Some(uri) = expected_uris.get_cloned(i) else {
+            assert false
+            return
+        }
+        let found = get_article(uri)
+        assert found is .Some(art) && art.uri == uri && !art.title.is_empty() && !art.content.is_empty() && art.tags.len() > 0
+    }
+
+    assert get_article("docs://cb2/does-not-exist").is_none()
+
+    // Verify critical domain facts are present in each article
+    let .Some(arch) = get_article("docs://cb2/architecture") else { assert false; return }
+    assert arch.content.contains("2048")
+    assert arch.content.contains("192")
+    assert arch.content.contains("320")
+    assert arch.content.contains("800")
+    assert arch.content.contains("384")
+    assert arch.content.contains("417")
+
+    let .Some(pbr) = get_article("docs://cb2/lighting-pbr") else { assert false; return }
+    assert pbr.content.contains("ormmap")
+    assert pbr.content.contains("roughmetalmap")
+    assert pbr.content.contains("reflectionprobe")
+    assert pbr.content.contains("tube_length")
+
+    let .Some(ents) = get_article("docs://cb2/entities-and-doors") else { assert false; return }
+    assert ents.content.contains("light_fix")
+    assert ents.content.contains("save_screen")
+    assert ents.content.contains("37B")
+    assert ents.content.contains("SCP-005")
+    assert ents.content.contains("500+")
+
+    let .Some(deliv) = get_article("docs://cb2/delivery-and-scripting") else { assert false; return }
+    assert deliv.content.contains("26534")
+    assert deliv.content.contains("256 MiB")
+    assert deliv.content.contains("ascompiler.exe")
+    assert deliv.content.contains("probe_map.as")
+
+    let .Some(aes) = get_article("docs://cb2/aesthetics-guide") else { assert false; return }
+    assert aes.content.contains("LCZ")
+    assert aes.content.contains("HCZ")
+    assert aes.content.contains("EZ")
+    assert aes.content.contains("texel")
+}
+
+test "knowledge base case-insensitive search" {
+    let pbr_hits = search_articles("ROUGHMETALMAP")
+    assert pbr_hits.len() == 1
+    let .Some(first) = pbr_hits.get_cloned(0) else { assert false; return }
+    assert first.uri == "docs://cb2/lighting-pbr"
+
+    let cbpak_hits = search_articles("cbpak")
+    assert cbpak_hits.len() == 1
+    let .Some(second) = cbpak_hits.get_cloned(0) else { assert false; return }
+    assert second.uri == "docs://cb2/delivery-and-scripting"
+
+    let probe_hits = search_articles("ReflectionProbe")
+    assert probe_hits.len() >= 2
+
+    let tag_hits = search_articles("SIGHTLINE")
+    assert tag_hits.len() == 1
+    let .Some(third) = tag_hits.get_cloned(0) else { assert false; return }
+    assert third.uri == "docs://cb2/aesthetics-guide"
+
+    let all_on_empty = search_articles("   ")
+    assert all_on_empty.len() == 5
+
+    let none_hits = search_articles("nonexistent_xyz_token_999")
+    assert none_hits.is_empty()
+}
+
+test "room ambience and keycard reference tables" {
+    let amb = room_ambience_table()
+    assert amb.len() == 12
+    assert lookup_ambience(0) is .Some(a0) && a0.name == "rumble" && a0.path.ends_with("rumble.ogg")
+    assert lookup_ambience(4) is .Some(a4) && a4.name == "drip" && a4.path.ends_with("drip.ogg")
+    assert lookup_ambience(5) is .Some(a5) && a5.name == "alarm" && a5.path == "SFX\\Alarm\\Alarm0.ogg"
+    assert lookup_ambience(11) is .Some(a11) && a11.path.ends_with("372Cell.ogg")
+    assert lookup_ambience(12).is_none()
+    assert lookup_ambience(-1).is_none()
+
+    let cards = keycard_table()
+    assert cards.len() == 17
+    assert lookup_keycard(0) is .Some(k0) && k0.label.contains("No Keycard")
+    assert lookup_keycard(2) is .Some(k2) && k2.label.contains("Level 0")
+    assert lookup_keycard(3) is .Some(k3) && k3.label.contains("Level 1")
+    assert lookup_keycard(5) is .Some(k5) && k5.label.contains("Level 3")
+    assert lookup_keycard(7) is .Some(k7) && k7.label.contains("Level 5")
+    assert lookup_keycard(1) is .Some(k1) && k1.label.contains("Level 6")
+    assert lookup_keycard(8) is .Some(k8) && k8.label.contains("Omni")
+    assert lookup_keycard(9) is .Some(k9) && k9.label == "SCP-005"
+    assert lookup_keycard(-66) is .Some(k66) && k66.label == "Lost Key"
+    assert lookup_keycard(99).is_none()
+}
+
+test "stock commonness sums and spawn share math" {
+    // LCZ
+    assert stock_commonness_sum(.Lcz, .DeadEnd) == 100
+    assert stock_commonness_sum(.Lcz, .Hallway) == 320
+    assert stock_commonness_sum(.Lcz, .Corner) == 100
+    assert stock_commonness_sum(.Lcz, .TJunction) == 150
+    assert stock_commonness_sum(.Lcz, .Cross) == 140
+    assert stock_commonness_sum(.Lcz, .Custom) == 0
+
+    // HCZ
+    assert stock_commonness_sum(.Hcz, .DeadEnd) == 100
+    assert stock_commonness_sum(.Hcz, .Hallway) == 300
+    assert stock_commonness_sum(.Hcz, .Corner) == 120
+    assert stock_commonness_sum(.Hcz, .TJunction) == 150
+    assert stock_commonness_sum(.Hcz, .Cross) == 150
+
+    // EZ
+    assert stock_commonness_sum(.Ez, .DeadEnd) == 100
+    assert stock_commonness_sum(.Ez, .Hallway) == 205
+    assert stock_commonness_sum(.Ez, .Corner) == 100
+    assert stock_commonness_sum(.Ez, .TJunction) == 145
+    assert stock_commonness_sum(.Ez, .Cross) == 135
+
+    // Other
+    assert stock_commonness_sum(.Other, .Hallway) == 0
+
+    // Spawn share: 80 / (320 + 80) = 0.2
+    let s1 = estimate_spawn_share(.Lcz, .Hallway, 80)
+    assert std.f64.abs(s1 - 0.2) < 0.00001
+
+    // Spawn share: 100 / (300 + 100) = 0.25
+    let s2 = estimate_spawn_share(.Hcz, .Hallway, 100)
+    assert std.f64.abs(s2 - 0.25) < 0.00001
+
+    // Zero or negative weight -> 0.0
+    assert estimate_spawn_share(.Ez, .Corner, 0) == 0.0
+    assert estimate_spawn_share(.Ez, .Corner, -10) == 0.0
+
+    // Custom / Other with positive weight -> 1.0
+    assert std.f64.abs(estimate_spawn_share(.Other, .Custom, 50) - 1.0) < 0.00001
+}
+
+test "generate companion angelscript room spawner" {
+    let doc = cbrx.schema.RoomDocument.new("my-lab_lcz", .Lcz, .Hallway)
+    let id1 = doc.alloc_id("item")
+    doc.entities.push(cbrx.schema.Entity {
+        id: id1,
+        name: "desk_card",
+        pos: cbrx.math.Vec3.new(128.0, 96.0, -64.0),
+        kind: .ItemSpawn(cbrx.schema.ItemSpawnData {
+            item_template: "Level 1 Key Card",
+            rotation: cbrx.math.Vec3.new(0.0, 90.0, 0.0),
+            spawn_chance: 1.0,
+        }),
+    })
+    let id2 = doc.alloc_id("item")
+    doc.entities.push(cbrx.schema.Entity {
+        id: id2,
+        name: "medkit_shelf",
+        pos: cbrx.math.Vec3.new(-256.0, 64.0, 192.0),
+        kind: .ItemSpawn(cbrx.schema.ItemSpawnData {
+            item_template: "First Aid Kit",
+            rotation: cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+            spawn_chance: 0.5,
+        }),
+    })
+    let id3 = doc.alloc_id("door")
+    doc.entities.push(cbrx.schema.Entity {
+        id: id3,
+        name: "storage_door",
+        pos: cbrx.math.Vec3.new(0.0, 0.0, -1024.0),
+        kind: .Door(cbrx.schema.DoorData {
+            keycard: 5,
+            door_type: 2,
+        }),
+    })
+
+    let script = generate_room_spawner_as(doc)
+    assert script.contains("namespace Room_my_lab_lcz")
+    assert script.contains("const string ROOM_SECTION = \"my-lab_lcz\";")
+    assert script.contains("const int WORLD_LOADED_CB = 16;")
+    assert script.contains("RegisterEventCallback(WORLD_LOADED_CB, \"Cbrx_my_lab_lcz_OnWorldLoaded\");")
+    assert script.contains("CreateTimerEx(SpawnAll, SPAWN_DELAY_MS, false);")
+    assert script.contains("const int SPAWN_DELAY_MS = 2500;")
+    assert script.contains("world.GetRoomByIndex(i)")
+    assert script.contains("r.GetName() != ROOM_SECTION")
+    assert script.contains("\"Level 1 Key Card\"")
+    assert script.contains("10000")
+    assert script.contains("\"First Aid Kit\"")
+    assert script.contains("5000")
+    assert script.contains("SetDoorKeycardOverride(r, 0, 5)")
+    assert script.contains("[cbrx_probe]")
+    assert script.contains("void Cbrx_my_lab_lcz_OnWorldLoaded()")
+}
+
+test "generate addons jsonc snippet with markers" {
+    let doc = cbrx.schema.RoomDocument.new("room2_pipes_hcz", .Hcz, .Hallway)
+    doc.meta.addon_name = "IronWorks"
+
+    let snippet = generate_addons_jsonc_snippet(
+        doc,
+        "https://cdn.example.com/cb2/",
+        "AABBCCDDEEFF00112233445566778899",
+    )
+    assert snippet.starts_with("// [cbrx:room2_pipes_hcz] begin\n")
+    assert snippet.trim_end().ends_with("// [cbrx:room2_pipes_hcz] end")
+    assert snippet.contains("\"serverfolder\": \"IronWorks\"")
+    assert snippet.contains("\"roomtemplates\": \"addons/IronWorks/rooms/rooms.ini\"")
+    assert snippet.contains("\"url\": \"https://cdn.example.com/cb2/ironworks.cbpak\"")
+    assert snippet.contains("\"export\": \"ironworks.cbpak\"")
+    assert snippet.contains("\"hash\": \"aabbccddeeff00112233445566778899\"")
+}
+
+test "doc article json round trip" {
+    let .Some(art) = get_article("docs://cb2/architecture") else {
+        assert false
+        return
+    }
+    let encoded = std.json.encode(art)
+    let decoded = std.json.decode<DocArticle>(encoded)?
+    assert decoded.uri == art.uri
+    assert decoded.title == art.title
+    assert decoded.tags.len() == art.tags.len()
+}
+
+test "angelscript and addons jsonc edge cases" {
+    // Empty room with no items or doors still produces valid AS with optional hook comments
+    let empty_doc = cbrx.schema.RoomDocument.new("", .Ez, .DeadEnd)
+    empty_doc.meta.addon_name = ""
+    let empty_as = generate_room_spawner_as(empty_doc)
+    assert empty_as.contains("namespace Room_custom_room")
+    assert empty_as.contains("No ItemSpawn entities authored")
+    assert empty_as.contains("Optional hook: call SetDoorKeycardOverride")
+    assert empty_as.contains("[cbrx_probe]")
+
+    // Escaping quotes, backslashes, and UTF-8 in item template names + zero spawn_chance
+    let doc = cbrx.schema.RoomDocument.new("test \"room\" 01", .Hcz, .Corner)
+    doc.meta.addon_name = "My Addon!"
+    let id1 = doc.alloc_id("item")
+    doc.entities.push(cbrx.schema.Entity {
+        id: id1,
+        name: "special_note",
+        pos: cbrx.math.Vec3.new(0.0, 48.0, 0.0),
+        kind: .ItemSpawn(cbrx.schema.ItemSpawnData {
+            item_template: "Note \"A\\B\" — Δ",
+            spawn_chance: 0.0,
+        }),
+    })
+    let script = generate_room_spawner_as(doc)
+    assert script.contains("namespace Room_test__room__01")
+    assert script.contains("Note \\\"A\\\\B\\\" — Δ")
+    assert script.contains(", 0)) count++;")
+
+    // Default fallback base_url when blank
+    let snippet = generate_addons_jsonc_snippet(doc, "  ", "")
+    assert snippet.contains("// [cbrx:test \"room\" 01] begin")
+    assert snippet.contains("// [cbrx:test \"room\" 01] end")
+    assert snippet.contains("\"url\": \"http://127.0.0.1:8080/my_addon_.cbpak\"")
+    assert snippet.contains("\"hash\": \"\"")
+}

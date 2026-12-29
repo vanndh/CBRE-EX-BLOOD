@@ -1,0 +1,491 @@
+namespace cbrx.formats
+
+/// Decoded Blitz3D (`.b3d`) prop mesh with world-transformed surfaces and bounding box.
+@derive(Show, std.Json)
+pub struct B3dMesh {
+    pub name: str
+    pub surfaces: Vec<cbrx.schema.RawSurface>
+    pub bounds: cbrx.math.Aabb
+}
+
+priv struct B3dBrush {
+    texture: str
+    alpha: bool
+}
+
+/// 3x3 linear matrix + translation vector for exact nested TRS composition.
+priv struct B3dAffine {
+    c0: cbrx.math.Vec3
+    c1: cbrx.math.Vec3
+    c2: cbrx.math.Vec3
+    t: cbrx.math.Vec3
+}
+
+priv fn b3d_affine_identity() -> B3dAffine {
+    B3dAffine {
+        c0: cbrx.math.Vec3.unit_x(),
+        c1: cbrx.math.Vec3.unit_y(),
+        c2: cbrx.math.Vec3.unit_z(),
+        t: cbrx.math.Vec3.zero(),
+    }
+}
+
+priv fn b3d_quat_rotate(w: f64, x: f64, y: f64, z: f64, v: cbrx.math.Vec3) -> cbrx.math.Vec3 {
+    let qv = cbrx.math.Vec3.new(x, y, z)
+    let t = qv.cross(v).scale(2.0)
+    v.add(t.scale(w)).add(qv.cross(t))
+}
+
+priv fn b3d_affine_from_trs(
+    pos: cbrx.math.Vec3,
+    scale: cbrx.math.Vec3,
+    qw: f64,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+) -> B3dAffine {
+    let qlen = std.f64.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    let nw = if qlen > 0.000000001 { qw / qlen } else { 1.0 }
+    let nx = if qlen > 0.000000001 { qx / qlen } else { 0.0 }
+    let ny = if qlen > 0.000000001 { qy / qlen } else { 0.0 }
+    let nz = if qlen > 0.000000001 { qz / qlen } else { 0.0 }
+
+    let r0 = b3d_quat_rotate(nw, nx, ny, nz, cbrx.math.Vec3.unit_x()).scale(scale.x)
+    let r1 = b3d_quat_rotate(nw, nx, ny, nz, cbrx.math.Vec3.unit_y()).scale(scale.y)
+    let r2 = b3d_quat_rotate(nw, nx, ny, nz, cbrx.math.Vec3.unit_z()).scale(scale.z)
+    B3dAffine { c0: r0, c1: r1, c2: r2, t: pos }
+}
+
+priv fn b3d_affine_mul_vec(a: B3dAffine, v: cbrx.math.Vec3) -> cbrx.math.Vec3 {
+    a.c0.scale(v.x).add(a.c1.scale(v.y)).add(a.c2.scale(v.z))
+}
+
+priv fn b3d_affine_mul_point(a: B3dAffine, p: cbrx.math.Vec3) -> cbrx.math.Vec3 {
+    b3d_affine_mul_vec(a, p).add(a.t)
+}
+
+priv fn b3d_affine_compose(parent: B3dAffine, local: B3dAffine) -> B3dAffine {
+    B3dAffine {
+        c0: b3d_affine_mul_vec(parent, local.c0),
+        c1: b3d_affine_mul_vec(parent, local.c1),
+        c2: b3d_affine_mul_vec(parent, local.c2),
+        t: b3d_affine_mul_point(parent, local.t),
+    }
+}
+
+priv fn b3d_basename(path: str) -> str {
+    let trimmed = path.trim()
+    let len = trimmed.len()
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..len {
+        let ch = trimmed.byte(i)
+        if ch == '/' || ch == '\\' {
+            last_sep = i
+            found = true
+        }
+    }
+    if found && last_sep + 1 < len {
+        trimmed[(last_sep + 1)..len].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn b3d_read_u32(bytes: [u8], pos: u64, end: u64) -> u32 fails { FormatError } {
+    if pos + 4 > end {
+        fail FormatError { message: "B3D unexpected EOF reading u32 at offset ${pos}" }
+    }
+    let b0 = bytes[pos].to_u32()
+    let b1 = bytes[pos + 1].to_u32()
+    let b2 = bytes[pos + 2].to_u32()
+    let b3 = bytes[pos + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn b3d_read_i32(bytes: [u8], pos: u64, end: u64) -> i32 fails { FormatError } {
+    b3d_read_u32(bytes, pos, end)?.cast_signed()
+}
+
+priv fn b3d_read_f32(bytes: [u8], pos: u64, end: u64) -> f64 fails { FormatError } {
+    let bits = b3d_read_u32(bytes, pos, end)?
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn b3d_read_tag(bytes: [u8], pos: u64, end: u64) -> str fails { FormatError } {
+    if pos + 4 > end {
+        fail FormatError { message: "B3D unexpected EOF reading chunk tag at offset ${pos}" }
+    }
+    let b = std.text.Builder.new()
+    for i in 0u64..4u64 {
+        let ch = bytes[pos + i]
+        if ch < 128 {
+            b.push_byte(ch)
+        } else {
+            b.push_scalar(ch.to_u32())
+        }
+    }
+    b.finish()
+}
+
+priv fn b3d_read_cstr(bytes: [u8], start: u64, end: u64) -> (str, u64) fails { FormatError } {
+    let i = start
+    let b = std.text.Builder.new()
+    while i < end {
+        let ch = bytes[i]
+        if ch == 0 {
+            return (b.finish(), i + 1)
+        }
+        if ch < 128 {
+            b.push_byte(ch)
+        } else {
+            b.push_scalar(ch.to_u32())
+        }
+        i += 1
+    }
+    fail FormatError { message: "B3D unterminated C-string at offset ${start}" }
+}
+
+priv fn b3d_parse_texs(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    mut textures: Vec<str>,
+) fails { FormatError } {
+    let pos = start
+    while pos < end {
+        let (tex_path, next_pos) = b3d_read_cstr(bytes, pos, end)?
+        // flags(4) + blend(4) + x_pos(4) + y_pos(4) + x_scale(4) + y_scale(4) + rotation(4) = 28 bytes
+        if next_pos + 28 > end {
+            fail FormatError { message: "B3D truncated TEXS entry at offset ${pos}" }
+        }
+        textures.push(b3d_basename(tex_path))
+        pos = next_pos + 28
+    }
+}
+
+priv fn b3d_parse_brus(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    textures: Vec<str>,
+    mut brushes: Vec<B3dBrush>,
+) fails { FormatError } {
+    if start + 4 > end {
+        fail FormatError { message: "B3D truncated BRUS header at offset ${start}" }
+    }
+    let n_texs_i32 = b3d_read_i32(bytes, start, end)?
+    if n_texs_i32 < 0 {
+        fail FormatError { message: "B3D negative BRUS n_texs ${n_texs_i32}" }
+    }
+    let n_texs = n_texs_i32.to_u64()
+    let pos = start + 4
+    while pos < end {
+        let (_brush_name, next_pos) = b3d_read_cstr(bytes, pos, end)?
+        // rgba(16) + shininess(4) + blend(4) + fx(4) = 28 bytes
+        let tex_bytes = n_texs * 4
+        if next_pos + 28 + tex_bytes > end {
+            fail FormatError { message: "B3D truncated BRUS entry at offset ${pos}" }
+        }
+        let alpha_val = b3d_read_f32(bytes, next_pos + 12, end)?
+        let mut_tex = ""
+        let tids_start = next_pos + 28
+        for ti in 0..n_texs {
+            let tid = b3d_read_i32(bytes, tids_start + ti * 4, end)?
+            if mut_tex.is_empty() && tid >= 0 {
+                let idx = tid.to_u64()
+                if idx < textures.len() {
+                    mut_tex = textures[idx].clone()
+                }
+            }
+        }
+        brushes.push(B3dBrush {
+            texture: mut_tex,
+            alpha: alpha_val < 0.99,
+        })
+        pos = tids_start + tex_bytes
+    }
+}
+
+priv fn b3d_parse_vrts(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    world: B3dAffine,
+) -> Vec<cbrx.schema.RawVertex> fails { FormatError } {
+    if start + 12 > end {
+        fail FormatError { message: "B3D truncated VRTS header at offset ${start}" }
+    }
+    let flags = b3d_read_i32(bytes, start, end)?
+    let tex_coord_sets_i = b3d_read_i32(bytes, start + 4, end)?
+    let tex_coord_set_size_i = b3d_read_i32(bytes, start + 8, end)?
+    if tex_coord_sets_i < 0 || tex_coord_set_size_i < 0 {
+        fail FormatError { message: "B3D negative VRTS tex coord metadata" }
+    }
+    let tex_coord_sets = tex_coord_sets_i.to_u64()
+    let tex_coord_set_size = tex_coord_set_size_i.to_u64()
+    let has_normals = (flags & 1) != 0
+    let has_colors = (flags & 2) != 0
+
+    let stride: u64 = 12
+        + (if has_normals { 12 } else { 0 })
+        + (if has_colors { 16 } else { 0 })
+        + tex_coord_sets * tex_coord_set_size * 4
+    let data_bytes = end - (start + 12)
+    let count = if stride > 0 { data_bytes / stride } else { 0 }
+    let verts: Vec<cbrx.schema.RawVertex> = Vec.with_capacity(count)
+
+    let pos = start + 12
+    while pos + stride <= end {
+        let vx = b3d_read_f32(bytes, pos, end)?
+        let vy = b3d_read_f32(bytes, pos + 4, end)?
+        let vz = b3d_read_f32(bytes, pos + 8, end)?
+        let cur = pos + 12
+
+        let normal = cbrx.math.Vec3.unit_y()
+        if has_normals {
+            let nx = b3d_read_f32(bytes, cur, end)?
+            let ny = b3d_read_f32(bytes, cur + 4, end)?
+            let nz = b3d_read_f32(bytes, cur + 8, end)?
+            let tn = b3d_affine_mul_vec(world, cbrx.math.Vec3.new(nx, ny, nz)).normalize()
+            normal = if tn.len_sq() > 0.0000001 { tn } else { cbrx.math.Vec3.unit_y() }
+            cur += 12
+        }
+        if has_colors {
+            cur += 16
+        }
+
+        let u: f64 = 0.0
+        let v: f64 = 0.0
+        if tex_coord_sets > 0 && tex_coord_set_size >= 1 {
+            u = b3d_read_f32(bytes, cur, end)?
+            if tex_coord_set_size >= 2 {
+                v = b3d_read_f32(bytes, cur + 4, end)?
+            }
+        }
+
+        let world_pos = b3d_affine_mul_point(world, cbrx.math.Vec3.new(vx, vy, vz))
+        verts.push(cbrx.schema.RawVertex {
+            pos: world_pos,
+            uv: cbrx.math.Vec2.new(u, v),
+            normal,
+        })
+        pos += stride
+    }
+    verts
+}
+
+priv fn b3d_parse_mesh(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    node_name: str,
+    world: B3dAffine,
+    brushes: Vec<B3dBrush>,
+    mut surfaces: Vec<cbrx.schema.RawSurface>,
+    mut bounds: cbrx.math.Aabb,
+) fails { FormatError } {
+    if start + 4 > end {
+        fail FormatError { message: "B3D truncated MESH header at offset ${start}" }
+    }
+    let default_brush_id = b3d_read_i32(bytes, start, end)?
+    let mesh_verts: Vec<cbrx.schema.RawVertex> = []
+    let pos = start + 4
+
+    while pos + 8 <= end {
+        let tag = b3d_read_tag(bytes, pos, end)?
+        let sz = b3d_read_u32(bytes, pos + 4, end)?.to_u64()
+        let cstart = pos + 8
+        if cstart + sz > end {
+            fail FormatError { message: "B3D chunk '${tag}' overflows MESH at offset ${pos}" }
+        }
+        let cend = cstart + sz
+
+        if tag == "VRTS" {
+            mesh_verts = b3d_parse_vrts(bytes, cstart, cend, world)?
+        } else if tag == "TRIS" {
+            if cstart + 4 > cend {
+                fail FormatError { message: "B3D truncated TRIS header at offset ${cstart}" }
+            }
+            let tri_brush = b3d_read_i32(bytes, cstart, cend)?
+            let eff_brush = if tri_brush >= 0 { tri_brush } else { default_brush_id }
+            let tex_name = ""
+            let is_alpha = false
+            if eff_brush >= 0 {
+                let bi = eff_brush.to_u64()
+                if bi < brushes.len() {
+                    tex_name = brushes[bi].texture.clone()
+                    is_alpha = brushes[bi].alpha
+                }
+            }
+
+            let tri_data_len = cend - (cstart + 4)
+            let tri_count = tri_data_len / 12
+            let surf_verts: Vec<cbrx.schema.RawVertex> = []
+            let surf_indices: Vec<u32> = Vec.with_capacity(tri_count * 3)
+            let remap: Map<u64, u32> = Map.new()
+
+            let tpos = cstart + 4
+            let n_verts = mesh_verts.len()
+            while tpos + 12 <= cend {
+                let i0 = b3d_read_i32(bytes, tpos, cend)?
+                let i1 = b3d_read_i32(bytes, tpos + 4, cend)?
+                let i2 = b3d_read_i32(bytes, tpos + 8, cend)?
+                tpos += 12
+
+                if i0 < 0 || i1 < 0 || i2 < 0 {
+                    continue
+                }
+                let u0 = i0.to_u64()
+                let u1 = i1.to_u64()
+                let u2 = i2.to_u64()
+                if u0 >= n_verts || u1 >= n_verts || u2 >= n_verts {
+                    continue
+                }
+
+                let tri_v: Vec<u64> = [u0, u1, u2]
+                for orig_idx in tri_v {
+                    if remap.lookup(orig_idx) is .Some(mapped) {
+                        surf_indices.push(mapped)
+                    } else {
+                        let new_idx = surf_verts.len().to_u32()
+                        let vtx = mesh_verts[orig_idx]
+                        surf_verts.push(vtx)
+                        bounds = bounds.include_point(vtx.pos)
+                        remap.insert(orig_idx, new_idx)
+                        surf_indices.push(new_idx)
+                    }
+                }
+            }
+
+            if !surf_indices.is_empty() {
+                let surf_idx = surfaces.len()
+                let surf_name = if !node_name.is_empty() {
+                    node_name.clone()
+                } else {
+                    "surface_${surf_idx}"
+                }
+                surfaces.push(cbrx.schema.RawSurface {
+                    id: "b3d_surf_${surf_idx}",
+                    name: surf_name,
+                    texture: tex_name,
+                    alpha: is_alpha,
+                    collision: false,
+                    vertices: surf_verts,
+                    indices: surf_indices,
+                })
+            }
+        }
+        // Unknown chunks inside MESH are skipped by advancing to cend.
+        pos = cend
+    }
+}
+
+priv fn b3d_parse_node(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    parent_world: B3dAffine,
+    brushes: Vec<B3dBrush>,
+    mut surfaces: Vec<cbrx.schema.RawSurface>,
+    mut bounds: cbrx.math.Aabb,
+) fails { FormatError } {
+    let (node_name, next_pos) = b3d_read_cstr(bytes, start, end)?
+    // position(12) + scale(12) + rotation quat(16) = 40 bytes
+    if next_pos + 40 > end {
+        fail FormatError { message: "B3D truncated NODE transform at offset ${start}" }
+    }
+
+    let px = b3d_read_f32(bytes, next_pos, end)?
+    let py = b3d_read_f32(bytes, next_pos + 4, end)?
+    let pz = b3d_read_f32(bytes, next_pos + 8, end)?
+
+    let sx = b3d_read_f32(bytes, next_pos + 12, end)?
+    let sy = b3d_read_f32(bytes, next_pos + 16, end)?
+    let sz = b3d_read_f32(bytes, next_pos + 20, end)?
+
+    let qw = b3d_read_f32(bytes, next_pos + 24, end)?
+    let qx = b3d_read_f32(bytes, next_pos + 28, end)?
+    let qy = b3d_read_f32(bytes, next_pos + 32, end)?
+    let qz = b3d_read_f32(bytes, next_pos + 36, end)?
+
+    let local = b3d_affine_from_trs(
+        cbrx.math.Vec3.new(px, py, pz),
+        cbrx.math.Vec3.new(sx, sy, sz),
+        qw,
+        qx,
+        qy,
+        qz,
+    )
+    let world = b3d_affine_compose(parent_world, local)
+
+    let pos = next_pos + 40
+    while pos + 8 <= end {
+        let tag = b3d_read_tag(bytes, pos, end)?
+        let sz_chunk = b3d_read_u32(bytes, pos + 4, end)?.to_u64()
+        let cstart = pos + 8
+        if cstart + sz_chunk > end {
+            fail FormatError { message: "B3D chunk '${tag}' overflows NODE at offset ${pos}" }
+        }
+        let cend = cstart + sz_chunk
+
+        if tag == "MESH" {
+            b3d_parse_mesh(bytes, cstart, cend, node_name, world, brushes, mut surfaces, mut bounds)?
+        } else if tag == "NODE" {
+            b3d_parse_node(bytes, cstart, cend, world, brushes, mut surfaces, mut bounds)?
+        }
+        // Unknown chunks (ANIM, KEYS, BONE, SEQS, PIVO, etc.) are safely skipped.
+        pos = cend
+    }
+}
+
+/// Decodes a binary Blitz3D (`BB3D`) `.b3d` prop mesh into world-transformed surfaces and bounds.
+pub fn decode_b3d(bytes: [u8], name: str) -> B3dMesh fails { FormatError } {
+    let total_len = bytes.len()
+    if total_len < 12 {
+        fail FormatError { message: "B3D buffer too short (${total_len}B)" }
+    }
+    let magic = b3d_read_tag(bytes, 0, total_len)?
+    if magic != "BB3D" {
+        fail FormatError { message: "Invalid B3D magic '${magic}' (expected 'BB3D')" }
+    }
+    let root_size = b3d_read_u32(bytes, 4, total_len)?.to_u64()
+    let root_end = if 8 + root_size <= total_len { 8 + root_size } else { total_len }
+    let version = b3d_read_i32(bytes, 8, root_end)?
+    if version != 1 {
+        fail FormatError { message: "Unsupported B3D version ${version} (expected 1)" }
+    }
+
+    let textures: Vec<str> = []
+    let brushes: Vec<B3dBrush> = []
+    let surfaces: Vec<cbrx.schema.RawSurface> = []
+    let bounds = cbrx.math.Aabb.empty()
+    let root_xform = b3d_affine_identity()
+
+    let pos: u64 = 12
+    while pos + 8 <= root_end {
+        let tag = b3d_read_tag(bytes, pos, root_end)?
+        let sz = b3d_read_u32(bytes, pos + 4, root_end)?.to_u64()
+        let cstart = pos + 8
+        if cstart + sz > root_end {
+            fail FormatError { message: "B3D top-level chunk '${tag}' overflows file at offset ${pos}" }
+        }
+        let cend = cstart + sz
+
+        if tag == "TEXS" {
+            b3d_parse_texs(bytes, cstart, cend, mut textures)?
+        } else if tag == "BRUS" {
+            b3d_parse_brus(bytes, cstart, cend, textures, mut brushes)?
+        } else if tag == "NODE" {
+            b3d_parse_node(bytes, cstart, cend, root_xform, brushes, mut surfaces, mut bounds)?
+        }
+        // Unknown top-level chunks are safely skipped.
+        pos = cend
+    }
+
+    B3dMesh {
+        name: name.clone(),
+        surfaces,
+        bounds,
+    }
+}

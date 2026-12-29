@@ -1,0 +1,2128 @@
+namespace cbrx.render
+
+/// Shading and diagnostic render pass for headless room visualization.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RenderPass {
+    Lit
+    Normals
+    LuxHeatmap
+    Collision
+    Wireframe
+}
+
+/// Perspective or orthographic virtual camera in Y-up left-handed CB2 coordinates.
+@derive(Show, std.Json)
+pub struct Camera {
+    pub pos: cbrx.math.Vec3
+    pub target: cbrx.math.Vec3
+    pub up: cbrx.math.Vec3
+    pub fov_deg: f64 = 75.0
+    pub orthographic: bool = false
+    pub ortho_half_extent: f64 = 1100.0
+}
+
+/// Offscreen RGBA8 color + linear depth framebuffer.
+@derive(Show)
+pub struct Framebuffer {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub depth: Vec<f64>
+}
+
+/// Pixel-level visual comparison summary produced by `render_diff`.
+@derive(Copy, Show, std.Json)
+pub struct VisualDiffSummary {
+    pub total_pixels: u64
+    pub mismatched_pixels: u64
+    pub changed_ratio: f64
+    pub max_delta: u8
+}
+
+/// Error returned when framebuffer validation or PNG encoding fails.
+@derive(Copy, Eq, Show)
+pub enum RenderError {
+    InvalidDimensions { width: u32, height: u32 }
+    BufferSizeMismatch { expected: u64, actual: u64 }
+    PngEncodeFailed { cause: image.Error }
+}
+
+priv const DEPTH_FAR: f64 = 1_000_000_000.0
+priv const NEAR_PERSP: f64 = 4.0
+priv const NEAR_ORTHO: f64 = 1.0
+priv const WIREFRAME_DEPTH_BIAS: f64 = 1.5
+
+priv struct CamBasis {
+    pos: cbrx.math.Vec3
+    right: cbrx.math.Vec3
+    up: cbrx.math.Vec3
+    forward: cbrx.math.Vec3
+    width: f64
+    height: f64
+    tan_half_x: f64
+    tan_half_y: f64
+    ortho_half_x: f64
+    ortho_half_y: f64
+    near: f64
+    orthographic: bool
+}
+
+priv struct SceneLight {
+    pos: cbrx.math.Vec3
+    dir: cbrx.math.Vec3
+    color: cbrx.math.Vec3
+    range: f64
+    intensity: f64
+    cos_outer: f64
+    cos_inner: f64
+    tube_length: f64
+    is_spot: bool
+}
+
+priv struct ClipVert {
+    cam: cbrx.math.Vec3
+    world: cbrx.math.Vec3
+    uv: cbrx.math.Vec2
+    normal: cbrx.math.Vec3
+}
+
+@derive(Copy)
+priv struct SurfaceStyle {
+    albedo: cbrx.math.Vec3
+    alpha: bool
+    is_hazard: bool
+    is_tile: bool
+    tex_idx: i64
+}
+
+@derive(Copy)
+priv struct ColorU8 {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+priv struct DrawTri {
+    v0: cbrx.schema.RawVertex
+    v1: cbrx.schema.RawVertex
+    v2: cbrx.schema.RawVertex
+    style: SurfaceStyle
+}
+
+pub fn Camera.perspective(pos: cbrx.math.Vec3, target: cbrx.math.Vec3, fov_deg: f64) -> Camera {
+    Camera {
+        pos,
+        target,
+        up: cbrx.math.Vec3.unit_y(),
+        fov_deg,
+        orthographic: false,
+    }
+}
+
+pub fn Camera.orthographic_top(center: cbrx.math.Vec3, height: f64, half_extent: f64) -> Camera {
+    Camera {
+        pos: cbrx.math.Vec3.new(center.x, height, center.z),
+        target: cbrx.math.Vec3.new(center.x, center.y, center.z),
+        up: cbrx.math.Vec3.unit_z(),
+        fov_deg: 60.0,
+        orthographic: true,
+        ortho_half_extent: half_extent,
+    }
+}
+
+pub fn Framebuffer.new(width: u32, height: u32, bg_r: u8, bg_g: u8, bg_b: u8) -> Framebuffer {
+    let pixel_count = width.to_u64() * height.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(pixel_count * 4)
+    for _ in 0u64..pixel_count {
+        rgba.push(bg_r)
+        rgba.push(bg_g)
+        rgba.push(bg_b)
+        rgba.push(255)
+    }
+    let depth: Vec<f64> = Vec.filled(pixel_count, DEPTH_FAR)
+    Framebuffer { width, height, rgba, depth }
+}
+
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    if x >= fb.width || y >= fb.height {
+        return
+    }
+    let idx = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4
+    if idx + 3 >= fb.rgba.len() {
+        return
+    }
+    fb.rgba[idx] = r
+    fb.rgba[idx + 1] = g
+    fb.rgba[idx + 2] = b
+    fb.rgba[idx + 3] = a
+}
+
+pub fn Framebuffer.get_rgba(fb: Framebuffer, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    if x >= fb.width || y >= fb.height {
+        return (0, 0, 0, 0)
+    }
+    let idx = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4
+    if idx + 3 >= fb.rgba.len() {
+        return (0, 0, 0, 0)
+    }
+    (fb.rgba[idx], fb.rgba[idx + 1], fb.rgba[idx + 2], fb.rgba[idx + 3])
+}
+
+pub fn Framebuffer.to_image(fb: Framebuffer) -> image.Image fails { RenderError } {
+    if fb.width == 0 || fb.height == 0 {
+        fail .InvalidDimensions { width: fb.width, height: fb.height }
+    }
+    let expected = fb.width.to_u64() * fb.height.to_u64() * 4
+    if fb.rgba.len() != expected {
+        fail .BufferSizeMismatch { expected, actual: fb.rgba.len() }
+    }
+    image.Image {
+        w: fb.width,
+        h: fb.height,
+        pixels: fb.rgba.clone(),
+    }
+}
+
+/// Encode a framebuffer to valid RGBA PNG bytes via Blood's first-party `image.png_encode`.
+pub fn encode_png(fb: Framebuffer) -> Vec<u8> fails { RenderError } {
+    let img = fb.to_image()?
+    image.png_encode(img) catch {
+        e => fail .PngEncodeFailed { cause: e }
+    }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    std.f64.clamp(x, 0.0, 1.0)
+}
+
+priv fn f64_to_u8_channel(x: f64) -> u8 {
+    std.f64.round(clamp01(x) * 255.0).to_u8()
+}
+
+priv fn abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn max_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a } else { b }
+}
+
+priv fn pass_background(pass: RenderPass) -> ColorU8 {
+    match pass {
+        .Lit => ColorU8 { r: 16, g: 20, b: 26, a: 255 }
+        .Normals => ColorU8 { r: 20, g: 22, b: 28, a: 255 }
+        .LuxHeatmap => ColorU8 { r: 8, g: 10, b: 18, a: 255 }
+        .Collision => ColorU8 { r: 14, g: 18, b: 22, a: 255 }
+        .Wireframe => ColorU8 { r: 12, g: 15, b: 22, a: 255 }
+    }
+}
+
+priv fn build_cam_basis(cam: Camera, width: u32, height: u32) -> CamBasis {
+    let wf = if width > 0 { width.to_f64() } else { 1.0 }
+    let hf = if height > 0 { height.to_f64() } else { 1.0 }
+    let aspect = wf / hf
+
+    let raw_fwd = cam.target.sub(cam.pos)
+    let forward = if raw_fwd.len_sq() > 0.0000001 {
+        raw_fwd.normalize()
+    } else {
+        cbrx.math.Vec3.unit_z()
+    }
+
+    let up_in = if cam.up.len_sq() > 0.0000001 {
+        cam.up.normalize()
+    } else {
+        cbrx.math.Vec3.unit_y()
+    }
+    let ref_up = if std.f64.abs(forward.dot(up_in)) > 0.999 {
+        if std.f64.abs(forward.y) < 0.9 {
+            cbrx.math.Vec3.unit_y()
+        } else {
+            cbrx.math.Vec3.unit_z()
+        }
+    } else {
+        up_in
+    }
+
+    // Left-handed Y-up CB2 camera basis: +X East (right), +Y Up, +Z North (forward).
+    let right = ref_up.cross(forward).normalize()
+    let up = forward.cross(right).normalize()
+
+    let fov = std.f64.clamp(cam.fov_deg, 10.0, 160.0)
+    let tan_half_y = std.f64.tan(cbrx.math.deg_to_rad(fov * 0.5))
+    let tan_half_x = tan_half_y * aspect
+    let ortho_half_y = if cam.ortho_half_extent > 1.0 { cam.ortho_half_extent } else { 1100.0 }
+    let ortho_half_x = ortho_half_y * aspect
+    let near = if cam.orthographic { NEAR_ORTHO } else { NEAR_PERSP }
+
+    CamBasis {
+        pos: cam.pos,
+        right,
+        up,
+        forward,
+        width: wf,
+        height: hf,
+        tan_half_x,
+        tan_half_y,
+        ortho_half_x,
+        ortho_half_y,
+        near,
+        orthographic: cam.orthographic,
+    }
+}
+
+priv fn world_to_cam(basis: CamBasis, p: cbrx.math.Vec3) -> cbrx.math.Vec3 {
+    let d = p.sub(basis.pos)
+    cbrx.math.Vec3.new(d.dot(basis.right), d.dot(basis.up), d.dot(basis.forward))
+}
+
+priv fn cam_to_screen(basis: CamBasis, cp: cbrx.math.Vec3) -> (f64, f64, f64) {
+    if basis.orthographic {
+        let ndc_x = cp.x / basis.ortho_half_x
+        let ndc_y = cp.y / basis.ortho_half_y
+        let sx = (ndc_x * 0.5 + 0.5) * basis.width
+        let sy = (0.5 - ndc_y * 0.5) * basis.height
+        (sx, sy, cp.z)
+    } else {
+        let z = if cp.z > basis.near { cp.z } else { basis.near }
+        let ndc_x = cp.x / (z * basis.tan_half_x)
+        let ndc_y = cp.y / (z * basis.tan_half_y)
+        let sx = (ndc_x * 0.5 + 0.5) * basis.width
+        let sy = (0.5 - ndc_y * 0.5) * basis.height
+        (sx, sy, z)
+    }
+}
+
+priv fn dir_from_pitch_yaw(pitch_deg: f64, yaw_deg: f64) -> cbrx.math.Vec3 {
+    let pr = cbrx.math.deg_to_rad(pitch_deg)
+    let yr = cbrx.math.deg_to_rad(yaw_deg)
+    let cp = std.f64.cos(pr)
+    cbrx.math.Vec3.new(cp * std.f64.sin(yr), std.f64.sin(pr), cp * std.f64.cos(yr)).normalize()
+}
+
+priv fn collect_scene_lights(doc: cbrx.schema.RoomDocument) -> Vec<SceneLight> {
+    let lights: Vec<SceneLight> = []
+    for ent in doc.entities {
+        match ent.kind {
+            .Light(pl) => {
+                let range = if pl.range > 1.0 { pl.range } else { 600.0 }
+                let base_r = clamp01(pl.color.r / 255.0)
+                let base_g = clamp01(pl.color.g / 255.0)
+                let base_b = clamp01(pl.color.b / 255.0)
+                // Tube lights emit subtle warm fluorescent balance.
+                let color = if pl.tube_length > 0.01 {
+                    cbrx.math.Vec3.new(
+                        clamp01(base_r * 1.04),
+                        clamp01(base_g * 0.98),
+                        clamp01(base_b * 0.89),
+                    )
+                } else {
+                    cbrx.math.Vec3.new(base_r, base_g, base_b)
+                }
+                let dir = if pl.tube_length > 0.01 {
+                    dir_from_pitch_yaw(pl.tube_pitch, pl.tube_yaw)
+                } else {
+                    cbrx.math.Vec3.unit_x()
+                }
+                lights.push(SceneLight {
+                    pos: ent.pos,
+                    dir,
+                    color,
+                    range,
+                    intensity: std.f64.max(0.0, pl.intensity),
+                    cos_outer: -1.0,
+                    cos_inner: -1.0,
+                    tube_length: std.f64.max(0.0, pl.tube_length),
+                    is_spot: false,
+                })
+            }
+            .Spotlight(sl) => {
+                let range = if sl.range > 1.0 { sl.range } else { 900.0 }
+                let color = cbrx.math.Vec3.new(
+                    clamp01(sl.color.r / 255.0),
+                    clamp01(sl.color.g / 255.0),
+                    clamp01(sl.color.b / 255.0),
+                )
+                let dir = dir_from_pitch_yaw(sl.pitch, sl.yaw)
+                let outer_half = cbrx.math.deg_to_rad(std.f64.clamp(sl.outer_cone_angle, 5.0, 180.0) * 0.5)
+                let cos_outer = std.f64.cos(outer_half)
+                let cos_inner = std.f64.cos(outer_half * 0.65)
+                lights.push(SceneLight {
+                    pos: ent.pos,
+                    dir,
+                    color,
+                    range,
+                    intensity: std.f64.max(0.0, sl.intensity),
+                    cos_outer,
+                    cos_inner,
+                    tube_length: 0.0,
+                    is_spot: true,
+                })
+            }
+            _ => {}
+        }
+    }
+    lights
+}
+
+priv fn classify_material(
+    texture: str,
+    alpha: bool,
+    tool_role: str,
+    is_collision_pass: bool,
+    tex_idx: i64,
+) -> SurfaceStyle {
+    let lower = std.text.ascii_lower_str(texture)
+    let is_invis_col = tool_role == "invisible_collision"
+
+    if is_collision_pass {
+        let col_color = if is_invis_col {
+            cbrx.math.Vec3.new(1.0, 0.48, 0.08)
+        } else {
+            cbrx.math.Vec3.new(0.14, 0.68, 0.70)
+        }
+        return SurfaceStyle {
+            albedo: col_color,
+            alpha: false,
+            is_hazard: false,
+            is_tile: true,
+            tex_idx: -1,
+        }
+    }
+
+    let is_glass = alpha || lower.contains("glass") || lower.contains("window")
+    let is_hazard = lower.contains("hazard") || lower.contains("caution") || lower.contains("stripe")
+    let is_tile = lower.contains("tile") || lower.contains("floor") || lower.contains("ceiling") || lower.contains("ceil") || lower.contains("white") || lower.contains("metal")
+
+    let albedo = if is_glass {
+        cbrx.math.Vec3.new(0.55, 0.80, 0.88)
+    } else if is_hazard {
+        cbrx.math.Vec3.new(0.88, 0.72, 0.14)
+    } else if lower.contains("red") || lower.contains("blood") || lower.contains("warning") || lower.contains("alert") {
+        cbrx.math.Vec3.new(0.70, 0.20, 0.18)
+    } else if lower.contains("white") || lower.contains("lcz") || lower.contains("clean") || lower.contains("plaster") {
+        cbrx.math.Vec3.new(0.84, 0.86, 0.88)
+    } else if lower.contains("metal") || lower.contains("steel") || lower.contains("hcz") || lower.contains("iron") || lower.contains("grate") || lower.contains("pipe") {
+        if lower.contains("dark") {
+            cbrx.math.Vec3.new(0.24, 0.27, 0.31)
+        } else if lower.contains("floor") || lower.contains("grate") {
+            cbrx.math.Vec3.new(0.34, 0.37, 0.41)
+        } else {
+            cbrx.math.Vec3.new(0.38, 0.42, 0.46)
+        }
+    } else if lower.contains("office") || lower.contains("ez") || lower.contains("beige") || lower.contains("wood") {
+        cbrx.math.Vec3.new(0.76, 0.71, 0.63)
+    } else if lower.contains("tile") {
+        cbrx.math.Vec3.new(0.72, 0.75, 0.74)
+    } else if lower.contains("ceiling") || lower.contains("ceil") {
+        cbrx.math.Vec3.new(0.62, 0.65, 0.68)
+    } else if lower.contains("concrete") || lower.contains("floor") || lower.contains("cement") {
+        cbrx.math.Vec3.new(0.54, 0.56, 0.59)
+    } else if lower.contains("door") || lower.contains("gate") {
+        cbrx.math.Vec3.new(0.45, 0.49, 0.54)
+    } else {
+        cbrx.math.Vec3.new(0.64, 0.66, 0.69)
+    }
+
+    SurfaceStyle {
+        albedo,
+        alpha: is_glass && alpha,
+        is_hazard,
+        is_tile,
+        tex_idx,
+    }
+}
+
+priv fn evaluate_procedural_albedo(style: SurfaceStyle, uv: cbrx.math.Vec2) -> cbrx.math.Vec3 {
+    let fu = uv.x - std.f64.floor(uv.x)
+    let fv = uv.y - std.f64.floor(uv.y)
+
+    if style.is_hazard {
+        let diag = (uv.x + uv.y) * 2.0
+        let fdiag = diag - std.f64.floor(diag)
+        if fdiag < 0.5 {
+            return cbrx.math.Vec3.new(0.90, 0.72, 0.12)
+        }
+        return cbrx.math.Vec3.new(0.14, 0.14, 0.16)
+    }
+
+    let c = style.albedo
+    if !style.is_tile {
+        return c
+    }
+
+    // Subtle tile grout seams and alternating panel tint from planar UV.
+    let seam = fu < 0.032 || fu > 0.968 || fv < 0.032 || fv > 0.968
+    let factor = if seam {
+        0.84
+    } else {
+        let iu = std.f64.floor(uv.x).to_i64()
+        let iv = std.f64.floor(uv.y).to_i64()
+        let parity = (iu + iv) & 1
+        if parity == 0 { 1.025 } else { 0.975 }
+    }
+    c.scale(factor)
+}
+
+priv fn evaluate_lighting(
+    world_pos: cbrx.math.Vec3,
+    normal: cbrx.math.Vec3,
+    lights: Vec<SceneLight>,
+) -> (cbrx.math.Vec3, f64) {
+    let acc_r: f64 = 0.0
+    let acc_g: f64 = 0.0
+    let acc_b: f64 = 0.0
+    let acc_lux: f64 = 0.0
+
+    for light in lights {
+        let src_pos = if light.tube_length > 0.01 && !light.is_spot {
+            let half_l = 0.5 * light.tube_length
+            let start_p = light.pos.sub(light.dir.scale(half_l))
+            let proj = std.f64.clamp(world_pos.sub(start_p).dot(light.dir), 0.0, light.tube_length)
+            start_p.add(light.dir.scale(proj))
+        } else {
+            light.pos
+        }
+
+        let to_light = src_pos.sub(world_pos)
+        let dist_sq = to_light.len_sq()
+        let max_r_sq = light.range * light.range
+        if dist_sq >= max_r_sq {
+            continue
+        }
+
+        let dist = std.f64.sqrt(dist_sq)
+        let ldir = if dist > 0.0001 {
+            to_light.scale(1.0 / dist)
+        } else {
+            normal
+        }
+
+        let ndotl = std.f64.max(0.0, normal.dot(ldir))
+        if ndotl <= 0.0001 {
+            continue
+        }
+
+        let u = dist / light.range
+        let u2 = u * u
+        let u4 = u2 * u2
+        let att = (1.0 / (1.0 + 2.0 * u2)) * clamp01(1.0 - u4)
+
+        let cone = if light.is_spot {
+            let light_to_surf = ldir.neg()
+            let cos_angle = light_to_surf.dot(light.dir)
+            if cos_angle <= light.cos_outer {
+                0.0
+            } else if cos_angle >= light.cos_inner {
+                1.0
+            } else {
+                let denom = light.cos_inner - light.cos_outer
+                if denom > 0.00001 {
+                    let t = clamp01((cos_angle - light.cos_outer) / denom)
+                    t * t * (3.0 - 2.0 * t)
+                } else {
+                    1.0
+                }
+            }
+        } else {
+            1.0
+        }
+
+        let contrib = light.intensity * att * cone * ndotl
+        if contrib > 0.0 {
+            acc_r += light.color.x * contrib
+            acc_g += light.color.y * contrib
+            acc_b += light.color.z * contrib
+            acc_lux += contrib * (0.299 * light.color.x + 0.587 * light.color.y + 0.114 * light.color.z)
+        }
+    }
+
+    (cbrx.math.Vec3.new(acc_r, acc_g, acc_b), acc_lux)
+}
+
+priv fn lux_to_false_color(lux: f64) -> ColorU8 {
+    // False-color exposure map:
+    // <0.05 deep blue (dark crush), 0.15..0.55 cyan/green (ideal moody),
+    // ~0.75 yellow (bright), >0.95 red (blown out).
+    let x = std.f64.max(0.0, lux)
+    let (r, g, b): (f64, f64, f64) = if x < 0.05 {
+        let t = x / 0.05
+        (
+            std.f64.lerp(0.04, 0.07, t),
+            std.f64.lerp(0.08, 0.18, t),
+            std.f64.lerp(0.42, 0.68, t),
+        )
+    } else if x < 0.15 {
+        let t = (x - 0.05) / 0.10
+        (
+            std.f64.lerp(0.07, 0.08, t),
+            std.f64.lerp(0.18, 0.72, t),
+            std.f64.lerp(0.68, 0.85, t),
+        )
+    } else if x < 0.55 {
+        let t = (x - 0.15) / 0.40
+        (
+            std.f64.lerp(0.08, 0.18, t),
+            std.f64.lerp(0.72, 0.86, t),
+            std.f64.lerp(0.85, 0.34, t),
+        )
+    } else if x < 0.75 {
+        let t = (x - 0.55) / 0.20
+        (
+            std.f64.lerp(0.18, 0.96, t),
+            std.f64.lerp(0.86, 0.90, t),
+            std.f64.lerp(0.34, 0.12, t),
+        )
+    } else if x < 0.95 {
+        let t = (x - 0.75) / 0.20
+        (
+            std.f64.lerp(0.96, 0.98, t),
+            std.f64.lerp(0.90, 0.30, t),
+            std.f64.lerp(0.12, 0.09, t),
+        )
+    } else {
+        let t = clamp01((x - 0.95) / 0.45)
+        (
+            1.0,
+            std.f64.lerp(0.12, 0.42, t),
+            std.f64.lerp(0.12, 0.42, t),
+        )
+    }
+    ColorU8 {
+        r: f64_to_u8_channel(r),
+        g: f64_to_u8_channel(g),
+        b: f64_to_u8_channel(b),
+        a: 255,
+    }
+}
+
+priv fn shade_pixel(
+    pass: RenderPass,
+    style: SurfaceStyle,
+    world_pos: cbrx.math.Vec3,
+    normal: cbrx.math.Vec3,
+    uv: cbrx.math.Vec2,
+    lights: Vec<SceneLight>,
+    textures: TextureBank,
+    cam_pos: cbrx.math.Vec3,
+) -> ColorU8 {
+    match pass {
+        .Normals => ColorU8 {
+            r: f64_to_u8_channel(normal.x * 0.5 + 0.5),
+            g: f64_to_u8_channel(normal.y * 0.5 + 0.5),
+            b: f64_to_u8_channel(normal.z * 0.5 + 0.5),
+            a: 255,
+        }
+        .LuxHeatmap => {
+            let (_, lux) = evaluate_lighting(world_pos, normal, lights)
+            lux_to_false_color(0.025 + lux)
+        }
+        .Collision => {
+            let key_dir = cbrx.math.Vec3.new(0.45, 0.78, -0.42).normalize()
+            let hemi = 0.42 + 0.58 * (0.5 + 0.5 * normal.dot(key_dir))
+            let base = evaluate_procedural_albedo(style, uv)
+            let shaded = base.scale(hemi)
+            ColorU8 {
+                r: f64_to_u8_channel(shaded.x),
+                g: f64_to_u8_channel(shaded.y),
+                b: f64_to_u8_channel(shaded.z),
+                a: 255,
+            }
+        }
+        .Lit => {
+            let albedo = if style.tex_idx >= 0 {
+                if textures.sample_rgb(style.tex_idx, uv) is .Some(sampled) {
+                    sampled
+                } else {
+                    evaluate_procedural_albedo(style, uv)
+                }
+            } else {
+                evaluate_procedural_albedo(style, uv)
+            }
+            let key_dir = cbrx.math.Vec3.new(0.35, 0.85, -0.38).normalize()
+            let (amb, direct) = if lights.len() == 0 {
+                // Unlit room fallback: hemispheric ambient + subtle camera headlamp fill.
+                let hemi = 0.34 + 0.22 * (0.5 + 0.5 * normal.dot(key_dir))
+                let to_cam = cam_pos.sub(world_pos)
+                let cam_dist_sq = to_cam.len_sq()
+                let headlamp = if cam_dist_sq > 0.0001 {
+                    let cam_dist = std.f64.sqrt(cam_dist_sq)
+                    let cdir = to_cam.scale(1.0 / cam_dist)
+                    let ndotv = std.f64.max(0.0, normal.dot(cdir))
+                    let att = 1.0 / (1.0 + (cam_dist / 1200.0) * (cam_dist / 1200.0))
+                    0.42 * ndotv * att
+                } else {
+                    0.35
+                }
+                (hemi, cbrx.math.Vec3.new(headlamp, headlamp, headlamp))
+            } else {
+                let base_amb = 0.14 + 0.08 * (0.5 + 0.5 * normal.dot(key_dir))
+                let (d, _) = evaluate_lighting(world_pos, normal, lights)
+                (base_amb, d)
+            }
+            // Soft shoulder tone-mapping preserves highlight detail without flat clamping.
+            let lin_r = albedo.x * (amb + direct.x * 1.15)
+            let lin_g = albedo.y * (amb + direct.y * 1.15)
+            let lin_b = albedo.z * (amb + direct.z * 1.15)
+            let out_r = lin_r / (1.0 + lin_r * 0.22)
+            let out_g = lin_g / (1.0 + lin_g * 0.22)
+            let out_b = lin_b / (1.0 + lin_b * 0.22)
+            ColorU8 {
+                r: f64_to_u8_channel(out_r),
+                g: f64_to_u8_channel(out_g),
+                b: f64_to_u8_channel(out_b),
+                a: if style.alpha { 112 } else { 255 },
+            }
+        }
+        .Wireframe => ColorU8 { r: 170, g: 220, b: 245, a: 255 }
+    }
+}
+
+priv fn lerp_clip_vert(a: ClipVert, b: ClipVert, t: f64) -> ClipVert {
+    ClipVert {
+        cam: a.cam.lerp(b.cam, t),
+        world: a.world.lerp(b.world, t),
+        uv: cbrx.math.Vec2.new(a.uv.x + (b.uv.x - a.uv.x) * t, a.uv.y + (b.uv.y - a.uv.y) * t),
+        normal: a.normal.lerp(b.normal, t).normalize(),
+    }
+}
+
+priv fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+priv fn rasterize_clipped_tri(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    pass: RenderPass,
+    style: SurfaceStyle,
+    lights: Vec<SceneLight>,
+    textures: TextureBank,
+    v0: ClipVert,
+    v1: ClipVert,
+    v2: ClipVert,
+) {
+    let (x0, y0, z0) = cam_to_screen(basis, v0.cam)
+    let (x1, y1, z1) = cam_to_screen(basis, v1.cam)
+    let (x2, y2, z2) = cam_to_screen(basis, v2.cam)
+
+    let area = edge_fn(x0, y0, x1, y1, x2, y2)
+    if std.f64.abs(area) < 0.0001 {
+        return
+    }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 }
+    let inv_area = 1.0 / area
+
+    let min_xf = std.f64.min(x0, std.f64.min(x1, x2))
+    let max_xf = std.f64.max(x0, std.f64.max(x1, x2))
+    let min_yf = std.f64.min(y0, std.f64.min(y1, y2))
+    let max_yf = std.f64.max(y0, std.f64.max(y1, y2))
+
+    if max_xf < 0.0 || max_yf < 0.0 || min_xf >= basis.width || min_yf >= basis.height {
+        return
+    }
+
+    let min_x = std.f64.max(0.0, std.f64.floor(min_xf)).to_u32()
+    let max_x = std.f64.min(basis.width - 1.0, std.f64.ceil(max_xf)).to_u32()
+    let min_y = std.f64.max(0.0, std.f64.floor(min_yf)).to_u32()
+    let max_y = std.f64.min(basis.height - 1.0, std.f64.ceil(max_yf)).to_u32()
+
+    let w0 = if basis.orthographic { 1.0 } else { 1.0 / z0 }
+    let w1 = if basis.orthographic { 1.0 } else { 1.0 / z1 }
+    let w2 = if basis.orthographic { 1.0 } else { 1.0 / z2 }
+
+    let wp0 = v0.world.scale(w0)
+    let wp1 = v1.world.scale(w1)
+    let wp2 = v2.world.scale(w2)
+    let uv0 = v0.uv.scale(w0)
+    let uv1 = v1.uv.scale(w1)
+    let uv2 = v2.uv.scale(w2)
+    let face_n = v0.normal
+
+    let width_u64 = fb.width.to_u64()
+    let py = min_y
+    while py <= max_y {
+        let sy = py.to_f64() + 0.5
+        let row_off = py.to_u64() * width_u64
+        let px = min_x
+        while px <= max_x {
+            let sx = px.to_f64() + 0.5
+            let e0 = edge_fn(x1, y1, x2, y2, sx, sy)
+            let e1 = edge_fn(x2, y2, x0, y0, sx, sy)
+            let e2 = edge_fn(x0, y0, x1, y1, sx, sy)
+
+            if e0 * sign >= -0.00001 && e1 * sign >= -0.00001 && e2 * sign >= -0.00001 {
+                let b0 = e0 * inv_area
+                let b1 = e1 * inv_area
+                let b2 = e2 * inv_area
+
+                let z = if basis.orthographic {
+                    b0 * z0 + b1 * z1 + b2 * z2
+                } else {
+                    let inv_z = b0 * w0 + b1 * w1 + b2 * w2
+                    if inv_z > 0.0000001 { 1.0 / inv_z } else { DEPTH_FAR }
+                }
+
+                let pidx = row_off + px.to_u64()
+                if z < fb.depth[pidx] {
+                    let world_pos = if basis.orthographic {
+                        cbrx.math.Vec3.new(
+                            b0 * v0.world.x + b1 * v1.world.x + b2 * v2.world.x,
+                            b0 * v0.world.y + b1 * v1.world.y + b2 * v2.world.y,
+                            b0 * v0.world.z + b1 * v1.world.z + b2 * v2.world.z,
+                        )
+                    } else {
+                        cbrx.math.Vec3.new(
+                            (b0 * wp0.x + b1 * wp1.x + b2 * wp2.x) * z,
+                            (b0 * wp0.y + b1 * wp1.y + b2 * wp2.y) * z,
+                            (b0 * wp0.z + b1 * wp1.z + b2 * wp2.z) * z,
+                        )
+                    }
+
+                    let uv = if basis.orthographic {
+                        cbrx.math.Vec2.new(
+                            b0 * v0.uv.x + b1 * v1.uv.x + b2 * v2.uv.x,
+                            b0 * v0.uv.y + b1 * v1.uv.y + b2 * v2.uv.y,
+                        )
+                    } else {
+                        cbrx.math.Vec2.new(
+                            (b0 * uv0.x + b1 * uv1.x + b2 * uv2.x) * z,
+                            (b0 * uv0.y + b1 * uv1.y + b2 * uv2.y) * z,
+                        )
+                    }
+
+                    let col = shade_pixel(pass, style, world_pos, face_n, uv, lights, textures, basis.pos)
+                    let rgba_idx = pidx * 4
+                    if style.alpha && pass == .Lit {
+                        let a = col.a.to_f64() / 255.0
+                        let inv_a = 1.0 - a
+                        let dst_r = fb.rgba[rgba_idx].to_f64()
+                        let dst_g = fb.rgba[rgba_idx + 1].to_f64()
+                        let dst_b = fb.rgba[rgba_idx + 2].to_f64()
+                        fb.rgba[rgba_idx] = std.f64.clamp(std.f64.round(col.r.to_f64() * a + dst_r * inv_a), 0.0, 255.0).to_u8()
+                        fb.rgba[rgba_idx + 1] = std.f64.clamp(std.f64.round(col.g.to_f64() * a + dst_g * inv_a), 0.0, 255.0).to_u8()
+                        fb.rgba[rgba_idx + 2] = std.f64.clamp(std.f64.round(col.b.to_f64() * a + dst_b * inv_a), 0.0, 255.0).to_u8()
+                        fb.rgba[rgba_idx + 3] = 255
+                    } else {
+                        fb.depth[pidx] = z
+                        fb.rgba[rgba_idx] = col.r
+                        fb.rgba[rgba_idx + 1] = col.g
+                        fb.rgba[rgba_idx + 2] = col.b
+                        fb.rgba[rgba_idx + 3] = 255
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn submit_triangle(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    pass: RenderPass,
+    lights: Vec<SceneLight>,
+    textures: TextureBank,
+    tri: DrawTri,
+) {
+    let e1 = tri.v1.pos.sub(tri.v0.pos)
+    let e2 = tri.v2.pos.sub(tri.v0.pos)
+    let geo_n = e1.cross(e2)
+    if geo_n.len_sq() < 0.0000001 {
+        return
+    }
+    let face_n = if tri.v0.normal.len_sq() > 0.001 {
+        tri.v0.normal.normalize()
+    } else {
+        geo_n.normalize()
+    }
+
+    // World-space backface culling.
+    if basis.orthographic {
+        if face_n.dot(basis.forward) >= 0.0 {
+            return
+        }
+    } else {
+        let to_cam = basis.pos.sub(tri.v0.pos)
+        if face_n.dot(to_cam) <= 0.0 {
+            return
+        }
+    }
+
+    let c0 = ClipVert {
+        cam: world_to_cam(basis, tri.v0.pos),
+        world: tri.v0.pos,
+        uv: tri.v0.uv,
+        normal: face_n,
+    }
+    let c1 = ClipVert {
+        cam: world_to_cam(basis, tri.v1.pos),
+        world: tri.v1.pos,
+        uv: tri.v1.uv,
+        normal: face_n,
+    }
+    let c2 = ClipVert {
+        cam: world_to_cam(basis, tri.v2.pos),
+        world: tri.v2.pos,
+        uv: tri.v2.uv,
+        normal: face_n,
+    }
+
+    let near = basis.near
+    let in0 = c0.cam.z >= near
+    let in1 = c1.cam.z >= near
+    let in2 = c2.cam.z >= near
+
+    if !in0 && !in1 && !in2 {
+        return
+    }
+    if in0 && in1 && in2 {
+        rasterize_clipped_tri(mut fb, basis, pass, tri.style, lights, textures, c0, c1, c2)
+        return
+    }
+
+    let in_count: u32 = (if in0 { 1 } else { 0 }) + (if in1 { 1 } else { 0 }) + (if in2 { 1 } else { 0 })
+
+    if in_count == 1 {
+        let (a, b, c) = if in0 {
+            (c0, c1, c2)
+        } else if in1 {
+            (c1, c2, c0)
+        } else {
+            (c2, c0, c1)
+        }
+        let tb = (near - a.cam.z) / (b.cam.z - a.cam.z)
+        let tc = (near - a.cam.z) / (c.cam.z - a.cam.z)
+        let pb = lerp_clip_vert(a, b, tb)
+        let pc = lerp_clip_vert(a, c, tc)
+        rasterize_clipped_tri(mut fb, basis, pass, tri.style, lights, textures, a, pb, pc)
+    } else {
+        // Two vertices inside near plane -> emit two clipped triangles.
+        let (out_v, in_a, in_b) = if !in0 {
+            (c0, c1, c2)
+        } else if !in1 {
+            (c1, c2, c0)
+        } else {
+            (c2, c0, c1)
+        }
+        let ta = (near - out_v.cam.z) / (in_a.cam.z - out_v.cam.z)
+        let tb = (near - out_v.cam.z) / (in_b.cam.z - out_v.cam.z)
+        let pa = lerp_clip_vert(out_v, in_a, ta)
+        let pb = lerp_clip_vert(out_v, in_b, tb)
+        rasterize_clipped_tri(mut fb, basis, pass, tri.style, lights, textures, pa, in_a, in_b)
+        rasterize_clipped_tri(mut fb, basis, pass, tri.style, lights, textures, pa, in_b, pb)
+    }
+}
+
+priv fn clip_2d_segment(
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    // Liang-Barsky 2D viewport clipping so off-screen lines never stall Bresenham.
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+
+    let ps: Vec<f64> = [-dx, dx, -dy, dy]
+    let qs: Vec<f64> = [x0, max_x - x0, y0, max_y - y0]
+
+    for i in 0u64..4 {
+        let p = ps[i]
+        let q = qs[i]
+        if std.f64.abs(p) < 0.0000001 {
+            if q < 0.0 {
+                return .None
+            }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return .None }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return .None }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+
+    let nx0 = x0 + t0 * dx
+    let ny0 = y0 + t0 * dy
+    let nz0 = z0 + t0 * (z1 - z0)
+    let nx1 = x0 + t1 * dx
+    let ny1 = y0 + t1 * dy
+    let nz1 = z0 + t1 * (z1 - z0)
+    .Some((nx0, ny0, nz0, nx1, ny1, nz1))
+}
+
+priv fn draw_line_2d(
+    mut fb: Framebuffer,
+    x0_in: i64,
+    y0_in: i64,
+    z0: f64,
+    x1_in: i64,
+    y1_in: i64,
+    z1: f64,
+    col: ColorU8,
+    depth_test: bool,
+) {
+    let w = fb.width.to_i64()
+    let h = fb.height.to_i64()
+    if w <= 0 || h <= 0 {
+        return
+    }
+
+    let x0 = x0_in
+    let y0 = y0_in
+    let dx = abs_i64(x1_in - x0)
+    let dy = abs_i64(y1_in - y0)
+    let sx: i64 = if x0 < x1_in { 1 } else { -1 }
+    let sy: i64 = if y0 < y1_in { 1 } else { -1 }
+    let err = dx - dy
+    let total_steps = if dx > dy { dx } else { dy }
+    let step: i64 = 0
+    let w_u64 = fb.width.to_u64()
+
+    while true {
+        if x0 >= 0 && x0 < w && y0 >= 0 && y0 < h {
+            let pidx = y0.to_u64() * w_u64 + x0.to_u64()
+            let t = if total_steps > 0 { step.to_f64() / total_steps.to_f64() } else { 0.0 }
+            let z = z0 + (z1 - z0) * t
+            if !depth_test || z - WIREFRAME_DEPTH_BIAS <= fb.depth[pidx] {
+                let ridx = pidx * 4
+                fb.rgba[ridx] = col.r
+                fb.rgba[ridx + 1] = col.g
+                fb.rgba[ridx + 2] = col.b
+                fb.rgba[ridx + 3] = col.a
+            }
+        }
+        if x0 == x1_in && y0 == y1_in {
+            break
+        }
+        let e2 = err * 2
+        if e2 > -dy {
+            err -= dy
+            x0 += sx
+        }
+        if e2 < dx {
+            err += dx
+            y0 += sy
+        }
+        step += 1
+        if step > w + h + 8 {
+            break
+        }
+    }
+}
+
+priv fn draw_line_3d(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    a: cbrx.math.Vec3,
+    b: cbrx.math.Vec3,
+    col: ColorU8,
+    depth_test: bool,
+) {
+    let ca = world_to_cam(basis, a)
+    let cb = world_to_cam(basis, b)
+    let near = basis.near
+
+    if ca.z < near && cb.z < near {
+        return
+    }
+    let pa = if ca.z < near {
+        let t = (near - ca.z) / (cb.z - ca.z)
+        ca.lerp(cb, t)
+    } else {
+        ca
+    }
+    let pb = if cb.z < near {
+        let t = (near - cb.z) / (ca.z - cb.z)
+        cb.lerp(ca, t)
+    } else {
+        cb
+    }
+
+    let (x0, y0, z0) = cam_to_screen(basis, pa)
+    let (x1, y1, z1) = cam_to_screen(basis, pb)
+    let clipped = clip_2d_segment(x0, y0, z0, x1, y1, z1, basis.width - 1.0, basis.height - 1.0)
+    if clipped is .Some((cx0, cy0, cz0, cx1, cy1, cz1)) {
+        draw_line_2d(
+            mut fb,
+            std.f64.round(cx0).to_i64(),
+            std.f64.round(cy0).to_i64(),
+            cz0,
+            std.f64.round(cx1).to_i64(),
+            std.f64.round(cy1).to_i64(),
+            cz1,
+            col,
+            depth_test,
+        )
+    }
+}
+
+priv fn draw_diamond_3d(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    world_pos: cbrx.math.Vec3,
+    radius: i64,
+    fill: ColorU8,
+    outline: ColorU8,
+    depth_test: bool,
+) {
+    let cp = world_to_cam(basis, world_pos)
+    if cp.z < basis.near {
+        return
+    }
+    let (sx, sy, sz) = cam_to_screen(basis, cp)
+    let cx = std.f64.round(sx).to_i64()
+    let cy = std.f64.round(sy).to_i64()
+    let w = fb.width.to_i64()
+    let h = fb.height.to_i64()
+    if cx + radius < 0 || cx - radius >= w || cy + radius < 0 || cy - radius >= h {
+        return
+    }
+    let w_u64 = fb.width.to_u64()
+    let dy = -radius
+    while dy <= radius {
+        let py = cy + dy
+        if py >= 0 && py < h {
+            let ady = abs_i64(dy)
+            let span = radius - ady
+            let dx = -span
+            while dx <= span {
+                let px = cx + dx
+                if px >= 0 && px < w {
+                    let pidx = py.to_u64() * w_u64 + px.to_u64()
+                    if !depth_test || sz - 6.0 <= fb.depth[pidx] {
+                        let is_edge = abs_i64(dx) == span
+                        let c = if is_edge { outline } else { fill }
+                        let ridx = pidx * 4
+                        fb.rgba[ridx] = c.r
+                        fb.rgba[ridx + 1] = c.g
+                        fb.rgba[ridx + 2] = c.b
+                        fb.rgba[ridx + 3] = 255
+                    }
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+priv fn draw_wire_aabb(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    box_: cbrx.math.Aabb,
+    col: ColorU8,
+    depth_test: bool,
+) {
+    let x0 = box_.min.x
+    let y0 = box_.min.y
+    let z0 = box_.min.z
+    let x1 = box_.max.x
+    let y1 = box_.max.y
+    let z1 = box_.max.z
+
+    let p000 = cbrx.math.Vec3.new(x0, y0, z0)
+    let p100 = cbrx.math.Vec3.new(x1, y0, z0)
+    let p101 = cbrx.math.Vec3.new(x1, y0, z1)
+    let p001 = cbrx.math.Vec3.new(x0, y0, z1)
+    let p010 = cbrx.math.Vec3.new(x0, y1, z0)
+    let p110 = cbrx.math.Vec3.new(x1, y1, z0)
+    let p111 = cbrx.math.Vec3.new(x1, y1, z1)
+    let p011 = cbrx.math.Vec3.new(x0, y1, z1)
+
+    draw_line_3d(mut fb, basis, p000, p100, col, depth_test)
+    draw_line_3d(mut fb, basis, p100, p101, col, depth_test)
+    draw_line_3d(mut fb, basis, p101, p001, col, depth_test)
+    draw_line_3d(mut fb, basis, p001, p000, col, depth_test)
+
+    draw_line_3d(mut fb, basis, p010, p110, col, depth_test)
+    draw_line_3d(mut fb, basis, p110, p111, col, depth_test)
+    draw_line_3d(mut fb, basis, p111, p011, col, depth_test)
+    draw_line_3d(mut fb, basis, p011, p010, col, depth_test)
+
+    draw_line_3d(mut fb, basis, p000, p010, col, depth_test)
+    draw_line_3d(mut fb, basis, p100, p110, col, depth_test)
+    draw_line_3d(mut fb, basis, p101, p111, col, depth_test)
+    draw_line_3d(mut fb, basis, p001, p011, col, depth_test)
+}
+
+priv fn draw_cell_border_gizmo(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    ceiling_height: f64,
+    full_3d: bool,
+) {
+    let half = cbrx.math.CELL_HALF
+    let border_col = ColorU8 { r: 255, g: 72, b: 36, a: 255 }
+    let y_bot = 2.0
+    let p0 = cbrx.math.Vec3.new(-half, y_bot, -half)
+    let p1 = cbrx.math.Vec3.new(half, y_bot, -half)
+    let p2 = cbrx.math.Vec3.new(half, y_bot, half)
+    let p3 = cbrx.math.Vec3.new(-half, y_bot, half)
+
+    draw_line_3d(mut fb, basis, p0, p1, border_col, false)
+    draw_line_3d(mut fb, basis, p1, p2, border_col, false)
+    draw_line_3d(mut fb, basis, p2, p3, border_col, false)
+    draw_line_3d(mut fb, basis, p3, p0, border_col, false)
+
+    if full_3d {
+        let top_col = ColorU8 { r: 255, g: 130, b: 42, a: 255 }
+        let yt = if ceiling_height > 32.0 { ceiling_height } else { 384.0 }
+        let q0 = cbrx.math.Vec3.new(-half, yt, -half)
+        let q1 = cbrx.math.Vec3.new(half, yt, -half)
+        let q2 = cbrx.math.Vec3.new(half, yt, half)
+        let q3 = cbrx.math.Vec3.new(-half, yt, half)
+        draw_line_3d(mut fb, basis, q0, q1, top_col, false)
+        draw_line_3d(mut fb, basis, q1, q2, top_col, false)
+        draw_line_3d(mut fb, basis, q2, q3, top_col, false)
+        draw_line_3d(mut fb, basis, q3, q0, top_col, false)
+        draw_line_3d(mut fb, basis, p0, q0, border_col, false)
+        draw_line_3d(mut fb, basis, p1, q1, border_col, false)
+        draw_line_3d(mut fb, basis, p2, q2, border_col, false)
+        draw_line_3d(mut fb, basis, p3, q3, border_col, false)
+    }
+}
+
+priv fn draw_doorway_gizmos(mut fb: Framebuffer, basis: CamBasis, doc: cbrx.schema.RoomDocument) {
+    let exits = doc.meta.shape.exit_sides()
+    let dw = cbrx.math.DOOR_HALF_WIDTH
+    let dh = cbrx.math.DOOR_HEIGHT
+    let col = ColorU8 { r: 64, g: 245, b: 140, a: 255 }
+
+    for side in exits {
+        let c = side.exit_center()
+        let inward = side.inward_normal()
+        let tangent = if std.f64.abs(inward.z) > 0.5 {
+            cbrx.math.Vec3.unit_x()
+        } else {
+            cbrx.math.Vec3.unit_z()
+        }
+        let bl = c.sub(tangent.scale(dw)).add(cbrx.math.Vec3.new(0.0, 2.0, 0.0))
+        let br = c.add(tangent.scale(dw)).add(cbrx.math.Vec3.new(0.0, 2.0, 0.0))
+        let tl = bl.add(cbrx.math.Vec3.new(0.0, dh, 0.0))
+        let tr = br.add(cbrx.math.Vec3.new(0.0, dh, 0.0))
+
+        draw_line_3d(mut fb, basis, bl, br, col, false)
+        draw_line_3d(mut fb, basis, bl, tl, col, false)
+        draw_line_3d(mut fb, basis, br, tr, col, false)
+        draw_line_3d(mut fb, basis, tl, tr, col, false)
+        // Small inward threshold arrow on floor.
+        let mid_b = c.add(cbrx.math.Vec3.new(0.0, 4.0, 0.0))
+        let arrow_tip = mid_b.add(inward.scale(84.0))
+        draw_line_3d(mut fb, basis, mid_b, arrow_tip, col, false)
+    }
+}
+
+priv fn draw_floor_grid(mut fb: Framebuffer, basis: CamBasis, depth_test: bool) {
+    let half = cbrx.math.CELL_HALF
+    let grid_col = ColorU8 { r: 58, g: 64, b: 74, a: 255 }
+    let major_col = ColorU8 { r: 78, g: 86, b: 98, a: 255 }
+    let border_col = ColorU8 { r: 108, g: 118, b: 134, a: 255 }
+    let x_axis_col = ColorU8 { r: 224, g: 76, b: 76, a: 255 }
+    let z_axis_col = ColorU8 { r: 76, g: 138, b: 235, a: 255 }
+    let y = 0.0
+
+    // Subtle 128-unit world floor grid across [-1024..1024] with 512-unit major lines.
+    let step: i64 = -896
+    while step <= 896 {
+        if step != 0 {
+            let v = step.to_f64()
+            let col = if step % 512 == 0 { major_col } else { grid_col }
+            draw_line_3d(
+                mut fb,
+                basis,
+                cbrx.math.Vec3.new(v, y, -half),
+                cbrx.math.Vec3.new(v, y, half),
+                col,
+                depth_test,
+            )
+            draw_line_3d(
+                mut fb,
+                basis,
+                cbrx.math.Vec3.new(-half, y, v),
+                cbrx.math.Vec3.new(half, y, v),
+                col,
+                depth_test,
+            )
+        }
+        step += 128
+    }
+
+    // Subtle [-1024..1024] cell boundary on Y=0.
+    let b0 = cbrx.math.Vec3.new(-half, y, -half)
+    let b1 = cbrx.math.Vec3.new(half, y, -half)
+    let b2 = cbrx.math.Vec3.new(half, y, half)
+    let b3 = cbrx.math.Vec3.new(-half, y, half)
+    draw_line_3d(mut fb, basis, b0, b1, border_col, depth_test)
+    draw_line_3d(mut fb, basis, b1, b2, border_col, depth_test)
+    draw_line_3d(mut fb, basis, b2, b3, border_col, depth_test)
+    draw_line_3d(mut fb, basis, b3, b0, border_col, depth_test)
+
+    // Crisp red X and blue Z axis lines.
+    draw_line_3d(
+        mut fb,
+        basis,
+        cbrx.math.Vec3.new(-half, y, 0.0),
+        cbrx.math.Vec3.new(half, y, 0.0),
+        x_axis_col,
+        depth_test,
+    )
+    draw_line_3d(
+        mut fb,
+        basis,
+        cbrx.math.Vec3.new(0.0, y, -half),
+        cbrx.math.Vec3.new(0.0, y, half),
+        z_axis_col,
+        depth_test,
+    )
+}
+
+priv fn draw_axes_gizmo(mut fb: Framebuffer, basis: CamBasis) {
+    let origin = cbrx.math.Vec3.new(0.0, 4.0, 0.0)
+    draw_line_3d(
+        mut fb,
+        basis,
+        origin,
+        origin.add(cbrx.math.Vec3.new(256.0, 0.0, 0.0)),
+        ColorU8 { r: 255, g: 76, b: 76, a: 255 },
+        false,
+    )
+    draw_line_3d(
+        mut fb,
+        basis,
+        origin,
+        origin.add(cbrx.math.Vec3.new(0.0, 256.0, 0.0)),
+        ColorU8 { r: 76, g: 245, b: 112, a: 255 },
+        false,
+    )
+    draw_line_3d(
+        mut fb,
+        basis,
+        origin,
+        origin.add(cbrx.math.Vec3.new(0.0, 0.0, 256.0)),
+        ColorU8 { r: 84, g: 148, b: 255, a: 255 },
+        false,
+    )
+}
+
+priv fn draw_entity_gizmos(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    doc: cbrx.schema.RoomDocument,
+    pass: RenderPass,
+    depth_test: bool,
+) {
+    if pass == .Normals {
+        return
+    }
+    let white = ColorU8 { r: 250, g: 252, b: 255, a: 255 }
+    let dark = ColorU8 { r: 16, g: 20, b: 24, a: 255 }
+
+    for ent in doc.entities {
+        match ent.kind {
+            .Light(pl) => {
+                let lc = ColorU8 {
+                    r: f64_to_u8_channel(std.f64.max(0.55, pl.color.r / 255.0)),
+                    g: f64_to_u8_channel(std.f64.max(0.45, pl.color.g / 255.0)),
+                    b: f64_to_u8_channel(std.f64.max(0.20, pl.color.b / 255.0)),
+                    a: 255,
+                }
+                draw_diamond_3d(mut fb, basis, ent.pos, 4, lc, white, depth_test)
+                if pl.tube_length > 0.01 {
+                    let dir = dir_from_pitch_yaw(pl.tube_pitch, pl.tube_yaw)
+                    let half_l = 0.5 * pl.tube_length
+                    draw_line_3d(
+                        mut fb,
+                        basis,
+                        ent.pos.sub(dir.scale(half_l)),
+                        ent.pos.add(dir.scale(half_l)),
+                        lc,
+                        depth_test,
+                    )
+                }
+            }
+            .Spotlight(sl) => {
+                let sc = ColorU8 { r: 255, g: 242, b: 148, a: 255 }
+                draw_diamond_3d(mut fb, basis, ent.pos, 4, sc, white, depth_test)
+                let dir = dir_from_pitch_yaw(sl.pitch, sl.yaw)
+                draw_line_3d(
+                    mut fb,
+                    basis,
+                    ent.pos,
+                    ent.pos.add(dir.scale(96.0)),
+                    sc,
+                    depth_test,
+                )
+            }
+            .Waypoint => {
+                if pass != .LuxHeatmap {
+                    let wc = ColorU8 { r: 48, g: 240, b: 196, a: 255 }
+                    draw_diamond_3d(mut fb, basis, ent.pos, 4, wc, dark, depth_test)
+                    let floor_pt = cbrx.math.Vec3.new(ent.pos.x, 0.0, ent.pos.z)
+                    draw_line_3d(mut fb, basis, ent.pos, floor_pt, wc, depth_test)
+                }
+            }
+            .Door(dd) => {
+                if pass != .LuxHeatmap {
+                    let dc = ColorU8 { r: 255, g: 176, b: 48, a: 255 }
+                    let yaw = cbrx.math.deg_to_rad(dd.rotation.y)
+                    let tangent = cbrx.math.Vec3.new(std.f64.cos(yaw), 0.0, std.f64.sin(yaw))
+                    let hw = cbrx.math.DOOR_HALF_WIDTH
+                    let dh = cbrx.math.DOOR_HEIGHT
+                    let bl = ent.pos.sub(tangent.scale(hw))
+                    let br = ent.pos.add(tangent.scale(hw))
+                    let tl = bl.add(cbrx.math.Vec3.new(0.0, dh, 0.0))
+                    let tr = br.add(cbrx.math.Vec3.new(0.0, dh, 0.0))
+                    draw_line_3d(mut fb, basis, bl, br, dc, depth_test)
+                    draw_line_3d(mut fb, basis, bl, tl, dc, depth_test)
+                    draw_line_3d(mut fb, basis, br, tr, dc, depth_test)
+                    draw_line_3d(mut fb, basis, tl, tr, dc, depth_test)
+                    draw_diamond_3d(mut fb, basis, ent.pos.add(cbrx.math.Vec3.new(0.0, 96.0, 0.0)), 4, dc, dark, depth_test)
+                }
+            }
+            .PropMesh(pm) => {
+                if pass != .LuxHeatmap {
+                    let pc = if pass == .Collision && pm.has_collision {
+                        ColorU8 { r: 255, g: 148, b: 48, a: 255 }
+                    } else {
+                        ColorU8 { r: 212, g: 120, b: 255, a: 255 }
+                    }
+                    let hx = 28.0 * std.f64.max(0.25, std.f64.abs(pm.scale.x))
+                    let hy = 36.0 * std.f64.max(0.25, std.f64.abs(pm.scale.y))
+                    let hz = 28.0 * std.f64.max(0.25, std.f64.abs(pm.scale.z))
+                    let pbox = cbrx.math.Aabb.from_min_max(
+                        cbrx.math.Vec3.new(ent.pos.x - hx, ent.pos.y, ent.pos.z - hz),
+                        cbrx.math.Vec3.new(ent.pos.x + hx, ent.pos.y + 2.0 * hy, ent.pos.z + hz),
+                    )
+                    draw_wire_aabb(mut fb, basis, pbox, pc, depth_test)
+                }
+            }
+            .SaveScreen(ss) => {
+                if pass != .LuxHeatmap {
+                    let sc = ColorU8 { r: 96, g: 210, b: 255, a: 255 }
+                    let hx = 24.0 * std.f64.max(0.25, std.f64.abs(ss.scale.x))
+                    let hy = 24.0 * std.f64.max(0.25, std.f64.abs(ss.scale.y))
+                    let hz = 16.0 * std.f64.max(0.25, std.f64.abs(ss.scale.z))
+                    let sbox = cbrx.math.Aabb.from_min_max(
+                        cbrx.math.Vec3.new(ent.pos.x - hx, ent.pos.y, ent.pos.z - hz),
+                        cbrx.math.Vec3.new(ent.pos.x + hx, ent.pos.y + 2.0 * hy, ent.pos.z + hz),
+                    )
+                    draw_wire_aabb(mut fb, basis, sbox, sc, depth_test)
+                }
+            }
+            .ReflectionProbe(rp) => {
+                if pass == .Wireframe || pass == .Collision || basis.orthographic {
+                    let rc = ColorU8 { r: 92, g: 184, b: 255, a: 255 }
+                    draw_wire_aabb(mut fb, basis, rp.bounds, rc, depth_test)
+                    draw_diamond_3d(mut fb, basis, ent.pos, 3, rc, dark, depth_test)
+                }
+            }
+            .SoundEmitter(_) => {
+                if pass == .Wireframe {
+                    let ec = ColorU8 { r: 196, g: 132, b: 255, a: 255 }
+                    draw_diamond_3d(mut fb, basis, ent.pos, 3, ec, dark, depth_test)
+                }
+            }
+            .ItemSpawn(_) => {
+                if pass != .LuxHeatmap {
+                    let ic = ColorU8 { r: 255, g: 224, b: 84, a: 255 }
+                    draw_diamond_3d(mut fb, basis, ent.pos, 3, ic, dark, depth_test)
+                }
+            }
+            .Custom(_) => {
+                if pass == .Wireframe {
+                    let cc = ColorU8 { r: 210, g: 210, b: 210, a: 255 }
+                    draw_diamond_3d(mut fb, basis, ent.pos, 3, cc, dark, depth_test)
+                }
+            }
+        }
+    }
+}
+
+priv fn should_skip_brush_for_cutaway(
+    polys: Vec<cbrx.csg.FacePoly>,
+    max_brush_min_y: Option<f64>,
+) -> bool {
+    let .Some(limit_y) = max_brush_min_y else {
+        return false
+    }
+    let min_y = DEPTH_FAR
+    for poly in polys {
+        for v in poly.vertices {
+            if v.y < min_y {
+                min_y = v.y
+            }
+        }
+    }
+    min_y >= limit_y
+}
+
+priv fn draw_wireframe_raw_surfaces(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    surfaces: Vec<cbrx.schema.RawSurface>,
+    max_brush_min_y: Option<f64>,
+    edge_col: ColorU8,
+) {
+    for surf in surfaces {
+        let ic = surf.indices.len()
+        let vc = surf.vertices.len()
+        let idx: u64 = 0
+        while idx + 2 < ic {
+            let i0 = surf.indices[idx].to_u64()
+            let i1 = surf.indices[idx + 1].to_u64()
+            let i2 = surf.indices[idx + 2].to_u64()
+            if i0 < vc && i1 < vc && i2 < vc {
+                let v0 = surf.vertices[i0]
+                let v1 = surf.vertices[i1]
+                let v2 = surf.vertices[i2]
+                let skip = if max_brush_min_y is .Some(limit_y) {
+                    v0.pos.y >= limit_y && v1.pos.y >= limit_y && v2.pos.y >= limit_y
+                } else {
+                    false
+                }
+                if !skip {
+                    draw_line_3d(mut fb, basis, v0.pos, v1.pos, edge_col, false)
+                    draw_line_3d(mut fb, basis, v1.pos, v2.pos, edge_col, false)
+                    draw_line_3d(mut fb, basis, v2.pos, v0.pos, edge_col, false)
+                }
+            }
+            idx += 3
+        }
+    }
+}
+
+priv fn render_wireframe_geometry(
+    mut fb: Framebuffer,
+    basis: CamBasis,
+    doc: cbrx.schema.RoomDocument,
+    extra_surfaces: Vec<cbrx.schema.RawSurface>,
+    max_brush_min_y: Option<f64>,
+) {
+    let edge_col = ColorU8 { r: 170, g: 220, b: 245, a: 255 }
+    let invis_col = ColorU8 { r: 255, g: 130, b: 42, a: 255 }
+
+    for brush in doc.brushes {
+        if !brush.visible {
+            continue
+        }
+        let polys = cbrx.csg.build_brush_polygons(brush)
+        if should_skip_brush_for_cutaway(polys, max_brush_min_y) {
+            continue
+        }
+        for poly in polys {
+            let face = brush.faces[poly.face_index]
+            if face.material.tool_role == "remove_face" || face.material.tool_role == "block_light" {
+                continue
+            }
+            let n = poly.normal
+            let facing = if basis.orthographic {
+                n.dot(basis.forward) < 0.0
+            } else {
+                poly.vertices.len() > 0 && n.dot(basis.pos.sub(poly.vertices[0])) > 0.0
+            }
+            if !facing {
+                continue
+            }
+            let col = if face.material.tool_role == "invisible_collision" {
+                invis_col
+            } else {
+                edge_col
+            }
+            let vc = poly.vertices.len()
+            for i in 0u64..vc {
+                let a = poly.vertices[i]
+                let b = poly.vertices[(i + 1) % vc]
+                draw_line_3d(mut fb, basis, a, b, col, false)
+            }
+        }
+    }
+
+    draw_wireframe_raw_surfaces(mut fb, basis, doc.raw_surfaces, max_brush_min_y, edge_col)
+    draw_wireframe_raw_surfaces(mut fb, basis, extra_surfaces, max_brush_min_y, edge_col)
+}
+
+priv fn append_raw_surface_triangles(
+    surfaces: Vec<cbrx.schema.RawSurface>,
+    pass: RenderPass,
+    is_col_pass: bool,
+    max_brush_min_y: Option<f64>,
+    textures: TextureBank,
+    mut opaque: Vec<DrawTri>,
+    mut transparent: Vec<DrawTri>,
+) {
+    for surf in surfaces {
+        if is_col_pass && !surf.collision {
+            continue
+        }
+        let tex_idx = if pass == .Lit { textures.find_index(surf.texture) } else { -1 }
+        let style = classify_material(surf.texture, surf.alpha, "", is_col_pass, tex_idx)
+        let ic = surf.indices.len()
+        let vc = surf.vertices.len()
+        let idx: u64 = 0
+        while idx + 2 < ic {
+            let i0 = surf.indices[idx].to_u64()
+            let i1 = surf.indices[idx + 1].to_u64()
+            let i2 = surf.indices[idx + 2].to_u64()
+            if i0 < vc && i1 < vc && i2 < vc {
+                let v0 = surf.vertices[i0]
+                let v1 = surf.vertices[i1]
+                let v2 = surf.vertices[i2]
+                let skip = if max_brush_min_y is .Some(limit_y) {
+                    v0.pos.y >= limit_y && v1.pos.y >= limit_y && v2.pos.y >= limit_y
+                } else {
+                    false
+                }
+                if !skip {
+                    let tri = DrawTri {
+                        v0,
+                        v1,
+                        v2,
+                        style,
+                    }
+                    if style.alpha && pass == .Lit {
+                        transparent.push(tri)
+                    } else {
+                        opaque.push(tri)
+                    }
+                }
+            }
+            idx += 3
+        }
+    }
+}
+
+priv fn collect_scene_triangles(
+    doc: cbrx.schema.RoomDocument,
+    pass: RenderPass,
+    max_brush_min_y: Option<f64>,
+    textures: TextureBank,
+    extra_surfaces: Vec<cbrx.schema.RawSurface>,
+) -> (Vec<DrawTri>, Vec<DrawTri>) {
+    let opaque: Vec<DrawTri> = []
+    let transparent: Vec<DrawTri> = []
+    let is_col_pass = pass == .Collision
+
+    for brush in doc.brushes {
+        if is_col_pass {
+            if !brush.solid_collision {
+                continue
+            }
+        } else if !brush.visible {
+            continue
+        }
+
+        let polys = cbrx.csg.build_brush_polygons(brush)
+        if should_skip_brush_for_cutaway(polys, max_brush_min_y) {
+            continue
+        }
+
+        for poly in polys {
+            let face = brush.faces[poly.face_index]
+            let role = face.material.tool_role
+            if is_col_pass {
+                if role == "remove_face" || role == "block_light" {
+                    continue
+                }
+            } else if role == "remove_face" || role == "invisible_collision" || role == "block_light" {
+                continue
+            }
+
+            let tex_idx = if pass == .Lit { textures.find_index(face.material.texture) } else { -1 }
+            let style = classify_material(face.material.texture, face.material.alpha, role, is_col_pass, tex_idx)
+            let vcount = poly.vertices.len()
+            if vcount < 3 {
+                continue
+            }
+
+            let verts: Vec<cbrx.schema.RawVertex> = Vec.with_capacity(vcount)
+            for p in poly.vertices {
+                let uv = cbrx.csg.project_uv(p, face.material, 256.0, 256.0)
+                verts.push(cbrx.schema.RawVertex {
+                    pos: p,
+                    uv,
+                    normal: poly.normal,
+                })
+            }
+
+            for k in 1u64..(vcount - 1) {
+                let tri = DrawTri {
+                    v0: verts[0],
+                    v1: verts[k],
+                    v2: verts[k + 1],
+                    style,
+                }
+                if style.alpha && pass == .Lit {
+                    transparent.push(tri)
+                } else {
+                    opaque.push(tri)
+                }
+            }
+        }
+    }
+
+    append_raw_surface_triangles(
+        doc.raw_surfaces,
+        pass,
+        is_col_pass,
+        max_brush_min_y,
+        textures,
+        mut opaque,
+        mut transparent,
+    )
+    append_raw_surface_triangles(
+        extra_surfaces,
+        pass,
+        is_col_pass,
+        max_brush_min_y,
+        textures,
+        mut opaque,
+        mut transparent,
+    )
+
+    (opaque, transparent)
+}
+
+priv fn render_view_internal(
+    doc: cbrx.schema.RoomDocument,
+    cam: Camera,
+    width: u32,
+    height: u32,
+    pass: RenderPass,
+    textures: TextureBank,
+    extra_surfaces: Vec<cbrx.schema.RawSurface>,
+    max_brush_min_y: Option<f64>,
+    show_cell_border: bool,
+    show_grid: bool,
+    show_doorways: bool,
+    show_gizmos: bool,
+) -> Framebuffer {
+    let bg = pass_background(pass)
+    let fb = Framebuffer.new(width, height, bg.r, bg.g, bg.b)
+    if width == 0 || height == 0 {
+        return fb
+    }
+
+    let basis = build_cam_basis(cam, width, height)
+
+    if pass == .Wireframe {
+        if show_grid {
+            draw_floor_grid(mut fb, basis, false)
+        }
+        render_wireframe_geometry(mut fb, basis, doc, extra_surfaces, max_brush_min_y)
+        if show_gizmos {
+            draw_axes_gizmo(mut fb, basis)
+        }
+        if show_doorways {
+            draw_doorway_gizmos(mut fb, basis, doc)
+        }
+        if show_cell_border {
+            draw_cell_border_gizmo(mut fb, basis, doc.ceiling_height, !basis.orthographic)
+        }
+        if show_gizmos {
+            draw_entity_gizmos(mut fb, basis, doc, pass, false)
+        }
+        return fb
+    }
+
+    let lights = collect_scene_lights(doc)
+    let (opaque, transparent) = collect_scene_triangles(doc, pass, max_brush_min_y, textures, extra_surfaces)
+
+    for tri in opaque {
+        submit_triangle(mut fb, basis, pass, lights, textures, tri)
+    }
+    for tri in transparent {
+        submit_triangle(mut fb, basis, pass, lights, textures, tri)
+    }
+
+    if show_grid {
+        draw_floor_grid(mut fb, basis, true)
+    }
+    if pass == .Collision || show_cell_border {
+        draw_cell_border_gizmo(mut fb, basis, doc.ceiling_height, pass == .Collision && !basis.orthographic)
+    }
+    if show_doorways {
+        draw_doorway_gizmos(mut fb, basis, doc)
+    }
+    if show_gizmos {
+        draw_entity_gizmos(mut fb, basis, doc, pass, !basis.orthographic)
+    }
+    fb
+}
+
+/// Render a single camera view of `doc` into an offscreen RGBA8 framebuffer using the chosen `RenderPass`.
+pub fn render_view(
+    doc: cbrx.schema.RoomDocument,
+    cam: Camera,
+    width: u32,
+    height: u32,
+    pass: RenderPass,
+) -> Framebuffer {
+    render_view_internal(
+        doc,
+        cam,
+        width,
+        height,
+        pass,
+        TextureBank.new(),
+        [],
+        .None,
+        pass == .Collision,
+        false,
+        pass == .Wireframe,
+        true,
+    )
+}
+
+/// Toggleable editor overlays for `render_view_textured`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ViewportOverlays {
+    pub show_grid: bool = true
+    pub show_doorways: bool = true
+    pub show_gizmos: bool = true
+}
+
+/// Render a single camera view with real decoded texture sampling, optional world-space extra
+/// prop meshes (`extra_surfaces`), and configurable editor viewport overlays.
+pub fn render_view_textured(
+    doc: cbrx.schema.RoomDocument,
+    cam: Camera,
+    width: u32,
+    height: u32,
+    pass: RenderPass,
+    textures: TextureBank,
+    extra_surfaces: Vec<cbrx.schema.RawSurface>,
+    overlays: ViewportOverlays,
+) -> Framebuffer {
+    render_view_internal(
+        doc,
+        cam,
+        width,
+        height,
+        pass,
+        textures,
+        extra_surfaces,
+        .None,
+        pass == .Collision,
+        overlays.show_grid,
+        overlays.show_doorways,
+        overlays.show_gizmos,
+    )
+}
+
+priv fn doorway_eye_camera(side: cbrx.schema.Side, eye_y: f64, center_target: cbrx.math.Vec3) -> Camera {
+    let entry = side.exit_center()
+    let inward = side.inward_normal()
+    let pos = cbrx.math.Vec3.new(
+        entry.x + inward.x * 104.0,
+        eye_y,
+        entry.z + inward.z * 104.0,
+    )
+    Camera {
+        pos,
+        target: center_target,
+        up: cbrx.math.Vec3.unit_y(),
+        fov_deg: 78.0,
+        orthographic: false,
+    }
+}
+
+priv fn blit_tile(mut dst: Framebuffer, src: Framebuffer, dst_x: u32, dst_y: u32) {
+    let dw = dst.width.to_u64()
+    let sw = src.width.to_u64()
+    for y in 0u32..src.height {
+        let ty = dst_y + y
+        if ty >= dst.height {
+            break
+        }
+        let srow = y.to_u64() * sw
+        let drow = ty.to_u64() * dw + dst_x.to_u64()
+        for x in 0u32..src.width {
+            if dst_x + x >= dst.width {
+                break
+            }
+            let si = (srow + x.to_u64()) * 4
+            let di = (drow + x.to_u64()) * 4
+            dst.rgba[di] = src.rgba[si]
+            dst.rgba[di + 1] = src.rgba[si + 1]
+            dst.rgba[di + 2] = src.rgba[si + 2]
+            dst.rgba[di + 3] = src.rgba[si + 3]
+            dst.depth[drow + x.to_u64()] = src.depth[srow + x.to_u64()]
+        }
+    }
+}
+
+priv fn draw_contact_sheet_borders(mut fb: Framebuffer, tile_w: u32, tile_h: u32) {
+    let col = ColorU8 { r: 72, g: 82, b: 96, a: 255 }
+    let w = fb.width
+    let h = fb.height
+    if w < 3 || h < 2 {
+        return
+    }
+
+    // Crisp 2px vertical dividers between the 3 columns.
+    let v1_a = if tile_w > 0 { tile_w - 1 } else { 0 }
+    let v1_b = tile_w
+    let v2_a = if tile_w * 2 > 0 { tile_w * 2 - 1 } else { 0 }
+    let v2_b = tile_w * 2
+    for y in 0u32..h {
+        fb.set_pixel(v1_a, y, col.r, col.g, col.b, 255)
+        fb.set_pixel(v1_b, y, col.r, col.g, col.b, 255)
+        fb.set_pixel(v2_a, y, col.r, col.g, col.b, 255)
+        fb.set_pixel(v2_b, y, col.r, col.g, col.b, 255)
+    }
+
+    // Crisp 2px horizontal divider between the 2 rows.
+    let h1_a = if tile_h > 0 { tile_h - 1 } else { 0 }
+    let h1_b = tile_h
+    for x in 0u32..w {
+        fb.set_pixel(x, h1_a, col.r, col.g, col.b, 255)
+        fb.set_pixel(x, h1_b, col.r, col.g, col.b, 255)
+    }
+}
+
+/// Render a 3x2 diagnostic contact sheet (`tile_w * 3` by `tile_h * 2`) with 6 automatic camera views:
+/// 1) Primary doorway eye-level (`Y=128`)
+/// 2) Secondary doorway (or opposite interior corner) eye-level
+/// 3) Room center diagonal wide interior view
+/// 4) Elevated 3/4 cutaway-style corner overview
+/// 5) Top-down orthographic architectural blueprint (`2048x2048` cell border + openings + gizmos)
+/// 6) Companion diagnostic view (`LuxHeatmap` when `pass == .Lit`, otherwise `Normals`)
+pub fn render_contact_sheet(
+    doc: cbrx.schema.RoomDocument,
+    tile_w: u32,
+    tile_h: u32,
+    pass: RenderPass,
+) -> Framebuffer {
+    let total_w = tile_w * 3
+    let total_h = tile_h * 2
+    let sheet = Framebuffer.new(total_w, total_h, 12, 15, 22)
+    if tile_w == 0 || tile_h == 0 {
+        return sheet
+    }
+
+    let h = if doc.ceiling_height > 64.0 {
+        doc.ceiling_height
+    } else {
+        doc.meta.zone.default_ceiling()
+    }
+    let eye_y = std.f64.min(128.0, h * 0.45)
+
+    let raw_bounds = cbrx.csg.document_aabb(doc)
+    let bounds = if raw_bounds.is_empty() {
+        cbrx.math.Aabb.from_min_max(
+            cbrx.math.Vec3.new(-cbrx.math.CELL_HALF, 0.0, -cbrx.math.CELL_HALF),
+            cbrx.math.Vec3.new(cbrx.math.CELL_HALF, h, cbrx.math.CELL_HALF),
+        )
+    } else {
+        raw_bounds
+    }
+
+    let cx = 0.5 * (bounds.min.x + bounds.max.x)
+    let cz = 0.5 * (bounds.min.z + bounds.max.z)
+    let center_eye = cbrx.math.Vec3.new(cx, eye_y, cz)
+    let exits = doc.meta.shape.exit_sides()
+
+    // Pick primary exit (South preferred, else first exit).
+    let primary_side: Option<cbrx.schema.Side> = .None
+    for s in exits {
+        if s == .South {
+            primary_side = .Some(.South)
+            break
+        }
+    }
+    if primary_side is .None && exits.len() > 0 {
+        primary_side = .Some(exits[0])
+    }
+
+    // Pick secondary exit distinct from primary.
+    let secondary_side: Option<cbrx.schema.Side> = .None
+    if primary_side is .Some(ps) {
+        for s in exits {
+            if s != ps {
+                secondary_side = .Some(s)
+                break
+            }
+        }
+    }
+
+    // Tile 1: Eye-level view from primary doorway looking inward.
+    let cam1 = if primary_side is .Some(ps) {
+        doorway_eye_camera(ps, eye_y, center_eye)
+    } else {
+        Camera {
+            pos: cbrx.math.Vec3.new(cx, eye_y, bounds.min.z + 128.0),
+            target: center_eye,
+            up: cbrx.math.Vec3.unit_y(),
+            fov_deg: 78.0,
+            orthographic: false,
+        }
+    }
+
+    // Tile 2: Eye-level view from secondary doorway (or opposite interior corner).
+    let cam2 = if secondary_side is .Some(ss) {
+        doorway_eye_camera(ss, eye_y, center_eye)
+    } else {
+        let inset_x = std.f64.max(bounds.min.x + 64.0, bounds.max.x - 120.0)
+        let inset_z = std.f64.max(bounds.min.z + 64.0, bounds.max.z - 120.0)
+        Camera {
+            pos: cbrx.math.Vec3.new(inset_x, eye_y, inset_z),
+            target: cbrx.math.Vec3.new(cx, eye_y, bounds.min.z + 128.0),
+            up: cbrx.math.Vec3.unit_y(),
+            fov_deg: 78.0,
+            orthographic: false,
+        }
+    }
+
+    // Tile 3: Room center wide diagonal perspective across interior.
+    let cam3 = Camera {
+        pos: cbrx.math.Vec3.new(cx - 48.0, eye_y, cz - 48.0),
+        target: cbrx.math.Vec3.new(cx + 384.0, eye_y + h * 0.08, cz + 384.0),
+        up: cbrx.math.Vec3.unit_y(),
+        fov_deg: 86.0,
+        orthographic: false,
+    }
+
+    // Tile 4: Elevated 3/4 cutaway-style corner overview (ceiling omitted).
+    let max_x_abs = std.f64.max(std.f64.abs(bounds.min.x), std.f64.abs(bounds.max.x))
+    let max_z_abs = std.f64.max(std.f64.abs(bounds.min.z), std.f64.abs(bounds.max.z))
+    let span = std.f64.clamp(std.f64.max(max_x_abs, max_z_abs), 384.0, 1100.0)
+    let cam4 = Camera {
+        pos: cbrx.math.Vec3.new(cx + span * 1.15, h + span * 0.85, cz - span * 1.15),
+        target: cbrx.math.Vec3.new(cx, h * 0.22, cz),
+        up: cbrx.math.Vec3.unit_y(),
+        fov_deg: 56.0,
+        orthographic: false,
+    }
+    let cutaway_ceil_y: Option<f64> = .Some(h - 2.0)
+
+    // Tile 5: Top-down orthographic architectural blueprint (ceiling + doorway lintels sliced away).
+    let cam5 = Camera {
+        pos: cbrx.math.Vec3.new(0.0, h + 640.0, 0.0),
+        target: cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        up: cbrx.math.Vec3.unit_z(),
+        fov_deg: 60.0,
+        orthographic: true,
+        ortho_half_extent: 1152.0,
+    }
+    let blueprint_slice_y: Option<f64> = if h > cbrx.math.DOOR_HEIGHT {
+        .Some(cbrx.math.DOOR_HEIGHT - 16.0)
+    } else {
+        cutaway_ceil_y
+    }
+
+    // Tile 6: Companion diagnostic pass (LuxHeatmap when Lit, else Normals) from 3/4 cutaway.
+    let diag_pass = if pass == .Lit { RenderPass.LuxHeatmap } else { RenderPass.Normals }
+
+    let empty_tex = TextureBank.new()
+    let no_props: Vec<cbrx.schema.RawSurface> = []
+    let t1 = render_view_internal(doc, cam1, tile_w, tile_h, pass, empty_tex, no_props, .None, pass == .Collision, false, pass == .Wireframe, true)
+    let t2 = render_view_internal(doc, cam2, tile_w, tile_h, pass, empty_tex, no_props, .None, pass == .Collision, false, pass == .Wireframe, true)
+    let t3 = render_view_internal(doc, cam3, tile_w, tile_h, pass, empty_tex, no_props, .None, pass == .Collision, false, pass == .Wireframe, true)
+    let t4 = render_view_internal(doc, cam4, tile_w, tile_h, pass, empty_tex, no_props, cutaway_ceil_y, pass == .Collision, false, pass == .Wireframe, true)
+    let t5 = render_view_internal(doc, cam5, tile_w, tile_h, pass, empty_tex, no_props, blueprint_slice_y, true, false, true, true)
+    let t6 = render_view_internal(doc, cam4, tile_w, tile_h, diag_pass, empty_tex, no_props, cutaway_ceil_y, false, false, false, true)
+
+    blit_tile(mut sheet, t1, 0, 0)
+    blit_tile(mut sheet, t2, tile_w, 0)
+    blit_tile(mut sheet, t3, tile_w * 2, 0)
+    blit_tile(mut sheet, t4, 0, tile_h)
+    blit_tile(mut sheet, t5, tile_w, tile_h)
+    blit_tile(mut sheet, t6, tile_w * 2, tile_h)
+    draw_contact_sheet_borders(mut sheet, tile_w, tile_h)
+
+    sheet
+}
+
+/// Compare two framebuffers pixel-by-pixel with per-channel `tolerance`, returning
+/// a highlighted visual diff image (vivid cyan/magenta changes over dimmed context)
+/// and structured diff metrics.
+pub fn render_diff(
+    before: Framebuffer,
+    after: Framebuffer,
+    tolerance: u8,
+) -> (Framebuffer, VisualDiffSummary) {
+    let w = max_u32(before.width, after.width)
+    let h = max_u32(before.height, after.height)
+    let out = Framebuffer.new(w, h, 0, 0, 0)
+    let total_pixels = w.to_u64() * h.to_u64()
+    let mismatched_pixels: u64 = 0
+    let max_delta: u8 = 0
+
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let in_before = x < before.width && y < before.height
+            let in_after = x < after.width && y < after.height
+            if !in_before || !in_after {
+                mismatched_pixels += 1
+                max_delta = 255
+                out.set_pixel(x, y, 255, 32, 220, 255)
+                continue
+            }
+
+            let (r0, g0, b0, a0) = before.get_rgba(x, y)
+            let (r1, g1, b1, a1) = after.get_rgba(x, y)
+            let dr = abs_diff_u8(r0, r1)
+            let dg = abs_diff_u8(g0, g1)
+            let db = abs_diff_u8(b0, b1)
+            let da = abs_diff_u8(a0, a1)
+            let delta = max_u8(max_u8(dr, dg), max_u8(db, da))
+
+            if delta > max_delta {
+                max_delta = delta
+            }
+
+            if delta > tolerance {
+                mismatched_pixels += 1
+                let lum0 = r0.to_u32() + g0.to_u32() + b0.to_u32()
+                let lum1 = r1.to_u32() + g1.to_u32() + b1.to_u32()
+                if lum1 >= lum0 {
+                    // Brightened or newly visible pixels highlighted in vivid cyan.
+                    out.set_pixel(x, y, 32, 244, 255, 255)
+                } else {
+                    // Darkened or occluded pixels highlighted in vivid magenta.
+                    out.set_pixel(x, y, 255, 36, 212, 255)
+                }
+            } else {
+                // Dimmed neutral background preserving spatial context.
+                let gray = ((r1.to_u32() * 77 + g1.to_u32() * 150 + b1.to_u32() * 29) >> 8) / 3
+                let g8 = gray.to_u8()
+                out.set_pixel(x, y, g8, g8, g8, 255)
+            }
+        }
+    }
+
+    let changed_ratio = if total_pixels > 0 {
+        mismatched_pixels.to_f64() / total_pixels.to_f64()
+    } else {
+        0.0
+    }
+
+    let summary = VisualDiffSummary {
+        total_pixels,
+        mismatched_pixels,
+        changed_ratio,
+        max_delta,
+    }
+    (out, summary)
+}

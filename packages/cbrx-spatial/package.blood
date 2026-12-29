@@ -1,0 +1,10 @@
+Package {
+    name: "cbrx.spatial"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "cbrx.math" }
+        Dep { name: "cbrx.schema" }
+        Dep { name: "cbrx.csg" }
+    ]
+}

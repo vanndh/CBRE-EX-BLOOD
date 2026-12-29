@@ -1,0 +1,601 @@
+namespace cbrx.render
+
+priv fn assert_valid_png_header(png: Vec<u8>) {
+    assert png.len() > 32
+    assert png[0] == 137
+    assert png[1] == 80
+    assert png[2] == 78
+    assert png[3] == 71
+    assert png[4] == 13
+    assert png[5] == 10
+    assert png[6] == 26
+    assert png[7] == 10
+}
+
+priv fn count_distinct_rgb_in_rect(
+    fb: Framebuffer,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+) -> u64 {
+    let seen: Set<u32> = Set.new()
+    for y in y0..(y0 + h) {
+        for x in x0..(x0 + w) {
+            let (r, g, b, _) = fb.get_rgba(x, y)
+            let packed = (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+            seen.insert(packed)
+        }
+    }
+    seen.len()
+}
+
+priv fn count_non_bg_pixels(fb: Framebuffer, bg_r: u8, bg_g: u8, bg_b: u8) -> u64 {
+    let count: u64 = 0
+    for y in 0u32..fb.height {
+        for x in 0u32..fb.width {
+            let (r, g, b, _) = fb.get_rgba(x, y)
+            if r != bg_r || g != bg_g || b != bg_b {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn make_lcz_hallway_doc() -> cbrx.schema.RoomDocument {
+    let doc = cbrx.schema.RoomDocument.new("lcz_hallway_render_test", .Lcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 288.0)
+
+    // Add a warm tube light and a prop mesh to verify multi-light & gizmo rendering.
+    let tube_id = doc.alloc_id("light")
+    doc.entities.push(cbrx.schema.Entity {
+        id: tube_id,
+        name: "north_tube_light",
+        group: "lighting",
+        pos: cbrx.math.Vec3.new(0.0, 320.0, 480.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 700.0,
+            color: cbrx.math.ColorRgb.new(255.0, 240.0, 210.0),
+            intensity: 0.9,
+            tube_length: 140.0,
+            tube_pitch: 0.0,
+            tube_yaw: 90.0,
+        }),
+    })
+
+    let prop_id = doc.alloc_id("prop")
+    doc.entities.push(cbrx.schema.Entity {
+        id: prop_id,
+        name: "corridor_cabinet",
+        group: "props",
+        pos: cbrx.math.Vec3.new(200.0, 0.0, 180.0),
+        kind: .PropMesh(cbrx.schema.PropMeshData {
+            model_name: "cabinet_a",
+            has_collision: true,
+        }),
+    })
+    doc
+}
+
+test "all five render passes produce diverse pixels and valid pngs" {
+    let doc = make_lcz_hallway_doc()
+    let cam = Camera.perspective(
+        cbrx.math.Vec3.new(0.0, 128.0, -880.0),
+        cbrx.math.Vec3.new(0.0, 160.0, 200.0),
+        75.0,
+    )
+
+    let passes: Vec<RenderPass> = [.Lit, .Normals, .LuxHeatmap, .Collision, .Wireframe]
+    for pass in passes {
+        let fb = render_view(doc, cam, 128, 96, pass)
+        assert fb.width == 128
+        assert fb.height == 96
+        assert fb.rgba.len() == 128 * 96 * 4
+        assert fb.depth.len() == 128 * 96
+
+        let distinct = count_distinct_rgb_in_rect(fb, 0, 0, 128, 96)
+        if pass == .Wireframe {
+            assert distinct >= 4
+            assert count_non_bg_pixels(fb, 12, 15, 22) > 300
+        } else if pass == .Normals {
+            // Axis-aligned hallway exposes 5 orthogonal interior face normals + doorway backdrop.
+            assert distinct >= 5
+            // Bottom-center pixel is floor (+Y normal -> green ~ 255); top-center is ceiling (-Y -> green ~ 0).
+            let (_, fg, _, _) = fb.get_rgba(64, 88)
+            let (_, cg, _, _) = fb.get_rgba(64, 6)
+            assert fg >= 240
+            assert cg <= 20
+        } else {
+            assert distinct >= 8
+        }
+
+        let png = encode_png(fb)?
+        assert_valid_png_header(png)
+
+        // Verify Blood's first-party PNG decoder round-trips our encoded image losslessly.
+        let decoded = image.png_decode(png, image.Caps.default(), .Libpng)?
+        assert decoded.w == 128
+        assert decoded.h == 96
+        assert decoded.pixels.len() == fb.rgba.len()
+    }
+}
+
+test "contact sheet renders 3x2 grid with exact dimensions borders and 6 non-blank views" {
+    let doc = make_lcz_hallway_doc()
+    let tile_w: u32 = 96
+    let tile_h: u32 = 72
+    let sheet = render_contact_sheet(doc, tile_w, tile_h, .Lit)
+
+    assert sheet.width == tile_w * 3
+    assert sheet.height == tile_h * 2
+    assert sheet.rgba.len() == (tile_w * 3).to_u64() * (tile_h * 2).to_u64() * 4
+
+    // Every single one of the 6 contact-sheet tiles must contain diverse rendered pixels.
+    for row in 0u32..2 {
+        for col in 0u32..3 {
+            let distinct = count_distinct_rgb_in_rect(
+                sheet,
+                col * tile_w + 2,
+                row * tile_h + 2,
+                tile_w - 4,
+                tile_h - 4,
+            )
+            assert distinct >= 6
+        }
+    }
+
+    // Verify 2px divider border pixels exist between column 0 and column 1.
+    let (br0, bg0, bb0, ba0) = sheet.get_rgba(tile_w - 1, 10)
+    let (br1, bg1, bb1, ba1) = sheet.get_rgba(tile_w, 10)
+    assert br0 == 72 && bg0 == 82 && bb0 == 96 && ba0 == 255
+    assert br1 == 72 && bg1 == 82 && bb1 == 96 && ba1 == 255
+
+    let png = encode_png(sheet)?
+    assert_valid_png_header(png)
+
+    // Verify DeadEnd (1 exit -> opposite corner fallback) and non-Lit pass (tile 6 -> Normals).
+    let dead_end = cbrx.schema.RoomDocument.new("hcz_deadend_test", .Hcz, .DeadEnd)
+    cbrx.csg.build_cb2_room_shell(mut dead_end, 16.0, 256.0)
+    let wire_sheet = render_contact_sheet(dead_end, 64, 48, .Wireframe)
+    assert wire_sheet.width == 192
+    assert wire_sheet.height == 96
+    // Tile 6 (row 1, col 2) is Normals when primary pass is Wireframe.
+    let normals_tile_colors = count_distinct_rgb_in_rect(wire_sheet, 128 + 2, 48 + 2, 60, 44)
+    assert normals_tile_colors >= 4
+    let wire_png = encode_png(wire_sheet)?
+    assert_valid_png_header(wire_png)
+}
+
+test "render_diff detects zero delta for identical frames and highlights added center box" {
+    let doc_before = make_lcz_hallway_doc()
+    let cam = Camera.perspective(
+        cbrx.math.Vec3.new(0.0, 128.0, -860.0),
+        cbrx.math.Vec3.new(0.0, 128.0, 0.0),
+        75.0,
+    )
+
+    let before = render_view(doc_before, cam, 128, 96, .Lit)
+    let (_, same_summary) = render_diff(before, before, 0)
+    assert same_summary.total_pixels == 128 * 96
+    assert same_summary.mismatched_pixels == 0
+    assert same_summary.changed_ratio == 0.0
+    assert same_summary.max_delta == 0
+
+    // Add a bright hazard box directly in the center of the hallway.
+    let doc_after = make_lcz_hallway_doc()
+    let box_id = doc_after.alloc_id("brush")
+    let box_brush = cbrx.csg.make_uniform_box(
+        box_id,
+        cbrx.math.Vec3.new(-110.0, 0.0, -110.0),
+        cbrx.math.Vec3.new(110.0, 220.0, 110.0),
+        "hazard_stripe.png",
+    )
+    doc_after.brushes.push(box_brush)
+    let boost_id = doc_after.alloc_id("light")
+    doc_after.entities.push(cbrx.schema.Entity {
+        id: boost_id,
+        name: "box_key_light",
+        pos: cbrx.math.Vec3.new(0.0, 180.0, -240.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 650.0,
+            color: cbrx.math.ColorRgb.new(255.0, 255.0, 255.0),
+            intensity: 1.2,
+        }),
+    })
+
+    let after = render_view(doc_after, cam, 128, 96, .Lit)
+    let (diff_fb, diff_summary) = render_diff(before, after, 4)
+
+    assert diff_summary.total_pixels == 128 * 96
+    assert diff_summary.mismatched_pixels > 200
+    assert diff_summary.changed_ratio > 0.01
+    assert diff_summary.max_delta > 20
+
+    // Confirm vivid cyan/magenta highlight pixels appear in the diff framebuffer.
+    let highlight_count: u64 = 0
+    for y in 0u32..diff_fb.height {
+        for x in 0u32..diff_fb.width {
+            let (r, g, b, _) = diff_fb.get_rgba(x, y)
+            let is_cyan = r == 32 && g == 244 && b == 255
+            let is_magenta = r == 255 && g == 36 && b == 212
+            if is_cyan || is_magenta {
+                highlight_count += 1
+            }
+        }
+    }
+    assert highlight_count == diff_summary.mismatched_pixels
+
+    let diff_png = encode_png(diff_fb)?
+    assert_valid_png_header(diff_png)
+}
+
+test "collision pass highlights invisible_collision and near-plane clipping stays stable" {
+    let doc = cbrx.schema.RoomDocument.new("collision_glass_test", .Lcz, .Cross)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 320.0)
+
+    // Add an invisible collision barrier brush.
+    let barrier_id = doc.alloc_id("brush")
+    let barrier = cbrx.csg.make_uniform_box(
+        barrier_id,
+        cbrx.math.Vec3.new(-160.0, 0.0, 120.0),
+        cbrx.math.Vec3.new(160.0, 220.0, 160.0),
+        "invisible_collision",
+    )
+    for i in 0u64..barrier.faces.len() {
+        barrier.faces[i].material.tool_role = "invisible_collision"
+    }
+    doc.brushes.push(barrier)
+
+    // Add a translucent glass partition in front of the center.
+    let glass_id = doc.alloc_id("brush")
+    let glass = cbrx.csg.make_uniform_box(
+        glass_id,
+        cbrx.math.Vec3.new(-120.0, 40.0, -40.0),
+        cbrx.math.Vec3.new(120.0, 200.0, -24.0),
+        "observation_glass.png",
+    )
+    for i in 0u64..glass.faces.len() {
+        glass.faces[i].material.alpha = true
+    }
+    doc.brushes.push(glass)
+
+    // Camera placed very close to side wall to exercise near-plane clipping.
+    let cam = Camera.perspective(
+        cbrx.math.Vec3.new(-280.0, 120.0, -400.0),
+        cbrx.math.Vec3.new(0.0, 120.0, 140.0),
+        80.0,
+    )
+
+    let col_fb = render_view(doc, cam, 128, 96, .Collision)
+    let orange_hits: u64 = 0
+    let teal_hits: u64 = 0
+    for y in 0u32..col_fb.height {
+        for x in 0u32..col_fb.width {
+            let (r, g, b, _) = col_fb.get_rgba(x, y)
+            let r32 = r.to_u32()
+            let g32 = g.to_u32()
+            let b32 = b.to_u32()
+            if r32 > 120 && r32 > b32 + 60 {
+                orange_hits += 1
+            }
+            if b32 > 70 && g32 > 70 && b32 > r32 + 40 {
+                teal_hits += 1
+            }
+        }
+    }
+    assert orange_hits > 100
+    assert teal_hits > 500
+
+    let lit_fb = render_view(doc, cam, 128, 96, .Lit)
+    assert count_distinct_rgb_in_rect(lit_fb, 0, 0, 128, 96) >= 10
+    let lit_png = encode_png(lit_fb)?
+    assert_valid_png_header(lit_png)
+}
+
+test "lux heatmap responds to lighting and encode_png validates errors" {
+    let dark_doc = cbrx.schema.RoomDocument.new("lux_test_room", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut dark_doc, 16.0, 288.0)
+    // Remove all lights to verify dark crush (deep blue).
+    dark_doc.entities = []
+
+    let cam = Camera.perspective(
+        cbrx.math.Vec3.new(0.0, 128.0, -760.0),
+        cbrx.math.Vec3.new(0.0, 128.0, 0.0),
+        75.0,
+    )
+    let dark_lux = render_view(dark_doc, cam, 96, 72, .LuxHeatmap)
+    let blue_dominant: u64 = 0
+    for y in 0u32..dark_lux.height {
+        for x in 0u32..dark_lux.width {
+            let (r, g, b, _) = dark_lux.get_rgba(x, y)
+            let r32 = r.to_u32()
+            let g32 = g.to_u32()
+            let b32 = b.to_u32()
+            if b32 > r32 + 60 && b32 > g32 + 30 {
+                blue_dominant += 1
+            }
+        }
+    }
+    assert blue_dominant > 3000
+
+    // Add an intense blown-out light right in front of the floor/walls -> red/yellow pixels appear.
+    let hot_id = dark_doc.alloc_id("light")
+    dark_doc.entities.push(cbrx.schema.Entity {
+        id: hot_id,
+        name: "overexposed_lamp",
+        pos: cbrx.math.Vec3.new(0.0, 180.0, -120.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 900.0,
+            color: cbrx.math.ColorRgb.white(),
+            intensity: 2.2,
+        }),
+    })
+    let hot_lux = render_view(dark_doc, cam, 96, 72, .LuxHeatmap)
+    let hot_pixels: u64 = 0
+    for y in 0u32..hot_lux.height {
+        for x in 0u32..hot_lux.width {
+            let (r, _, b, _) = hot_lux.get_rgba(x, y)
+            if r.to_u32() > 200 && r.to_u32() > b.to_u32() + 80 {
+                hot_pixels += 1
+            }
+        }
+    }
+    assert hot_pixels > 200
+
+    // Error validation on empty / malformed framebuffers.
+    let empty_fb = Framebuffer.new(0, 0, 0, 0, 0)
+    let r_empty = try encode_png(empty_fb)
+    assert r_empty.is_err()
+
+    let bad_fb = Framebuffer { width: 4, height: 4, rgba: [0, 0, 0], depth: [] }
+    let r_bad = try encode_png(bad_fb)
+    assert r_bad.is_err()
+}
+
+test "raw surfaces orthographic top camera and custom shape contact sheet" {
+    let doc = cbrx.schema.RoomDocument.new("raw_surface_custom", .Ez, .Custom)
+    // Add an imported raw quad surface on the floor (y=0, +Y normal) + a red wall quad.
+    doc.raw_surfaces.push(cbrx.schema.RawSurface {
+        id: "raw_floor",
+        name: "floor_mesh",
+        texture: "tilefloor.jpg",
+        alpha: false,
+        collision: true,
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-400.0, 0.0, -400.0),
+                uv: cbrx.math.Vec2.new(0.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-400.0, 0.0, 400.0),
+                uv: cbrx.math.Vec2.new(0.0, 4.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(400.0, 0.0, 400.0),
+                uv: cbrx.math.Vec2.new(4.0, 4.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(400.0, 0.0, -400.0),
+                uv: cbrx.math.Vec2.new(4.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+    })
+    let l_id = doc.alloc_id("light")
+    doc.entities.push(cbrx.schema.Entity {
+        id: l_id,
+        name: "top_lamp",
+        pos: cbrx.math.Vec3.new(0.0, 260.0, 0.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 800.0,
+            color: cbrx.math.ColorRgb.white(),
+            intensity: 0.9,
+        }),
+    })
+
+    let top_cam = Camera.orthographic_top(cbrx.math.Vec3.zero(), 600.0, 500.0)
+    let ortho_fb = render_view(doc, top_cam, 96, 96, .Lit)
+    assert count_distinct_rgb_in_rect(ortho_fb, 0, 0, 96, 96) >= 6
+    let ortho_wire = render_view(doc, top_cam, 96, 96, .Wireframe)
+    assert count_non_bg_pixels(ortho_wire, 12, 15, 22) > 150
+
+    // Contact sheet on Custom room (0 standard exits) produces valid 3x2 PNG.
+    let sheet = render_contact_sheet(doc, 64, 48, .Lit)
+    assert sheet.width == 192
+    assert sheet.height == 96
+    let sheet_png = encode_png(sheet)?
+    assert_valid_png_header(sheet_png)
+
+    // Diff with mismatched framebuffer dimensions flags out-of-bounds pixels as mismatched.
+    let small = Framebuffer.new(16, 16, 10, 10, 10)
+    let big = Framebuffer.new(20, 16, 10, 10, 10)
+    let (_, mismatch_summary) = render_diff(small, big, 0)
+    assert mismatch_summary.total_pixels == 20 * 16
+    assert mismatch_summary.mismatched_pixels == 4 * 16
+    assert mismatch_summary.max_delta == 255
+}
+
+test "texture bank add_raw find_index basename matching and sample_rgb uv wrapping" {
+    let bank = TextureBank.new()
+    assert bank.find_index("missing.png") == -1
+
+    // 2x2 RGBA texture: (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=yellow.
+    let pixels: Vec<u8> = [
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 0, 255,
+    ]
+    let idx = bank.add_raw("GFX/Map/Textures/WhiteWall_01.PNG", 2, 2, pixels)
+    assert idx == 0
+
+    // Case-insensitive basename matching across both slash styles and bare names.
+    assert bank.find_index("whitewall_01.png") == 0
+    assert bank.find_index("WHITEWALL_01.PNG") == 0
+    assert bank.find_index("textures\\lcz\\WhiteWall_01.png") == 0
+    assert bank.find_index("other/dir/whitewall_01.jpg") == -1
+
+    // Direct and wrapped UV sampling (positive >1 and negative UVs).
+    let s00 = bank.sample_rgb(idx, cbrx.math.Vec2.new(0.25, 0.25))
+    assert s00 is .Some(_)
+    if s00 is .Some(c) {
+        assert c.x > 0.95 && c.y < 0.05 && c.z < 0.05
+    }
+    let s10_wrap = bank.sample_rgb(idx, cbrx.math.Vec2.new(2.75, -0.75))
+    assert s10_wrap is .Some(_)
+    if s10_wrap is .Some(c) {
+        assert c.x < 0.05 && c.y > 0.95 && c.z < 0.05
+    }
+    let s01_wrap = bank.sample_rgb(idx, cbrx.math.Vec2.new(-1.75, 1.75))
+    assert s01_wrap is .Some(_)
+    if s01_wrap is .Some(c) {
+        assert c.x < 0.05 && c.y < 0.05 && c.z > 0.95
+    }
+    let s11_wrap = bank.sample_rgb(idx, cbrx.math.Vec2.new(-0.25, -0.25))
+    assert s11_wrap is .Some(_)
+    if s11_wrap is .Some(c) {
+        assert c.x > 0.95 && c.y > 0.95 && c.z < 0.05
+    }
+    assert bank.sample_rgb(-1, cbrx.math.Vec2.new(0.5, 0.5)) is .None
+    assert bank.sample_rgb(99, cbrx.math.Vec2.new(0.5, 0.5)) is .None
+}
+
+test "texture bank add_encoded decodes real png and downsamples oversized textures" {
+    // Encode a solid magenta 8x8 framebuffer to PNG and decode via add_encoded.
+    let fb_small = Framebuffer.new(8, 8, 220, 40, 200)
+    let png_small = encode_png(fb_small)?
+    let bank = TextureBank.new()
+    let idx_small = bank.add_encoded("props/Decal_Magenta.png", png_small)
+    assert idx_small == 0
+    assert bank.textures[0].width == 8
+    assert bank.textures[0].height == 8
+    let sampled = bank.sample_rgb(idx_small, cbrx.math.Vec2.new(0.5, 0.5))
+    assert sampled is .Some(_)
+    if sampled is .Some(c) {
+        assert c.x > 0.80 && c.y < 0.25 && c.z > 0.70
+    }
+
+    // Oversized 512x512 PNG should be downsampled to <= 256x256.
+    let fb_big = Framebuffer.new(512, 512, 48, 200, 96)
+    let png_big = encode_png(fb_big)?
+    let idx_big = bank.add_encoded("GFX\\map\\HugeWall.PNG", png_big)
+    assert idx_big == 1
+    assert bank.textures[1].width == 256
+    assert bank.textures[1].height == 256
+    let sampled_big = bank.sample_rgb(idx_big, cbrx.math.Vec2.new(0.3, 0.7))
+    assert sampled_big is .Some(_)
+    if sampled_big is .Some(c) {
+        assert c.x < 0.25 && c.y > 0.72 && c.z > 0.30 && c.z < 0.45
+    }
+
+    // Invalid encoded bytes return -1.
+    let bad_bytes: Vec<u8> = [1, 2, 3, 4, 5]
+    assert bank.add_encoded("corrupt.png", bad_bytes) == -1
+}
+
+test "render_view_textured samples loaded textures renders extra_surfaces and lights unlit rooms" {
+    let doc = cbrx.schema.RoomDocument.new("textured_viewport_test", .Ez, .Custom)
+    doc.raw_surfaces.push(cbrx.schema.RawSurface {
+        id: "floor_quad",
+        name: "floor_quad",
+        texture: "GFX/Map/CustomFloor.png",
+        alpha: false,
+        collision: true,
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-300.0, 0.0, -300.0),
+                uv: cbrx.math.Vec2.new(0.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-300.0, 0.0, 300.0),
+                uv: cbrx.math.Vec2.new(0.0, 2.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(300.0, 0.0, 300.0),
+                uv: cbrx.math.Vec2.new(2.0, 2.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(300.0, 0.0, -300.0),
+                uv: cbrx.math.Vec2.new(2.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+    })
+
+    // Extra prop surface hovering in center-front of the camera.
+    let prop_surf = cbrx.schema.RawSurface {
+        id: "b3d_prop_0",
+        name: "desk_prop",
+        texture: "prop_blue.png",
+        alpha: false,
+        collision: true,
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-80.0, 20.0, -60.0),
+                uv: cbrx.math.Vec2.new(0.0, 0.0),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-80.0, 180.0, -60.0),
+                uv: cbrx.math.Vec2.new(0.0, 1.0),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(80.0, 180.0, -60.0),
+                uv: cbrx.math.Vec2.new(1.0, 1.0),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(80.0, 20.0, -60.0),
+                uv: cbrx.math.Vec2.new(1.0, 0.0),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+    }
+
+    let cam = Camera.perspective(
+        cbrx.math.Vec3.new(0.0, 140.0, -420.0),
+        cbrx.math.Vec3.new(0.0, 60.0, 0.0),
+        70.0,
+    )
+
+    // Room has 0 lights: untextured render should still be clearly lit via ambient + headlamp fallback.
+    let empty_bank = TextureBank.new()
+    let no_props: Vec<cbrx.schema.RawSurface> = []
+    let ov_none = ViewportOverlays { show_grid: false, show_doorways: false, show_gizmos: false }
+    let untex_fb = render_view_textured(doc, cam, 96, 72, .Lit, empty_bank, no_props, ov_none)
+    let (ur, ug, ub, _) = untex_fb.get_rgba(48, 56)
+    assert ur.to_u32() + ug.to_u32() + ub.to_u32() > 140
+
+    // Load vivid green floor texture and vivid blue prop texture.
+    let tex_bank = TextureBank.new()
+    let green_fb = Framebuffer.new(4, 4, 20, 240, 30)
+    let blue_fb = Framebuffer.new(4, 4, 30, 80, 250)
+    assert tex_bank.add_raw("customfloor.png", 4, 4, green_fb.rgba) == 0
+    assert tex_bank.add_raw("models/PROP_BLUE.PNG", 4, 4, blue_fb.rgba) == 1
+
+    let tex_only_fb = render_view_textured(doc, cam, 96, 72, .Lit, tex_bank, no_props, ov_none)
+    let (_, tex_diff) = render_diff(untex_fb, tex_only_fb, 12)
+    assert tex_diff.mismatched_pixels > 500
+    let (gr, gg, gb, _) = tex_only_fb.get_rgba(48, 56)
+    assert gg.to_u32() > gr.to_u32() + 40 && gg.to_u32() > gb.to_u32() + 40
+
+    // Now render with extra_surfaces prop + grid enabled and verify prop renders vividly blue.
+    let extra: Vec<cbrx.schema.RawSurface> = [prop_surf]
+    let ov_grid = ViewportOverlays { show_grid: true, show_doorways: false, show_gizmos: false }
+    let prop_fb = render_view_textured(doc, cam, 96, 72, .Lit, tex_bank, extra, ov_grid)
+    let (_, prop_diff) = render_diff(tex_only_fb, prop_fb, 12)
+    assert prop_diff.mismatched_pixels > 300
+    let (pr, pg, pb, _) = prop_fb.get_rgba(48, 30)
+    assert pb.to_u32() > pr.to_u32() + 40 && pb.to_u32() > pg.to_u32() + 20
+}

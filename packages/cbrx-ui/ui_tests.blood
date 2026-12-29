@@ -1,0 +1,249 @@
+namespace cbrx.ui
+
+test "app state init produces cb2 ready starter room" {
+    let s = AppState.init()
+    assert s.lang == .Ru
+    assert s.mode == .Beginner
+    assert s.audit.ready_for_cb2
+    assert s.audit.error_count == 0
+    assert s.session.doc.meta.zone == .Lcz
+    assert s.session.doc.meta.shape == .Hallway
+    assert s.acp.policy.is_protected_path("Server/Data/rooms.ini")
+}
+
+test "mode toggle language toggle and room wizard" {
+    provide { std.sys.MemFs } {
+        let s = AppState.init()
+        apply_msg(mut s, .ToggleMode)
+        assert s.mode == .Pro
+        apply_msg(mut s, .ToggleMode)
+        assert s.mode == .Beginner
+
+        apply_msg(mut s, .ToggleLang)
+        assert s.lang == .En
+        assert mode_label(s.lang, .Beginner) == "Beginner"
+        apply_msg(mut s, .ToggleLang)
+        assert s.lang == .Ru
+        assert mode_label(s.lang, .Beginner) == "Новичок"
+
+        apply_msg(mut s, .SetWizardZone(.Hcz))
+        apply_msg(mut s, .SetWizardShape(.Corner))
+        apply_msg(mut s, .WizardCreateRoom)
+        assert s.session.doc.meta.zone == .Hcz
+        assert s.session.doc.meta.shape == .Corner
+        assert s.audit.ready_for_cb2
+    }
+}
+
+test "quick add increases detail and beauty with undo redo checkpoints" {
+    provide { std.sys.MemFs } {
+        let s = AppState.init()
+        let base_detail = s.audit.detail_score
+        let base_beauty = s.audit.beauty_score
+        let base_brushes = s.session.doc.brushes.len()
+
+        apply_msg(mut s, .SaveCheckpoint("A"))
+        apply_msg(mut s, .QuickAdd(.Trim))
+        apply_msg(mut s, .QuickAdd(.Pipe))
+        apply_msg(mut s, .QuickAdd(.Spotlight))
+        apply_msg(mut s, .QuickAdd(.TubeLight))
+        apply_msg(mut s, .QuickAdd(.Prop))
+
+        assert s.audit.detail_score > base_detail
+        assert s.audit.beauty_score >= base_beauty
+        assert s.session.doc.brushes.len() > base_brushes
+
+        let after_add_ents = s.session.doc.entities.len()
+        apply_msg(mut s, .Undo)
+        assert s.session.doc.entities.len() < after_add_ents
+        apply_msg(mut s, .Redo)
+        assert s.session.doc.entities.len() == after_add_ents
+
+        apply_msg(mut s, .RestoreCheckpoint("A"))
+        assert s.session.doc.brushes.len() == base_brushes
+    }
+}
+
+test "clicking audit issue snaps viewport camera to inspect_camera" {
+    provide { std.sys.MemFs } {
+        let s = AppState.init()
+        // Starter room has at least one aesthetic/detail suggestion; if not, ensure one exists
+        if s.audit.issues.is_empty() {
+            apply_msg(mut s, .SetWizardZone(.Hcz))
+            apply_msg(mut s, .WizardCreateRoom)
+        }
+        assert !s.audit.issues.is_empty()
+        let expected = s.audit.issues[0].inspect_camera
+        apply_msg(mut s, .InspectAuditIssue(0u64))
+        assert s.view_layout == .Perspective3D
+        assert s.cam_pos.approx_eq(expected.pos, 0.01)
+        assert s.cam_target.approx_eq(expected.target, 0.01)
+    }
+}
+
+test "cached brushes stay synced with mutations and undo" {
+    provide { std.sys.MemFs } {
+        let s = AppState.init()
+        assert s.cached_brushes.len() == s.session.doc.brushes.len()
+        assert !s.cached_brushes.is_empty()
+        assert !s.cached_brushes[0].faces.is_empty()
+        assert !s.cached_brushes[0].aabb.is_empty()
+
+        let base_count = s.cached_brushes.len()
+        apply_msg(mut s, .QuickAdd(.Box))
+        assert s.last_quick_element == .Box
+        assert s.cached_brushes.len() == base_count + 1
+        assert s.cached_brushes.len() == s.session.doc.brushes.len()
+
+        apply_msg(mut s, .Undo)
+        assert s.cached_brushes.len() == base_count
+    }
+}
+
+test "auto fix audit issues mutates room with undo support" {
+    provide { std.sys.MemFs } {
+        let s = AppState.init()
+        let base_detail = s.audit.detail_score
+        let base_brushes = s.session.doc.brushes.len()
+
+        apply_msg(mut s, .AutoFixAuditIssue("LOW_VISUAL_DETAIL"))
+        assert s.session.doc.brushes.len() > base_brushes
+        assert s.audit.detail_score > base_detail
+
+        apply_msg(mut s, .Undo)
+        assert s.session.doc.brushes.len() == base_brushes
+
+        let base_ents = s.session.doc.entities.len()
+        apply_msg(mut s, .AutoFixAuditIssue("MISSING_REFLECTION_PROBE"))
+        assert s.session.doc.entities.len() == base_ents + 1
+        assert has_reflection_probe(s.session.doc)
+    }
+}
+
+test "acp dock connect real quick prompts and permission lifecycle" {
+    provide { std.sys.MemFs } {
+        let s = AppState.init()
+        assert s.acp.phase == .Disconnected
+        apply_msg(mut s, .SetAcpPreset(.ClaudeCode))
+        apply_msg(mut s, .ConnectAcp)
+        assert s.acp.phase == .Ready
+        assert s.acp.session_id == "sess_cbrx_01"
+
+        let base_brushes = s.session.doc.brushes.len()
+        let base_detail = s.audit.detail_score
+        apply_msg(mut s, .SendQuickAcpPrompt(0u64))
+        assert s.session.doc.brushes.len() > base_brushes
+        assert s.audit.detail_score >= base_detail
+        assert s.acp.messages.len() >= 2
+        assert s.acp.phase == .Ready
+
+        // Verify Undo reverts the ACP batch cleanly
+        apply_msg(mut s, .Undo)
+        assert s.session.doc.brushes.len() == base_brushes
+
+        apply_msg(mut s, .SendQuickAcpPrompt(1u64))
+        assert has_reflection_probe(s.session.doc)
+        assert s.acp.phase == .Ready
+
+        apply_msg(mut s, .SendQuickAcpPrompt(2u64))
+        assert s.acp.phase == .Ready
+
+        apply_msg(mut s, .RequestDemoPermission)
+        assert s.acp.phase == .AwaitingPermission
+        assert s.acp.pending_permission.is_some()
+        apply_msg(mut s, .ResolveAcpPermission(.AllowOnce))
+        assert s.acp.pending_permission.is_none()
+        assert s.acp.phase == .Ready
+
+        apply_msg(mut s, .RequestDemoPermission)
+        assert s.acp.pending_permission.is_some()
+        apply_msg(mut s, .ResolveAcpPermission(.RejectOnce))
+        assert s.acp.pending_permission.is_none()
+        assert s.acp.phase == .Ready
+    }
+}
+
+test "viewport canvas renders all 3 layouts wireframe and icons without dropping" {
+    provide { std.sys.MemFs } {
+        let s = AppState.init()
+        apply_msg(mut s, .QuickAdd(.Pipe))
+        apply_msg(mut s, .QuickAdd(.Trim))
+
+        let c3d = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 732.0, 560.0), 0u64)
+        draw_viewport_canvas(s, mut c3d)
+        assert c3d.len() > 0
+        assert c3d.tri_len() > 0
+        assert c3d.dropped() == 0
+
+        s.view_shade = .Wireframe
+        let cwire = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 732.0, 560.0), 0u64)
+        draw_viewport_canvas(s, mut cwire)
+        assert cwire.len() > 0
+        assert cwire.tri_len() == 0
+        assert cwire.dropped() == 0
+        s.view_shade = .Lit
+
+        s.view_layout = .TopDown2D
+        let c2d = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 732.0, 560.0), 0u64)
+        draw_viewport_canvas(s, mut c2d)
+        assert c2d.len() > 0
+        assert c2d.dropped() == 0
+
+        s.view_layout = .QuadView
+        let cquad = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 732.0, 560.0), 0u64)
+        draw_viewport_canvas(s, mut cquad)
+        assert cquad.len() > 0
+        assert cquad.tri_len() > 0
+        assert cquad.dropped() == 0
+
+        apply_msg(mut s, .ResetCamera)
+        assert s.view_layout == .Perspective3D
+
+        let cic = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 24.0, 24.0), 0u64)
+        draw_icon_canvas(.Shield, .Duotone, col_ink(), col_accent(), mut cic)
+        assert cic.len() > 0
+        assert cic.dropped() == 0
+    }
+}
+
+test "export all artifacts to tempdir and decode rmesh" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cbrx_ui_exp_")?
+        let dir = tmp.path()
+        defer { let _ = try tmp.close() }
+
+        let s = AppState.init()
+        apply_msg(mut s, .SetExportDir(dir.clone()))
+
+        apply_msg(mut s, .ExportArtifact(.CbrxJson))
+        apply_msg(mut s, .ExportArtifact(.Rmesh))
+        apply_msg(mut s, .ExportArtifact(.Obj))
+        apply_msg(mut s, .ExportArtifact(.AngelScript))
+        apply_msg(mut s, .ExportArtifact(.ContactSheetPng))
+
+        let stem = s.session.doc.meta.section_name
+        let json_path = std.path.join(dir, "${stem}.cbrx.json")
+        let rmesh_path = std.path.join(dir, "${stem}.rmesh")
+        let obj_path = std.path.join(dir, "${stem}.obj")
+        let as_path = std.path.join(dir, "room_${stem}.as")
+        let png_path = std.path.join(dir, "${stem}_contact_sheet.png")
+
+        assert std.sys.Fs.exists(json_path)?
+        assert std.sys.Fs.exists(rmesh_path)?
+        assert std.sys.Fs.exists(obj_path)?
+        assert std.sys.Fs.exists(as_path)?
+        assert std.sys.Fs.exists(png_path)?
+
+        let rmesh_bytes = std.sys.Fs.read(rmesh_path)?
+        let decoded = cbrx.formats.decode_rmesh(rmesh_bytes.view_of())?
+        assert decoded.target == .RoomMesh21
+        assert !decoded.raw_surfaces.is_empty()
+
+        let png_bytes = std.sys.Fs.read(png_path)?
+        assert png_bytes.len() > 64
+        assert png_bytes[0] == 137u8
+        assert png_bytes[1] == 80u8
+        assert png_bytes[2] == 78u8
+        assert png_bytes[3] == 71u8
+    }
+}

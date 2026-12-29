@@ -1,0 +1,1036 @@
+namespace cbrx.formats
+
+priv fn test_split_surfaces(
+    raw: Vec<cbrx.schema.RawSurface>,
+) -> (Vec<cbrx.schema.RawSurface>, Vec<cbrx.schema.RawSurface>) {
+    let vis: Vec<cbrx.schema.RawSurface> = []
+    let coll: Vec<cbrx.schema.RawSurface> = []
+    for s in raw {
+        if s.collision {
+            coll.push(s.clone())
+        } else {
+            vis.push(s.clone())
+        }
+    }
+    (vis, coll)
+}
+
+priv fn test_collect_rmesh_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let full = "${dir}\\${e.name}"
+        if e.kind == .Dir {
+            test_collect_rmesh_files(full, mut out)?
+        } else if e.kind == .File && std.text.ascii_lower_str(e.name).ends_with(".rmesh") {
+            out.push(full)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct EntityCounts {
+    lights: u64 = 0
+    spots: u64 = 0
+    meshes: u64 = 0
+    screens: u64 = 0
+    waypoints: u64 = 0
+    sounds: u64 = 0
+    probes: u64 = 0
+    doors: u64 = 0
+}
+
+priv fn test_count_entities(doc: cbrx.schema.RoomDocument) -> EntityCounts {
+    let c = EntityCounts {}
+    for ent in doc.entities {
+        match ent.kind {
+            .Light(_) => { c.lights += 1 }
+            .Spotlight(_) => { c.spots += 1 }
+            .PropMesh(_) => { c.meshes += 1 }
+            .SaveScreen(_) => { c.screens += 1 }
+            .Waypoint => { c.waypoints += 1 }
+            .SoundEmitter(_) => { c.sounds += 1 }
+            .ReflectionProbe(_) => { c.probes += 1 }
+            .Door(_) => { c.doors += 1 }
+            .ItemSpawn(_) => {}
+            .Custom(_) => {}
+        }
+    }
+    c
+}
+
+test "decode ALL 171 real CB2 stock rmesh files plus addon lobby with doors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let inst = discover_cb2_install("")
+        if inst.rooms_dir.is_empty() {
+            return
+        }
+        let files: Vec<str> = []
+        test_collect_rmesh_files(inst.rooms_dir, mut files)?
+        assert files.len() == 171
+
+        let v2_files: u64 = 0
+        let v21_files: u64 = 0
+        let total_vis_meshes: u64 = 0
+        let total_vis_verts: u64 = 0
+        let total_vis_tris: u64 = 0
+        let total_coll_meshes: u64 = 0
+        let total_lights: u64 = 0
+        let total_tube_lights: u64 = 0
+        let total_spots: u64 = 0
+        let total_props: u64 = 0
+        let total_props_custom_tex: u64 = 0
+        let total_screens: u64 = 0
+        let total_waypoints: u64 = 0
+        let total_sounds: u64 = 0
+        let total_probes: u64 = 0
+
+        for path in files {
+            let bytes = std.sys.Fs.read(path)?
+            let doc = decode_rmesh(bytes)?
+
+            if doc.target == .RoomMesh2 {
+                v2_files += 1
+            } else if doc.target == .RoomMesh21 {
+                v21_files += 1
+            } else {
+                assert false
+            }
+
+            for s in doc.raw_surfaces {
+                if s.collision {
+                    total_coll_meshes += 1
+                } else {
+                    total_vis_meshes += 1
+                    total_vis_verts += s.vertices.len()
+                    total_vis_tris += s.indices.len() / 3
+                }
+            }
+
+            for ent in doc.entities {
+                match ent.kind {
+                    .Light(d) => {
+                        total_lights += 1
+                        if d.tube_length > 0.0 {
+                            total_tube_lights += 1
+                        }
+                    }
+                    .Spotlight(_) => { total_spots += 1 }
+                    .PropMesh(d) => {
+                        total_props += 1
+                        if !d.texture_name.is_empty() {
+                            total_props_custom_tex += 1
+                        }
+                    }
+                    .SaveScreen(_) => { total_screens += 1 }
+                    .Waypoint => { total_waypoints += 1 }
+                    .SoundEmitter(_) => { total_sounds += 1 }
+                    .ReflectionProbe(d) => {
+                        total_probes += 1
+                        assert !d.bounds.is_empty()
+                    }
+                    .Door(_) => {}
+                    .ItemSpawn(_) => {}
+                    .Custom(_) => {}
+                }
+            }
+        }
+
+        // Exact verified corpus invariants from docs/specs/cb2_formats.md section 3.11
+        assert v2_files == 50
+        assert v21_files == 121
+        assert total_vis_meshes == 1913
+        assert total_vis_verts == 692_283
+        assert total_vis_tris == 349_607
+        assert total_coll_meshes == 122
+        assert total_lights == 129
+        assert total_tube_lights == 42
+        assert total_spots == 1407
+        assert total_props == 6955
+        assert total_props_custom_tex == 523
+        assert total_screens == 65
+        assert total_waypoints == 1045
+        assert total_sounds == 273
+        assert total_probes == 122
+
+        // Also decode real addon RoomMesh2 with embedded doors (6 doors) when CB2_SERVER_DIR is set
+        if !inst.server_dir.is_empty() {
+            let lobby_path = std.path.join(inst.server_dir, "addons\\LabTest\\rooms\\lobby.rmesh")
+            let has_lobby = std.sys.Fs.exists(lobby_path) catch { std.sys.IoError { .. } => false }
+            if has_lobby {
+                let lobby_bytes = std.sys.Fs.read(lobby_path)?
+                let lobby = decode_rmesh(lobby_bytes)?
+                assert lobby.target == .RoomMesh2
+                let lobby_counts = test_count_entities(lobby)
+                assert lobby_counts.doors == 6
+            }
+        }
+    }
+}
+
+test "round-trip real CB2 RoomMesh2, RoomMesh2.1, reflectionprobe, tube lights, and doors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let inst = discover_cb2_install("")
+        let samples: Vec<str> = []
+        if !inst.rooms_dir.is_empty() {
+            let stock_names: Vec<str> = [
+                "cont1_173.rmesh",
+                "cont1_173_intro.rmesh",
+                "room2_lcz.rmesh",
+                "room3_storage.rmesh",
+                "dimension_106_3.rmesh",
+            ]
+            for name in stock_names {
+                let p = std.path.join(inst.rooms_dir, name)
+                let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+                if ok {
+                    samples.push(p)
+                }
+            }
+        }
+        if !inst.server_dir.is_empty() {
+            let lobby_path = std.path.join(inst.server_dir, "addons\\LabTest\\rooms\\lobby.rmesh")
+            let ok = std.sys.Fs.exists(lobby_path) catch { std.sys.IoError { .. } => false }
+            if ok {
+                samples.push(lobby_path)
+            }
+        }
+
+        for path in samples {
+            let orig_bytes = std.sys.Fs.read(path)?
+            let doc1 = decode_rmesh(orig_bytes)?
+            let (vis1, coll1) = test_split_surfaces(doc1.raw_surfaces)
+            let reencoded = encode_rmesh(doc1, vis1, coll1)?
+            let doc2 = decode_rmesh(reencoded)?
+            let (vis2, coll2) = test_split_surfaces(doc2.raw_surfaces)
+
+            assert doc1.target == doc2.target
+            assert vis1.len() == vis2.len()
+            assert coll1.len() == coll2.len()
+            assert doc1.entities.len() == doc2.entities.len()
+            assert test_count_entities(doc1) == test_count_entities(doc2)
+
+            for i in 0..vis1.len() {
+                assert vis1[i].texture == vis2[i].texture
+                assert vis1[i].alpha == vis2[i].alpha
+                assert vis1[i].vertices.len() == vis2[i].vertices.len()
+                assert vis1[i].indices.len() == vis2[i].indices.len()
+                if vis1[i].vertices.len() > 0 {
+                    let v1 = vis1[i].vertices[0]
+                    let v2 = vis2[i].vertices[0]
+                    assert v1.pos.approx_eq(v2.pos, 0.001)
+                    assert v1.uv.approx_eq(v2.uv, 0.001)
+                    assert v1.normal.approx_eq(v2.normal, 0.001)
+                }
+            }
+
+            for i in 0..coll1.len() {
+                assert coll1[i].vertices.len() == coll2[i].vertices.len()
+                assert coll1[i].indices.len() == coll2[i].indices.len()
+            }
+        }
+    }
+}
+
+test "rmesh binary layout: normal Y/Z swap, uv2 sentinel, alpha slots, no EOF" {
+    let doc = cbrx.schema.RoomDocument.new("unit_floor", .Lcz, .Hallway)
+    doc.target = .RoomMesh21
+
+    // Floor quad with canonical +Y normal (0, 1, 0) -> must serialize as (0, 0, 1)
+    let floor = cbrx.schema.RawSurface {
+        id: "vis_1",
+        name: "floor",
+        texture: "concretefloor.jpg",
+        alpha: false,
+        collision: false,
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-512.0, 0.0, -512.0),
+                uv: cbrx.math.Vec2.new(0.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(512.0, 0.0, -512.0),
+                uv: cbrx.math.Vec2.new(1.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(512.0, 0.0, 512.0),
+                uv: cbrx.math.Vec2.new(1.0, 1.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+        ],
+        indices: [0, 1, 2],
+    }
+
+    let glass = cbrx.schema.RawSurface {
+        id: "vis_2",
+        name: "glass",
+        texture: "glass.png",
+        alpha: true,
+        collision: false,
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+                uv: cbrx.math.Vec2.new(0.0, 0.0),
+                normal: cbrx.math.Vec3.unit_z(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(64.0, 0.0, 0.0),
+                uv: cbrx.math.Vec2.new(1.0, 0.0),
+                normal: cbrx.math.Vec3.unit_z(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(64.0, 64.0, 0.0),
+                uv: cbrx.math.Vec2.new(1.0, 1.0),
+                normal: cbrx.math.Vec3.unit_z(),
+            },
+        ],
+        indices: [0, 1, 2],
+    }
+
+    let encoded = encode_rmesh(doc, [floor, glass], [])?
+
+    // Inspect binary layout directly with std.bytes.Reader
+    let r = std.bytes.Reader.new(encoded)
+    // Header "RoomMesh2.1" (4 + 11)
+    assert r.i32_le() == .Some(11)
+    let _ = r.skip(11)
+    // mesh_count = 2
+    assert r.i32_le() == .Some(2)
+
+    // Surface 0 (opaque): slot0_flag=1, "unit_floor_lm.png" (17B), slot1_flag=1, "concretefloor.jpg" (17B)
+    assert r.u8() == .Some(1)
+    assert r.i32_le() == .Some(17)
+    let _ = r.skip(17)
+    assert r.u8() == .Some(1)
+    assert r.i32_le() == .Some(17)
+    let _ = r.skip(17)
+    // v_count = 3
+    assert r.i32_le() == .Some(3)
+    // Skip pos (12) + uv1 (8)
+    let _ = r.skip(20)
+    // uv2 must be (-500.0, -500.0)
+    let .Some(lu_bits) = r.u32_le() else { assert false }
+    let .Some(lv_bits) = r.u32_le() else { assert false }
+    assert std.f32.from_bits(lu_bits).to_f64() == -500.0
+    assert std.f32.from_bits(lv_bits).to_f64() == -500.0
+    // rgb = 255, 255, 255
+    assert r.u8() == .Some(255)
+    assert r.u8() == .Some(255)
+    assert r.u8() == .Some(255)
+    // normal (0, 1, 0) swapped to (0, 0, 1)
+    let .Some(nx_b) = r.u32_le() else { assert false }
+    let .Some(ny_b) = r.u32_le() else { assert false }
+    let .Some(nz_b) = r.u32_le() else { assert false }
+    assert std.f32.from_bits(nx_b).to_f64() == 0.0
+    assert std.f32.from_bits(ny_b).to_f64() == 0.0
+    assert std.f32.from_bits(nz_b).to_f64() == 1.0
+
+    // Skip remaining 2 verts (2 * 43 = 86) + tri_count(4) + 1 tri(12)
+    let _ = r.skip(102)
+
+    // Surface 1 (alpha): slot0_flag=0 (no string!), slot1_flag=3, "glass.png" (9B)
+    assert r.u8() == .Some(0)
+    assert r.u8() == .Some(3)
+    assert r.i32_le() == .Some(9)
+    let _ = r.skip(9)
+    assert r.i32_le() == .Some(3)
+    let _ = r.skip(20)
+    let .Some(alu_bits) = r.u32_le() else { assert false }
+    let .Some(alv_bits) = r.u32_le() else { assert false }
+    assert std.f32.from_bits(alu_bits).to_f64() == 0.0
+    assert std.f32.from_bits(alv_bits).to_f64() == 0.0
+
+    // Round-trip decode recovers canonical +Y and +Z normals
+    let decoded = decode_rmesh(encoded)?
+    assert decoded.raw_surfaces.len() == 2
+    assert decoded.raw_surfaces[0].vertices[0].normal.approx_eq(cbrx.math.Vec3.unit_y(), 0.0001)
+    assert decoded.raw_surfaces[1].vertices[0].normal.approx_eq(cbrx.math.Vec3.unit_z(), 0.0001)
+
+    // Large room > 2048 uses -1000.0 uv2 sentinel
+    let big_surf = cbrx.schema.RawSurface {
+        id: "vis_big",
+        texture: "whitewall.png",
+        alpha: false,
+        collision: false,
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-1500.0, 0.0, 0.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(1500.0, 0.0, 0.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(0.0, 0.0, 500.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+        ],
+        indices: [0, 1, 2],
+    }
+    let big_bytes = encode_rmesh(doc, [big_surf], [])?
+    let rb = std.bytes.Reader.new(big_bytes)
+    let _ = rb.skip(4 + 11 + 4 + 1 + 4 + 17 + 1 + 4 + 13 + 4 + 20)
+    let .Some(big_lu) = rb.u32_le() else { assert false }
+    assert std.f32.from_bits(big_lu).to_f64() == -1000.0
+}
+
+test "legacy RoomMesh, HasTriggerBox, HasNoColl, and RM decode" {
+    // 1. Legacy RoomMesh via encode_rmesh(.LegacyRoomMesh)
+    let doc = cbrx.schema.RoomDocument.new("legacy_room", .Lcz, .DeadEnd)
+    doc.target = .LegacyRoomMesh
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e1",
+        pos: cbrx.math.Vec3.new(0.0, 32.0, 0.0),
+        kind: .Waypoint,
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e2",
+        pos: cbrx.math.Vec3.new(10.0, 200.0, 0.0),
+        kind: .Light(cbrx.schema.PointLightData { range: 400.0, intensity: 0.8 }),
+    })
+    let legacy_bytes = encode_rmesh(doc, [], [])?
+    let dec_legacy = decode_rmesh(legacy_bytes)?
+    assert dec_legacy.target == .LegacyRoomMesh
+    assert dec_legacy.entities.len() == 2
+
+    // 2. RoomMesh.HasNoColl (no collision section)
+    let nocoll = std.bytes.Bytes.new()
+    let hdr = "RoomMesh.HasNoColl"
+    nocoll.push_u32_le(hdr.len().to_u32())
+    nocoll.push_str(hdr)
+    nocoll.push_u32_le(0) // 0 visible meshes
+    nocoll.push_u32_le(0) // 0 entities (collision section omitted!)
+    let dec_nocoll = decode_rmesh(nocoll)?
+    assert dec_nocoll.target == .LegacyRoomMesh
+    assert dec_nocoll.raw_surfaces.len() == 0
+
+    // 3. RoomMesh.HasTriggerBox (with 1 trigger box)
+    let tb = std.bytes.Bytes.new()
+    let tb_hdr = "RoomMesh.HasTriggerBox"
+    tb.push_u32_le(tb_hdr.len().to_u32())
+    tb.push_str(tb_hdr)
+    tb.push_u32_le(0) // 0 visible
+    tb.push_u32_le(0) // 0 coll
+    tb.push_u32_le(1) // 1 trigger box
+    tb.push_u32_le(0) // 0 meshes in trigger box
+    tb.push_u32_le(5)
+    tb.push_str("zone1")
+    tb.push_u32_le(0) // 0 entities
+    let dec_tb = decode_rmesh(tb)?
+    assert dec_tb.entities.len() == 1
+
+    // 4. Salvage RM header (version byte + visible + render + coll + trigger_box + entities)
+    let rm = std.bytes.Bytes.new()
+    rm.push_u32_le(2)
+    rm.push_str("RM")
+    rm.push_byte(1) // version
+    rm.push_u32_le(0) // visible
+    rm.push_u32_le(0) // render
+    rm.push_u32_le(0) // coll
+    rm.push_u32_le(0) // trigger boxes
+    rm.push_u32_le(0) // entities
+    let dec_rm = decode_rmesh(rm)?
+    assert dec_rm.target == .LegacyRoomMesh
+    assert dec_rm.raw_surfaces.len() == 0
+}
+
+test "RoomMesh2.1 full entity round-trip including tube light, probe, mesh color, and negative door keycard" {
+    let doc = cbrx.schema.RoomDocument.new("all_ents", .Hcz, .Cross)
+    doc.target = .RoomMesh21
+
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_light",
+        pos: cbrx.math.Vec3.new(10.0, 300.0, -20.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 800.0,
+            color: cbrx.math.ColorRgb.new(255.0, 180.0, 120.0),
+            intensity: 1.5,
+            has_sprite: true,
+            sprite_scale: 0.75,
+            casts_shadows: true,
+            scattering: 1.0,
+            tube_length: 0.5,
+            tube_pitch: 360.0,
+            tube_yaw: 90.0,
+            is_fix: true,
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_spot",
+        pos: cbrx.math.Vec3.new(0.0, 360.0, 0.0),
+        kind: .Spotlight(cbrx.schema.SpotlightData {
+            range: 950.0,
+            color: cbrx.math.ColorRgb.new(200.0, 220.0, 255.0),
+            intensity: 1.25,
+            has_sprite: true,
+            sprite_scale: 1.0,
+            casts_shadows: true,
+            pitch: 450.0,
+            yaw: 90.0,
+            outer_cone_angle: 140.0,
+            scattering: 1.5,
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_mesh",
+        pos: cbrx.math.Vec3.new(128.0, 0.0, 64.0),
+        kind: .PropMesh(cbrx.schema.PropMeshData {
+            model_name: "lamp_c",
+            rotation: cbrx.math.Vec3.new(0.0, 90.0, 0.0),
+            scale: cbrx.math.Vec3.new(1.0, 1.0, 1.0),
+            has_collision: true,
+            fx: 1,
+            texture_name: "GFX\\Map\\Textures\\label005.png",
+            color: cbrx.math.ColorRgb.new(255.0, 200.0, 200.0),
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_screen",
+        pos: cbrx.math.Vec3.new(-64.0, 128.0, 0.0),
+        kind: .SaveScreen(cbrx.schema.SaveScreenData {
+            model_name: "save_screen.b3d",
+            rotation: cbrx.math.Vec3.new(0.0, 180.0, 0.0),
+            scale: cbrx.math.Vec3.one(),
+            texture_name: "screen_logo.png",
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_wp",
+        pos: cbrx.math.Vec3.new(0.0, 32.0, -640.0),
+        kind: .Waypoint,
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_snd",
+        pos: cbrx.math.Vec3.new(0.0, 128.0, 0.0),
+        kind: .SoundEmitter(cbrx.schema.SoundEmitterData { sound_id: 4, range: 2.5 }),
+    })
+    let probe_box = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(-512.0, 0.0, -512.0),
+        cbrx.math.Vec3.new(512.0, 384.0, 512.0),
+    )
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_probe",
+        pos: probe_box.center(),
+        kind: .ReflectionProbe(cbrx.schema.ReflectionProbeData { bounds: probe_box }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "e_door",
+        pos: cbrx.math.Vec3.new(0.0, 0.0, -1024.0),
+        kind: .Door(cbrx.schema.DoorData {
+            rotation: cbrx.math.Vec3.new(360.0, 90.0, 360.0),
+            start_open: true,
+            door_type: 2,
+            keycard: -3,
+            keypad_code: 1984,
+        }),
+    })
+
+    let encoded = encode_rmesh(doc, [], [])?
+    let dec = decode_rmesh(encoded)?
+    assert dec.entities.len() == 8
+
+    assert dec.entities[0].kind is .Light(ld)
+        && ld.is_fix
+        && ld.has_sprite
+        && ld.casts_shadows
+        && std.f64.abs(ld.tube_length - 0.5) < 0.001
+        && std.f64.abs(ld.tube_pitch - 360.0) < 0.001
+        && std.f64.abs(ld.tube_yaw - 90.0) < 0.001
+        && ld.color.approx_eq(cbrx.math.ColorRgb.new(255.0, 180.0, 120.0), 0.5)
+
+    assert dec.entities[1].kind is .Spotlight(sd)
+        && std.f64.abs(sd.pitch - 450.0) < 0.001
+        && std.f64.abs(sd.yaw - 90.0) < 0.001
+        && std.f64.abs(sd.outer_cone_angle - 140.0) < 0.001
+        && std.f64.abs(sd.scattering - 1.5) < 0.001
+
+    assert dec.entities[2].kind is .PropMesh(md)
+        && md.model_name == "lamp_c"
+        && md.has_collision
+        && md.fx == 1
+        && md.texture_name == "GFX\\Map\\Textures\\label005.png"
+        && md.color.approx_eq(cbrx.math.ColorRgb.new(255.0, 200.0, 200.0), 0.5)
+
+    assert dec.entities[3].kind is .SaveScreen(sc)
+        && sc.model_name == "save_screen.b3d"
+        && sc.texture_name == "screen_logo.png"
+
+    assert dec.entities[4].kind is .Waypoint
+        && dec.entities[4].pos.approx_eq(cbrx.math.Vec3.new(0.0, 32.0, -640.0), 0.001)
+
+    assert dec.entities[5].kind is .SoundEmitter(se)
+        && se.sound_id == 4
+        && std.f64.abs(se.range - 2.5) < 0.001
+
+    assert dec.entities[6].kind is .ReflectionProbe(rp)
+        && rp.bounds.min.approx_eq(probe_box.min, 0.001)
+        && rp.bounds.max.approx_eq(probe_box.max, 0.001)
+
+    assert dec.entities[7].kind is .Door(dd)
+        && dd.start_open
+        && dd.door_type == 2
+        && dd.keycard == -3
+        && dd.keypad_code == 1984
+}
+
+test "decode real Server lab.cbpak and verify all 56 MD5 hashes" {
+    assert CBPAK_MAGIC == 26534
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let .Some(server_dir) = std.sys.Env.var("CB2_SERVER_DIR") else { return }
+        if server_dir.trim().is_empty() {
+            return
+        }
+        let pak_path = std.path.join(server_dir, "lab.cbpak")
+        let ok = std.sys.Fs.exists(pak_path) catch { std.sys.IoError { .. } => false }
+        if !ok {
+            return
+        }
+        let bytes = std.sys.Fs.read(pak_path)?
+        assert bytes.len() == 19_917_759
+        let entries = decode_cbpak(bytes)?
+        assert entries.len() == 56
+
+        for e in entries {
+            assert !e.path.is_empty()
+            assert e.md5_hex.len() == 32
+            assert md5_hex(e.data) == e.md5_hex
+        }
+    }
+}
+
+test "cbpak blocked extensions and synthetic encode/decode round-trip" {
+    assert is_blocked_cbpak_ext("payload.exe")
+    assert is_blocked_cbpak_ext("foo/bar/EVIL.DLL")
+    assert is_blocked_cbpak_ext("scripts\\run.ps1")
+    assert is_blocked_cbpak_ext("archive.cbpak")
+    assert is_blocked_cbpak_ext("macro.docm")
+    assert is_blocked_cbpak_ext("script.js")
+    assert !is_blocked_cbpak_ext("rooms/my_room/my_room.rmesh")
+    assert !is_blocked_cbpak_ext("textures/whitewall.png")
+    assert !is_blocked_cbpak_ext("data/rooms.ini")
+    assert !is_blocked_cbpak_ext("README")
+
+    // RFC 1321 MD5 test vector: "" -> d41d8cd98f00b204e9800998ecf8427e
+    assert md5_hex([]) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert md5_hex(std.bytes.of_str("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+
+    let input: Vec<CbpakEntry> = [
+        CbpakEntry {
+            path: "Rooms\\Custom\\Test_Room.RMESH",
+            md5_hex: "stale_hash_will_be_recomputed",
+            data: std.bytes.of_str("RMESH_BYTES"),
+        },
+        CbpakEntry {
+            path: "addons.jsonc",
+            md5_hex: "",
+            data: std.bytes.of_str("{}"),
+        },
+        CbpakEntry {
+            path: "tools/bad.exe",
+            md5_hex: "",
+            data: std.bytes.of_str("MZ"),
+        },
+        CbpakEntry {
+            path: "nested/pack.cbpak",
+            md5_hex: "",
+            data: std.bytes.of_str("PAK"),
+        },
+        CbpakEntry {
+            path: "/Textures/Wall.PNG",
+            md5_hex: "",
+            data: [0x89, 0x50, 0x4E, 0x47],
+        },
+    ]
+
+    let packed = encode_cbpak(input)?
+    let unpacked = decode_cbpak(packed)?
+    assert unpacked.len() == 2
+
+    assert unpacked[0].path == "rooms/custom/test_room.rmesh"
+    assert unpacked[0].md5_hex == md5_hex(std.bytes.of_str("RMESH_BYTES"))
+    assert unpacked[0].data.len() == 11
+
+    assert unpacked[1].path == "textures/wall.png"
+    assert unpacked[1].md5_hex == md5_hex([0x89, 0x50, 0x4E, 0x47])
+    assert unpacked[1].data.len() == 4
+}
+
+test "parse real CB2 rooms.ini, verify all 15 commonness sums, and merge_rooms_ini" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let inst = discover_cb2_install("")
+        if inst.rooms_ini.is_empty() {
+            return
+        }
+        let stock_text = std.sys.Fs.read_text(inst.rooms_ini)?
+        let sections = parse_ini(stock_text)
+        // [room ambience] + 120 stock rooms = 121 sections
+        assert sections.len() == 121
+        assert sections[0].name == "room ambience"
+        assert sections[0].pairs.len() == 12
+
+        // Exact Commonness sums verified against docs/specs/cb2_formats.md section 6.1
+        // Zone 1 (LCZ)
+        assert rooms_ini_commonness_sum(sections, 1, "1") == 100
+        assert rooms_ini_commonness_sum(sections, 1, "2") == 320
+        assert rooms_ini_commonness_sum(sections, 1, "2C") == 100
+        assert rooms_ini_commonness_sum(sections, 1, "3") == 150
+        assert rooms_ini_commonness_sum(sections, 1, "4") == 140
+        // Zone 2 (HCZ)
+        assert rooms_ini_commonness_sum(sections, 2, "1") == 100
+        assert rooms_ini_commonness_sum(sections, 2, "2") == 300
+        assert rooms_ini_commonness_sum(sections, 2, "2C") == 120
+        assert rooms_ini_commonness_sum(sections, 2, "3") == 150
+        assert rooms_ini_commonness_sum(sections, 2, "4") == 150
+        // Zone 3 (EZ)
+        assert rooms_ini_commonness_sum(sections, 3, "1") == 100
+        assert rooms_ini_commonness_sum(sections, 3, "2") == 205
+        assert rooms_ini_commonness_sum(sections, 3, "2C") == 100
+        assert rooms_ini_commonness_sum(sections, 3, "3") == 145
+        assert rooms_ini_commonness_sum(sections, 3, "4") == 135
+
+        // Merge 1 brand-new custom room and 1 override of an existing room
+        let custom: Vec<cbrx.schema.RoomIniMeta> = [
+            cbrx.schema.RoomIniMeta {
+                section_name: "room2_blood_lab",
+                descr: "Custom LCZ lab hallway.",
+                shape: .Hallway,
+                zone: .Lcz,
+                commonness: 45,
+                disable_decals: 2,
+                disable_overlap_check: false,
+                special_clip: true,
+                addon_name: "BloodAddon",
+            },
+            cbrx.schema.RoomIniMeta {
+                section_name: "room1_storage",
+                descr: "Overridden storage room.",
+                shape: .DeadEnd,
+                zone: .Lcz,
+                commonness: 0,
+                addon_name: "BloodAddon",
+            },
+        ]
+        let merged_text = merge_rooms_ini(stock_text, custom)
+        assert merged_text.contains("Mesh Path = ..\\..\\addons\\BloodAddon\\rooms\\room2_blood_lab\\room2_blood_lab.rmesh")
+        assert merged_text.contains("SpecialClip = 1")
+
+        let merged_sections = parse_ini(merged_text)
+        // 121 stock (1 replaced in place) + 1 appended = 122 sections!
+        assert merged_sections.len() == 122
+        assert merged_sections[0].name == "room ambience"
+        assert rooms_ini_commonness_sum(merged_sections, 1, "2") == 365
+    }
+}
+
+test "parse real CB2 materials.ini covering all 16 PBR keys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let inst = discover_cb2_install("")
+        if inst.materials_ini.is_empty() {
+            return
+        }
+        let mat_text = std.sys.Fs.read_text(inst.materials_ini)?
+        let mats = parse_materials_ini(mat_text)
+        assert mats.len() == 465
+
+        let n_normal: u64 = 0
+        let n_rm: u64 = 0
+        let n_orm: u64 = 0
+        let n_emissive: u64 = 0
+        let n_height: u64 = 0
+        let n_transparent: u64 = 0
+        let n_masked: u64 = 0
+        let n_emissivecolor: u64 = 0
+        let n_reactblackout: u64 = 0
+        let n_animated: u64 = 0
+        let n_envmap: u64 = 0
+        let n_envmapadd: u64 = 0
+        let n_type: u64 = 0
+        let n_stepsound: u64 = 0
+        let found_whitewall = false
+
+        for m in mats {
+            if !m.normal.is_empty() { n_normal += 1 }
+            if !m.roughmetalmap.is_empty() { n_rm += 1 }
+            if !m.ormmap.is_empty() { n_orm += 1 }
+            if !m.emissive.is_empty() { n_emissive += 1 }
+            if !m.heightmap.is_empty() { n_height += 1 }
+            if m.transparent { n_transparent += 1 }
+            if m.masked { n_masked += 1 }
+            if m.emissivecolor { n_emissivecolor += 1 }
+            if m.reactblackout { n_reactblackout += 1 }
+            if !m.animated.is_empty() { n_animated += 1 }
+            if !m.envmap.is_empty() { n_envmap += 1 }
+            if m.envmapadd { n_envmapadd += 1 }
+            if m.material_type != 0 { n_type += 1 }
+            if m.stepsound != 0 { n_stepsound += 1 }
+            if m.texture == "whitewall.png" {
+                found_whitewall = true
+                assert !m.normal.is_empty() || !m.roughmetalmap.is_empty() || !m.ormmap.is_empty()
+            }
+        }
+
+        assert found_whitewall
+        assert n_normal >= 200
+        assert n_rm >= 100
+        assert n_orm >= 1
+        assert n_emissive >= 20
+        assert n_height >= 1
+        assert n_transparent >= 1
+        assert n_masked >= 1
+        assert n_emissivecolor >= 1
+        assert n_reactblackout >= 1
+        assert n_animated >= 1
+        assert n_envmap >= 1
+        assert n_envmapadd >= 1
+        assert n_type >= 10
+        assert n_stepsound >= 5
+    }
+}
+
+test "encode_obj outputs valid Wavefront OBJ geometry" {
+    let surf = cbrx.schema.RawSurface {
+        id: "surf_1",
+        name: "floor_quad",
+        texture: "concretefloor.jpg",
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+                uv: cbrx.math.Vec2.new(0.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(64.0, 0.0, 0.0),
+                uv: cbrx.math.Vec2.new(1.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(64.0, 0.0, 64.0),
+                uv: cbrx.math.Vec2.new(1.0, 1.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(0.0, 0.0, 64.0),
+                uv: cbrx.math.Vec2.new(0.0, 1.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+    }
+
+    let obj = encode_obj([surf])
+    assert obj.contains("o floor_quad\n")
+    assert obj.contains("usemtl concretefloor.jpg\n")
+    assert obj.contains("v 64 0 64\n") || obj.contains("v 64.0 0.0 64.0\n")
+    assert obj.contains("vt 1 1\n") || obj.contains("vt 1.0 1.0\n")
+    assert obj.contains("vn 0 1 0\n") || obj.contains("vn 0.0 1.0 0.0\n")
+    assert obj.contains("f 1/1/1 2/2/2 3/3/3\n")
+    assert obj.contains("f 1/1/1 3/3/3 4/4/4\n")
+}
+
+test "parse_steam_library_folders_vdf extracts and unescapes library paths" {
+    let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Games\\\\SteamLibrary\\\\\"\n\t\t\"apps\"\n\t\t{\n\t\t\t\"12345\"\t\t\"999\"\n\t\t}\n\t}\n}\n"
+    let libs = parse_steam_library_folders_vdf(vdf)
+    assert libs.len() == 2
+    assert libs[0] == "C:\\Program Files (x86)\\Steam"
+    assert libs[1] == "D:\\Games\\SteamLibrary"
+}
+
+priv fn test_b3d_chunk(tag: str, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_str(tag)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+priv fn test_b3d_push_f32(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u32_le(std.f32.to_bits(v.to_f32()))
+}
+
+priv fn test_b3d_push_cstr(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+test "decode_b3d decodes synthetic BB3D with TEXS, BRUS, nested NODE, MESH, VRTS, TRIS" {
+    // TEXS chunk: one texture "GFX\Map\Props\crate.png"
+    let texs_body = std.bytes.Bytes.new()
+    test_b3d_push_cstr(mut texs_body, "GFX\\Map\\Props\\crate.png")
+    texs_body.push_u32_le(1) // flags
+    texs_body.push_u32_le(2) // blend
+    test_b3d_push_f32(mut texs_body, 0.0) // x_pos
+    test_b3d_push_f32(mut texs_body, 0.0) // y_pos
+    test_b3d_push_f32(mut texs_body, 1.0) // x_scale
+    test_b3d_push_f32(mut texs_body, 1.0) // y_scale
+    test_b3d_push_f32(mut texs_body, 0.0) // rotation
+    let texs_chunk = test_b3d_chunk("TEXS", texs_body)
+
+    // BRUS chunk: n_texs=1, brush "crate_mat" referencing texture 0
+    let brus_body = std.bytes.Bytes.new()
+    brus_body.push_u32_le(1) // n_texs
+    test_b3d_push_cstr(mut brus_body, "crate_mat")
+    test_b3d_push_f32(mut brus_body, 1.0) // r
+    test_b3d_push_f32(mut brus_body, 1.0) // g
+    test_b3d_push_f32(mut brus_body, 1.0) // b
+    test_b3d_push_f32(mut brus_body, 1.0) // a
+    test_b3d_push_f32(mut brus_body, 0.0) // shininess
+    brus_body.push_u32_le(1) // blend
+    brus_body.push_u32_le(0) // fx
+    brus_body.push_u32_le(0) // tex_id[0] = 0
+    let brus_chunk = test_b3d_chunk("BRUS", brus_body)
+
+    // VRTS chunk: flags=1 (normals), tex_coord_sets=1, tex_coord_set_size=2, 3 vertices
+    let vrts_body = std.bytes.Bytes.new()
+    vrts_body.push_u32_le(1) // flags = normals
+    vrts_body.push_u32_le(1) // tex_coord_sets
+    vrts_body.push_u32_le(2) // tex_coord_set_size
+    // v0: (0,0,0), n=(0,1,0), uv=(0,0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 1.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    // v1: (1,0,0), n=(0,1,0), uv=(1,0)
+    test_b3d_push_f32(mut vrts_body, 1.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 1.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 1.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    // v2: (0,0,1), n=(0,1,0), uv=(0,1)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 1.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 1.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 0.0)
+    test_b3d_push_f32(mut vrts_body, 1.0)
+    let vrts_chunk = test_b3d_chunk("VRTS", vrts_body)
+
+    // TRIS chunk: brush_id=0, 1 triangle (0,1,2)
+    let tris_body = std.bytes.Bytes.new()
+    tris_body.push_u32_le(0) // brush_id
+    tris_body.push_u32_le(0)
+    tris_body.push_u32_le(1)
+    tris_body.push_u32_le(2)
+    let tris_chunk = test_b3d_chunk("TRIS", tris_body)
+
+    // MESH chunk: default brush -1 + VRTS + TRIS
+    let mesh_body = std.bytes.Bytes.new()
+    mesh_body.push_u32_le(0xFFFFFFFFu32) // -1
+    mesh_body.push_bytes(vrts_chunk)
+    mesh_body.push_bytes(tris_chunk)
+    let mesh_chunk = test_b3d_chunk("MESH", mesh_body)
+
+    // Child NODE with scale (2,2,2) and pos (1,0,0)
+    let child_body = std.bytes.Bytes.new()
+    test_b3d_push_cstr(mut child_body, "crate_mesh")
+    test_b3d_push_f32(mut child_body, 1.0)
+    test_b3d_push_f32(mut child_body, 0.0)
+    test_b3d_push_f32(mut child_body, 0.0)
+    test_b3d_push_f32(mut child_body, 2.0)
+    test_b3d_push_f32(mut child_body, 2.0)
+    test_b3d_push_f32(mut child_body, 2.0)
+    test_b3d_push_f32(mut child_body, 1.0) // qw
+    test_b3d_push_f32(mut child_body, 0.0) // qx
+    test_b3d_push_f32(mut child_body, 0.0) // qy
+    test_b3d_push_f32(mut child_body, 0.0) // qz
+    child_body.push_bytes(mesh_chunk)
+    let child_node = test_b3d_chunk("NODE", child_body)
+
+    // Unknown ANIM chunk to verify safe skipping
+    let anim_body = std.bytes.Bytes.new()
+    anim_body.push_u32_le(0)
+    anim_body.push_u32_le(30)
+    test_b3d_push_f32(mut anim_body, 60.0)
+    let anim_chunk = test_b3d_chunk("ANIM", anim_body)
+
+    // Parent root NODE with translation (10, 5, 0), scale (1,1,1), identity quat
+    let root_body = std.bytes.Bytes.new()
+    test_b3d_push_cstr(mut root_body, "root")
+    test_b3d_push_f32(mut root_body, 10.0)
+    test_b3d_push_f32(mut root_body, 5.0)
+    test_b3d_push_f32(mut root_body, 0.0)
+    test_b3d_push_f32(mut root_body, 1.0)
+    test_b3d_push_f32(mut root_body, 1.0)
+    test_b3d_push_f32(mut root_body, 1.0)
+    test_b3d_push_f32(mut root_body, 1.0)
+    test_b3d_push_f32(mut root_body, 0.0)
+    test_b3d_push_f32(mut root_body, 0.0)
+    test_b3d_push_f32(mut root_body, 0.0)
+    root_body.push_bytes(anim_chunk)
+    root_body.push_bytes(child_node)
+    let root_node = test_b3d_chunk("NODE", root_body)
+
+    // Root BB3D container
+    let bb3d_body = std.bytes.Bytes.new()
+    bb3d_body.push_u32_le(1) // version 1
+    bb3d_body.push_bytes(texs_chunk)
+    bb3d_body.push_bytes(brus_chunk)
+    bb3d_body.push_bytes(root_node)
+    let file_bytes = test_b3d_chunk("BB3D", bb3d_body)
+
+    let mesh = decode_b3d(file_bytes, "synthetic_crate")?
+    assert mesh.name == "synthetic_crate"
+    assert mesh.surfaces.len() == 1
+    let s = mesh.surfaces[0]
+    assert s.texture == "crate.png"
+    assert s.vertices.len() == 3
+    assert s.indices.len() == 3
+    // v0 local (0,0,0) -> child (1,0,0) -> parent (11,5,0)
+    assert s.vertices[0].pos.approx_eq(cbrx.math.Vec3.new(11.0, 5.0, 0.0), 0.001)
+    // v1 local (1,0,0) -> child (3,0,0) -> parent (13,5,0)
+    assert s.vertices[1].pos.approx_eq(cbrx.math.Vec3.new(13.0, 5.0, 0.0), 0.001)
+    // v2 local (0,0,1) -> child (1,0,2) -> parent (11,5,2)
+    assert s.vertices[2].pos.approx_eq(cbrx.math.Vec3.new(11.0, 5.0, 2.0), 0.001)
+    assert s.vertices[0].normal.approx_eq(cbrx.math.Vec3.unit_y(), 0.001)
+    assert !mesh.bounds.is_empty()
+    assert mesh.bounds.min.approx_eq(cbrx.math.Vec3.new(11.0, 5.0, 0.0), 0.001)
+    assert mesh.bounds.max.approx_eq(cbrx.math.Vec3.new(13.0, 5.0, 2.0), 0.001)
+}
+
+test "discover_cb2_install and decode real CB2 b3d props" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let inst = discover_cb2_install("")
+        if inst.props_dir.is_empty() {
+            return
+        }
+        let props = list_cb2_props(inst)
+        assert props.len() >= 20
+
+        let decoded_nonempty: u64 = 0
+        let limit = if props.len() > 25 { 25 } else { props.len() }
+        for i in 0..limit {
+            let entry = props[i]
+            let bytes = std.sys.Fs.read(entry.full_path)?
+            let mesh = decode_b3d(bytes, entry.name)?
+            let verts: u64 = 0
+            let tris: u64 = 0
+            for s in mesh.surfaces {
+                verts += s.vertices.len()
+                tris += s.indices.len() / 3
+            }
+            if verts > 0 && tris > 0 {
+                assert !mesh.bounds.is_empty()
+                decoded_nonempty += 1
+            }
+        }
+        assert decoded_nonempty >= 20
+
+        let rooms = list_cb2_rooms(inst)
+        assert !rooms.is_empty()
+        let textures = list_cb2_textures(inst)
+        assert !textures.is_empty()
+    }
+}

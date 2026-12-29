@@ -1,0 +1,477 @@
+namespace cbrx.spatial
+
+test "lcz hallway shell doorways waypoints floor ceiling los and lighting" {
+    let doc = cbrx.schema.RoomDocument.new("lcz_hall_test", .Lcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+    let idx = build_index(doc)
+
+    assert !idx.tris.is_empty()
+    assert idx.brush_bounds.len() == doc.brushes.len()
+    assert !idx.bvh_nodes.is_empty()
+
+    // Floor at Y = 0 and LCZ ceiling at Y = 800.
+    let floor_y = floor_height_below(idx, cbrx.math.Vec3.new(0.0, 64.0, 0.0), 256.0)
+    assert floor_y is .Some(fy) && std.f64.abs(fy - 0.0) < 0.01
+
+    let floor_contact = floor_height_below(idx, cbrx.math.Vec3.new(0.0, 0.0, 0.0), 64.0)
+    assert floor_contact is .Some(fyc) && std.f64.abs(fyc - 0.0) < 0.01
+
+    let ceil_y = ceiling_height_above(idx, cbrx.math.Vec3.new(0.0, 64.0, 0.0), 1000.0)
+    assert ceil_y is .Some(cy) && std.f64.abs(cy - 800.0) < 0.01
+
+    // Clear line of sight straight through from South doorway entrance to North doorway entrance.
+    let south_eye = cbrx.math.Vec3.new(0.0, 160.0, -1000.0)
+    let north_eye = cbrx.math.Vec3.new(0.0, 160.0, 1000.0)
+    assert has_line_of_sight(idx, south_eye, north_eye)
+
+    // Capsule clearance at room center and inside the doorway opening, blocked at wall edge.
+    assert is_capsule_clear(idx, cbrx.math.Vec3.new(0.0, 0.0, 0.0), 32.0, 160.0)
+    assert is_capsule_clear(idx, cbrx.math.Vec3.new(0.0, 0.0, -1016.0), 32.0, 160.0)
+    assert !is_capsule_clear(idx, cbrx.math.Vec3.new(250.0, 0.0, 0.0), 32.0, 160.0)
+
+    // Open doorways & exit waypoints for North and South.
+    let doors = check_doorway_sockets(doc, idx)
+    assert doors.len() == 2
+    for d in doors {
+        assert d.open_clearance
+        assert d.has_exit_waypoint
+        assert d.blocked_by.is_empty()
+    }
+
+    // Connected navigation graph & zero unexpected overlaps.
+    assert check_waypoint_connectivity(doc, idx)
+    let overlaps = detect_brush_overlaps(doc)
+    assert overlaps.is_empty()
+
+    // Healthy starter lighting stats.
+    let stats = estimate_lighting_stats(doc, idx)
+    assert stats.sample_count > 0
+    assert stats.spotlight_count == 1
+    assert stats.probe_count == 1
+    assert stats.mean_luminance > 0.05
+    assert stats.dark_ratio < 0.75
+    assert stats.bright_ratio < 0.05
+    assert stats.contrast_ratio > 1.0
+}
+
+test "hcz cross shell doorways waypoints floor ceiling los overlaps and lighting" {
+    let doc = cbrx.schema.RoomDocument.new("hcz_cross_test", .Hcz, .Cross)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+    let idx = build_index(doc)
+
+    // Floor at Y = 0 and HCZ ceiling at Y = 384.
+    let floor_y = floor_height_below(idx, cbrx.math.Vec3.new(0.0, 64.0, 0.0), 256.0)
+    assert floor_y is .Some(fy) && std.f64.abs(fy - 0.0) < 0.01
+
+    let ceil_y = ceiling_height_above(idx, cbrx.math.Vec3.new(0.0, 64.0, 0.0), 500.0)
+    assert ceil_y is .Some(cy) && std.f64.abs(cy - 384.0) < 0.01
+
+    // Clear sightlines along both N-S and E-W axes, blocked diagonally around corners.
+    assert has_line_of_sight(
+        idx,
+        cbrx.math.Vec3.new(0.0, 160.0, -1000.0),
+        cbrx.math.Vec3.new(0.0, 160.0, 1000.0),
+    )
+    assert has_line_of_sight(
+        idx,
+        cbrx.math.Vec3.new(-1000.0, 160.0, 0.0),
+        cbrx.math.Vec3.new(1000.0, 160.0, 0.0),
+    )
+    assert !has_line_of_sight(
+        idx,
+        cbrx.math.Vec3.new(0.0, 160.0, -640.0),
+        cbrx.math.Vec3.new(640.0, 160.0, 0.0),
+    )
+
+    // All 4 canonical Cross doorways open with exit waypoints.
+    let doors = check_doorway_sockets(doc, idx)
+    assert doors.len() == 4
+    for d in doors {
+        assert d.open_clearance
+        assert d.has_exit_waypoint
+        assert d.blocked_by.is_empty()
+    }
+
+    assert check_waypoint_connectivity(doc, idx)
+    assert detect_brush_overlaps(doc).is_empty()
+
+    let stats = estimate_lighting_stats(doc, idx)
+    assert stats.sample_count > 0
+    assert stats.spotlight_count == 1
+    assert stats.probe_count == 1
+    assert stats.mean_luminance > 0.1
+    assert stats.dark_ratio < 0.7
+    assert stats.bright_ratio < 0.05
+    assert stats.contrast_ratio > 1.0
+}
+
+test "blocking wall in south doorway reports blocked_by brush id" {
+    let doc = cbrx.schema.RoomDocument.new("blocked_hall", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    let blocker = cbrx.csg.make_uniform_box(
+        "south_blocker_wall",
+        cbrx.math.Vec3.new(-120.0, 0.0, -1020.0),
+        cbrx.math.Vec3.new(120.0, 320.0, -980.0),
+        "metal3.jpg",
+    )
+    doc.brushes.push(blocker)
+
+    let idx = build_index(doc)
+    let doors = check_doorway_sockets(doc, idx)
+    assert doors.len() == 2
+
+    let found_south = false
+    let found_north = false
+    for d in doors {
+        if d.side == .South {
+            found_south = true
+            assert !d.open_clearance
+            assert d.blocked_by == "south_blocker_wall"
+        } else if d.side == .North {
+            found_north = true
+            assert d.open_clearance
+            assert d.blocked_by.is_empty()
+        }
+    }
+    assert found_south && found_north
+}
+
+test "removing all lights yields dark_ratio 1.0" {
+    let doc = cbrx.schema.RoomDocument.new("pitch_black_hall", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Strip all Light and Spotlight entities while keeping waypoints and reflection probe.
+    let kept: Vec<cbrx.schema.Entity> = []
+    for ent in doc.entities {
+        let is_light = match ent.kind {
+            .Light(_) => true
+            .Spotlight(_) => true
+            _ => false
+        }
+        if !is_light {
+            kept.push(ent.clone())
+        }
+    }
+    doc.entities = kept
+
+    let idx = build_index(doc)
+    let stats = estimate_lighting_stats(doc, idx)
+    assert stats.sample_count > 0
+    assert stats.light_count == 0
+    assert stats.spotlight_count == 0
+    assert stats.probe_count == 1
+    assert std.f64.abs(stats.dark_ratio - 1.0) < 0.0001
+    assert std.f64.abs(stats.mean_luminance) < 0.0001
+    assert std.f64.abs(stats.bright_ratio) < 0.0001
+}
+
+test "overlapping boxes and coplanar z-fighting trigger detect_brush_overlaps" {
+    let doc = cbrx.schema.RoomDocument.new("overlap_test", .Lcz, .Hallway)
+
+    // Pair 1: volumetric overlap with mismatched heights (non-coplanar).
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "box_a",
+        cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(100.0, 100.0, 100.0),
+        "whitewall.png",
+    ))
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "box_b",
+        cbrx.math.Vec3.new(50.0, 20.0, 50.0),
+        cbrx.math.Vec3.new(150.0, 80.0, 150.0),
+        "whitewall.png",
+    ))
+
+    let overlaps = detect_brush_overlaps(doc)
+    assert overlaps.len() == 1
+    assert overlaps[0].a_id == "box_a"
+    assert overlaps[0].b_id == "box_b"
+    assert !overlaps[0].is_coplanar
+    assert overlaps[0].overlap_bounds.min.approx_eq(cbrx.math.Vec3.new(50.0, 20.0, 50.0), 0.1)
+    assert overlaps[0].overlap_bounds.max.approx_eq(cbrx.math.Vec3.new(100.0, 80.0, 100.0), 0.1)
+
+    // Pair 2: flush coplanar z-fighting decal sharing the exact same Y=0..100 faces.
+    let doc2 = cbrx.schema.RoomDocument.new("zfight_test", .Lcz, .Hallway)
+    doc2.brushes.push(cbrx.csg.make_uniform_box(
+        "wall_a",
+        cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(128.0, 128.0, 16.0),
+        "whitewall.png",
+    ))
+    doc2.brushes.push(cbrx.csg.make_uniform_box(
+        "wall_b",
+        cbrx.math.Vec3.new(64.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(192.0, 128.0, 16.0),
+        "metal3.jpg",
+    ))
+    let zfights = detect_brush_overlaps(doc2)
+    assert zfights.len() == 1
+    assert zfights[0].a_id == "wall_a"
+    assert zfights[0].b_id == "wall_b"
+    assert zfights[0].is_coplanar
+}
+
+test "wall dividing room disconnects waypoints and casts lighting shadows" {
+    let doc = cbrx.schema.RoomDocument.new("split_hall", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Add a full-width partition wall at Z = -320 separating South waypoint from center.
+    let divider = cbrx.csg.make_uniform_box(
+        "divider_wall",
+        cbrx.math.Vec3.new(-256.0, 0.0, -328.0),
+        cbrx.math.Vec3.new(256.0, 384.0, -312.0),
+        "metal3.jpg",
+    )
+    doc.brushes.push(divider)
+
+    let idx = build_index(doc)
+    assert !check_waypoint_connectivity(doc, idx)
+
+    // Shadow occlusion: point on South side of divider cannot see the center spotlight.
+    let south_pt = cbrx.math.Vec3.new(0.0, 64.0, -500.0)
+    let north_pt = cbrx.math.Vec3.new(0.0, 64.0, 500.0)
+    let lum_south = sample_point_luminance(doc, idx, south_pt)
+    let lum_north = sample_point_luminance(doc, idx, north_pt)
+    assert lum_south < 0.0001
+    assert lum_north > 0.1
+}
+
+test "raycast collision_only filter and raw surface indexing" {
+    let doc = cbrx.schema.RoomDocument.new("raw_surf_test", .Lcz, .Custom)
+
+    // Visual-only non-colliding brush closer to ray origin.
+    let vis_only = cbrx.csg.make_uniform_box(
+        "vis_panel",
+        cbrx.math.Vec3.new(-64.0, 0.0, 96.0),
+        cbrx.math.Vec3.new(64.0, 128.0, 104.0),
+        "glass.png",
+    )
+    vis_only.solid_collision = false
+    doc.brushes.push(vis_only)
+
+    // Solid collision RawSurface further behind at Z = 200.
+    doc.raw_surfaces.push(cbrx.schema.RawSurface {
+        id: "raw_back_wall",
+        collision: true,
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-100.0, 0.0, 200.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(100.0, 0.0, 200.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(100.0, 200.0, 200.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(-100.0, 200.0, 200.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.new(0.0, 0.0, -1.0),
+            },
+        ],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+    })
+
+    let idx = build_index(doc)
+    let ray = cbrx.math.Ray {
+        origin: cbrx.math.Vec3.new(0.0, 64.0, 0.0),
+        dir: cbrx.math.Vec3.unit_z(),
+    }
+
+    // Visual + collision ray hits visual panel at Z = 96.
+    let hit_all = raycast(idx, ray, 500.0, false)
+    assert hit_all is .Some(h1) && h1.source_id == "vis_panel" && std.f64.abs(h1.distance - 96.0) < 0.01
+
+    // Collision-only ray passes through visual panel and hits RawSurface at Z = 200.
+    let hit_col = raycast(idx, ray, 500.0, true)
+    assert hit_col is .Some(h2) && h2.source_id == "raw_back_wall" && std.f64.abs(h2.distance - 200.0) < 0.01
+}
+
+test "all cb2 shapes and full-cell rooms pass doorways waypoints and overlaps" {
+    let shapes: Vec<cbrx.schema.RoomShape> = [.DeadEnd, .Hallway, .Corner, .TJunction, .Cross]
+    for shape in shapes {
+        let corridor = cbrx.schema.RoomDocument.new("corr_room", .Ez, shape)
+        cbrx.csg.build_cb2_room_shell(mut corridor, 16.0, 256.0)
+        let idx_c = build_index(corridor)
+        let doors_c = check_doorway_sockets(corridor, idx_c)
+        assert doors_c.len() == shape.exit_sides().len()
+        for d in doors_c {
+            assert d.open_clearance
+            assert d.has_exit_waypoint
+            assert d.blocked_by.is_empty()
+        }
+        assert check_waypoint_connectivity(corridor, idx_c)
+        assert detect_brush_overlaps(corridor).is_empty()
+
+        let full = cbrx.schema.RoomDocument.new("full_room", .Lcz, shape)
+        cbrx.csg.build_cb2_room_shell(mut full, 16.0, 1024.0)
+        let idx_f = build_index(full)
+        let doors_f = check_doorway_sockets(full, idx_f)
+        assert doors_f.len() == shape.exit_sides().len()
+        for d in doors_f {
+            assert d.open_clearance
+            assert d.has_exit_waypoint
+        }
+        assert check_waypoint_connectivity(full, idx_f)
+        assert detect_brush_overlaps(full).is_empty()
+    }
+}
+
+test "missing exit waypoint and flush abutting boxes edge cases" {
+    let doc = cbrx.schema.RoomDocument.new("missing_wp", .Hcz, .DeadEnd)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Remove the South exit waypoint while keeping the center waypoint.
+    let kept: Vec<cbrx.schema.Entity> = []
+    for ent in doc.entities {
+        if ent.name != "waypoint_south" {
+            kept.push(ent.clone())
+        }
+    }
+    doc.entities = kept
+
+    let idx = build_index(doc)
+    let doors = check_doorway_sockets(doc, idx)
+    assert doors.len() == 1
+    assert doors[0].side == .South
+    assert doors[0].open_clearance
+    assert !doors[0].has_exit_waypoint
+
+    // Flush abutting boxes (touching along X = 100 and Y = 100) produce zero overlap findings.
+    let abutting = cbrx.schema.RoomDocument.new("abut_test", .Lcz, .Custom)
+    abutting.brushes.push(cbrx.csg.make_uniform_box(
+        "left_b",
+        cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(100.0, 100.0, 100.0),
+        "whitewall.png",
+    ))
+    abutting.brushes.push(cbrx.csg.make_uniform_box(
+        "right_b",
+        cbrx.math.Vec3.new(100.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(200.0, 100.0, 100.0),
+        "whitewall.png",
+    ))
+    abutting.brushes.push(cbrx.csg.make_uniform_box(
+        "top_b",
+        cbrx.math.Vec3.new(0.0, 100.0, 0.0),
+        cbrx.math.Vec3.new(100.0, 200.0, 100.0),
+        "whitewall.png",
+    ))
+    assert detect_brush_overlaps(abutting).is_empty()
+}
+
+test "capsule clearance handles solid interior low ceiling and non-colliding brush" {
+    let doc = cbrx.schema.RoomDocument.new("capsule_test", .Hcz, .Custom)
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "giant_solid",
+        cbrx.math.Vec3.new(-500.0, 0.0, -500.0),
+        cbrx.math.Vec3.new(500.0, 500.0, 500.0),
+        "metal3.jpg",
+    ))
+    let vis_only = cbrx.csg.make_uniform_box(
+        "ghost_box",
+        cbrx.math.Vec3.new(680.0, 0.0, -20.0),
+        cbrx.math.Vec3.new(720.0, 160.0, 20.0),
+        "glass.png",
+    )
+    vis_only.solid_collision = false
+    doc.brushes.push(vis_only)
+
+    doc.brushes.push(cbrx.csg.make_uniform_box(
+        "low_ceiling",
+        cbrx.math.Vec3.new(900.0, 120.0, -100.0),
+        cbrx.math.Vec3.new(1100.0, 136.0, 100.0),
+        "ceiling.jpg",
+    ))
+
+    let idx = build_index(doc)
+    // Buried completely inside giant_solid -> blocked.
+    assert !is_capsule_clear(idx, cbrx.math.Vec3.new(0.0, 100.0, 0.0), 32.0, 160.0)
+    // Standing inside non-colliding visual brush -> clear.
+    assert is_capsule_clear(idx, cbrx.math.Vec3.new(700.0, 0.0, 0.0), 32.0, 160.0)
+    // Standing beneath low ceiling (height 160 > 120) -> blocked; crouched (height 100 < 120) -> clear.
+    assert !is_capsule_clear(idx, cbrx.math.Vec3.new(1000.0, 0.0, 0.0), 32.0, 160.0)
+    assert is_capsule_clear(idx, cbrx.math.Vec3.new(1000.0, 0.0, 0.0), 32.0, 100.0)
+}
+
+test "point lights overexposure upward spotlight and json round-trip" {
+    let doc = cbrx.schema.RoomDocument.new("bright_hall", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    // Add two high-intensity point lights near center to trigger overexposure (> 0.95).
+    doc.entities.push(cbrx.schema.Entity {
+        id: "bright_1",
+        pos: cbrx.math.Vec3.new(0.0, 128.0, 0.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 600.0,
+            intensity: 1.5,
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "bright_2",
+        pos: cbrx.math.Vec3.new(0.0, 128.0, 128.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 600.0,
+            intensity: 1.5,
+        }),
+    })
+
+    let idx = build_index(doc)
+    let stats = estimate_lighting_stats(doc, idx)
+    assert stats.light_count == 2
+    assert stats.spotlight_count == 1
+    assert stats.bright_ratio > 0.0
+    assert stats.mean_luminance > 0.4
+
+    // Upward-pointing spotlight illuminates nothing at floor Y = 64.
+    let up_doc = cbrx.schema.RoomDocument.new("up_spot", .Hcz, .Hallway)
+    cbrx.csg.build_cb2_room_shell(mut up_doc, 16.0, 256.0)
+    let up_ents: Vec<cbrx.schema.Entity> = [
+        cbrx.schema.Entity {
+            id: "spot_up",
+            pos: cbrx.math.Vec3.new(0.0, 368.0, 0.0),
+            kind: .Spotlight(cbrx.schema.SpotlightData {
+                range: 900.0,
+                intensity: 1.0,
+                pitch: 90.0,
+                outer_cone_angle: 120.0,
+            }),
+        },
+    ]
+    up_doc.entities = up_ents
+    let up_stats = estimate_lighting_stats(up_doc, build_index(up_doc))
+    assert std.f64.abs(up_stats.dark_ratio - 1.0) < 0.0001
+
+    // JSON round-trip on exported Json structs.
+    let stats_json = std.json.encode(stats)
+    let stats_dec = std.json.decode<LightingStats>(stats_json)?
+    assert stats_dec.sample_count == stats.sample_count
+    assert stats_dec.light_count == 2
+
+    let hit = RayHit {
+        distance: 42.5,
+        point: cbrx.math.Vec3.new(1.0, 2.0, 3.0),
+        normal: cbrx.math.Vec3.unit_y(),
+        source_id: "brush_1",
+    }
+    let hit_dec = std.json.decode<RayHit>(std.json.encode(hit))?
+    assert hit_dec.source_id == "brush_1"
+    assert std.f64.abs(hit_dec.distance - 42.5) < 0.0001
+
+    // Manual SpatialIndex without BVH falls back cleanly to linear scan.
+    let manual_idx = SpatialIndex {
+        bounds: idx.bounds,
+        tris: idx.tris.clone(),
+        brush_bounds: idx.brush_bounds.clone(),
+    }
+    assert manual_idx.bvh_nodes.is_empty()
+    let manual_floor = floor_height_below(manual_idx, cbrx.math.Vec3.new(0.0, 64.0, 0.0), 256.0)
+    assert manual_floor is .Some(mfy) && std.f64.abs(mfy - 0.0) < 0.01
+}

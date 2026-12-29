@@ -1,0 +1,699 @@
+namespace cbrx.csg
+
+/// Reconstructed convex polygon for one face of a CSG brush.
+@derive(Show)
+pub struct FacePoly {
+    pub face_index: u64
+    pub vertices: Vec<cbrx.math.Vec3>
+    pub normal: cbrx.math.Vec3
+}
+
+/// Which side(s) of a clipping plane to retain in `clip_brush`.
+@derive(Copy, Eq, Show)
+pub enum ClipKeep {
+    Front
+    Back
+    Both
+}
+
+priv const PLANE_EPS: f64 = 0.01
+priv const VERTEX_DEDUP_EPS: f64 = 0.01
+priv const MIN_POLY_AREA: f64 = 0.0001
+priv const MIN_BRUSH_VOLUME: f64 = 0.01
+priv const DEFAULT_TEX_SIZE: f64 = 256.0
+
+/// Standard world-aligned planar UV axes (Valve / CBRE-EX box projection in Y-up LHS).
+pub fn default_uv_axes(normal: cbrx.math.Vec3) -> (cbrx.math.Vec3, cbrx.math.Vec3) {
+    let ax = std.f64.abs(normal.x)
+    let ay = std.f64.abs(normal.y)
+    let az = std.f64.abs(normal.z)
+    if ay >= ax && ay >= az {
+        return (cbrx.math.Vec3.new(1.0, 0.0, 0.0), cbrx.math.Vec3.new(0.0, 0.0, -1.0))
+    }
+    if ax >= ay && ax >= az {
+        return (cbrx.math.Vec3.new(0.0, 0.0, 1.0), cbrx.math.Vec3.new(0.0, -1.0, 0.0))
+    }
+    (cbrx.math.Vec3.new(1.0, 0.0, 0.0), cbrx.math.Vec3.new(0.0, -1.0, 0.0))
+}
+
+/// Project a world-space point onto planar UV coordinates for a brush face material.
+pub fn project_uv(
+    pos: cbrx.math.Vec3,
+    mat: cbrx.schema.FaceMaterial,
+    tex_w: f64,
+    tex_h: f64,
+) -> cbrx.math.Vec2 {
+    let tw = if std.f64.abs(tex_w) < 0.0001 { DEFAULT_TEX_SIZE } else { tex_w }
+    let th = if std.f64.abs(tex_h) < 0.0001 { DEFAULT_TEX_SIZE } else { tex_h }
+    let us = if std.f64.abs(mat.u_scale) < 0.000001 { 1.0 } else { mat.u_scale }
+    let vs = if std.f64.abs(mat.v_scale) < 0.000001 { 1.0 } else { mat.v_scale }
+
+    let raw_u = pos.dot(mat.u_axis)
+    let raw_v = pos.dot(mat.v_axis)
+
+    let rot_u = if std.f64.abs(mat.rotation) > 0.000001 {
+        let rad = cbrx.math.deg_to_rad(mat.rotation)
+        raw_u * std.f64.cos(rad) - raw_v * std.f64.sin(rad)
+    } else {
+        raw_u
+    }
+    let rot_v = if std.f64.abs(mat.rotation) > 0.000001 {
+        let rad = cbrx.math.deg_to_rad(mat.rotation)
+        raw_u * std.f64.sin(rad) + raw_v * std.f64.cos(rad)
+    } else {
+        raw_v
+    }
+
+    let u = (rot_u / us + mat.u_shift) / tw
+    let v = (rot_v / vs + mat.v_shift) / th
+    cbrx.math.Vec2.new(u, v)
+}
+
+priv fn make_face(plane: cbrx.math.Plane, texture: str) -> cbrx.schema.BrushFace {
+    let (u_axis, v_axis) = default_uv_axes(plane.normal)
+    cbrx.schema.BrushFace {
+        plane,
+        material: cbrx.schema.FaceMaterial {
+            texture: texture.clone(),
+            u_axis,
+            v_axis,
+        },
+    }
+}
+
+priv fn make_cap_face(
+    plane: cbrx.math.Plane,
+    template: cbrx.schema.FaceMaterial,
+) -> cbrx.schema.BrushFace {
+    let (u_axis, v_axis) = default_uv_axes(plane.normal)
+    cbrx.schema.BrushFace {
+        plane,
+        material: cbrx.schema.FaceMaterial {
+            texture: template.texture.clone(),
+            alpha: template.alpha,
+            tool_role: template.tool_role.clone(),
+            u_axis,
+            v_axis,
+            u_scale: template.u_scale,
+            v_scale: template.v_scale,
+        },
+    }
+}
+
+priv fn planes_nearly_same(a: cbrx.math.Plane, b: cbrx.math.Plane) -> bool {
+    a.normal.dot(b.normal) > 0.9999 && std.f64.abs(a.dist - b.dist) <= PLANE_EPS
+}
+
+priv fn point_inside_all_planes(p: cbrx.math.Vec3, faces: Vec<cbrx.schema.BrushFace>) -> bool {
+    for f in faces {
+        if f.plane.signed_distance(p) > PLANE_EPS {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_vertex_near(verts: Vec<cbrx.math.Vec3>, p: cbrx.math.Vec3) -> bool {
+    for v in verts {
+        if v.dist(p) <= VERTEX_DEDUP_EPS {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_polygon_ccw(mut verts: Vec<cbrx.math.Vec3>, normal: cbrx.math.Vec3) {
+    let count = verts.len()
+    if count < 3 {
+        return
+    }
+
+    let sum = cbrx.math.Vec3.zero()
+    for v in verts {
+        sum = sum.add(v)
+    }
+    let center = sum.scale(1.0 / count.to_f64())
+
+    let ref_vec = if std.f64.abs(normal.y) < 0.9 {
+        cbrx.math.Vec3.unit_y()
+    } else {
+        cbrx.math.Vec3.unit_x()
+    }
+    let u = ref_vec.cross(normal).normalize()
+    let v = normal.cross(u).normalize()
+
+    let angles: Vec<f64> = Vec.with_capacity(count)
+    for vert in verts {
+        let rel = vert.sub(center)
+        angles.push(std.f64.atan2(rel.dot(v), rel.dot(u)))
+    }
+
+    // Insertion sort ascending by polar angle so (v[i] - v[0]) x (v[i+1] - v[0]) aligns with +normal.
+    let i: u64 = 1
+    while i < count {
+        let key_v = verts[i]
+        let key_a = angles[i]
+        let j = i
+        while j > 0 && angles[j - 1] > key_a {
+            verts[j] = verts[j - 1]
+            angles[j] = angles[j - 1]
+            j -= 1
+        }
+        verts[j] = key_v
+        angles[j] = key_a
+        i += 1
+    }
+}
+
+priv fn polygon_signed_area(verts: Vec<cbrx.math.Vec3>, normal: cbrx.math.Vec3) -> f64 {
+    let count = verts.len()
+    if count < 3 {
+        return 0.0
+    }
+    let v0 = verts[0]
+    let area2: f64 = 0.0
+    for k in 1u64..(count - 1) {
+        let e1 = verts[k].sub(v0)
+        let e2 = verts[k + 1].sub(v0)
+        area2 += e1.cross(e2).dot(normal)
+    }
+    0.5 * area2
+}
+
+/// Reconstruct convex polygon vertices for every surviving face of a CSG brush.
+pub fn build_brush_polygons(brush: cbrx.schema.Brush) -> Vec<FacePoly> {
+    let n = brush.faces.len()
+    if n < 4 {
+        return []
+    }
+
+    let polys: Vec<FacePoly> = []
+    for i in 0u64..n {
+        let pi = brush.faces[i].plane
+        let nlen = pi.normal.len()
+        if nlen < 0.000001 {
+            continue
+        }
+
+        // Skip duplicate coplanar half-spaces already emitted by an earlier face index.
+        let is_dup = for prev in 0u64..i {
+            if planes_nearly_same(brush.faces[prev].plane, pi) {
+                break true
+            }
+        } else {
+            false
+        }
+        if is_dup {
+            continue
+        }
+
+        let verts: Vec<cbrx.math.Vec3> = []
+        for j in 0u64..n {
+            if j == i {
+                continue
+            }
+            let pj = brush.faces[j].plane
+            for k in (j + 1)..n {
+                if k == i {
+                    continue
+                }
+                let pk = brush.faces[k].plane
+                if cbrx.math.intersect_three_planes(pi, pj, pk) is .Some(pt) {
+                    if point_inside_all_planes(pt, brush.faces) {
+                        if !contains_vertex_near(verts, pt) {
+                            verts.push(pt)
+                        }
+                    }
+                }
+            }
+        }
+
+        if verts.len() < 3 {
+            continue
+        }
+
+        let unit_n = pi.normal.normalize()
+        sort_polygon_ccw(mut verts, unit_n)
+        if polygon_signed_area(verts, unit_n) <= MIN_POLY_AREA {
+            continue
+        }
+
+        polys.push(FacePoly {
+            face_index: i,
+            vertices: verts,
+            normal: unit_n,
+        })
+    }
+
+    polys
+}
+
+priv fn is_non_visual_role(role: str) -> bool {
+    role == "remove_face" || role == "invisible_collision" || role == "block_light"
+}
+
+priv fn is_non_collision_role(role: str) -> bool {
+    role == "remove_face" || role == "block_light"
+}
+
+/// Triangulate all visible faces of a brush, grouped by `(texture, alpha)`.
+pub fn triangulate_brush(brush: cbrx.schema.Brush) -> Vec<cbrx.schema.RawSurface> {
+    if !brush.visible {
+        return []
+    }
+
+    let polys = build_brush_polygons(brush)
+    let surfaces: Vec<cbrx.schema.RawSurface> = []
+
+    for poly in polys {
+        let face = brush.faces[poly.face_index]
+        if is_non_visual_role(face.material.tool_role) {
+            continue
+        }
+
+        let found: Option<u64> = .None
+        for si in 0u64..surfaces.len() {
+            if surfaces[si].texture == face.material.texture
+                && surfaces[si].alpha == face.material.alpha
+            {
+                found = .Some(si)
+                break
+            }
+        }
+
+        let surf_idx = if found is .Some(existing) {
+            existing
+        } else {
+            let idx = surfaces.len()
+            surfaces.push(cbrx.schema.RawSurface {
+                id: "${brush.id}_surf_${idx}",
+                name: brush.name.clone(),
+                texture: face.material.texture.clone(),
+                alpha: face.material.alpha,
+                collision: brush.solid_collision,
+                vertices: [],
+                indices: [],
+            })
+            idx
+        }
+
+        let vcount = poly.vertices.len()
+        let base = surfaces[surf_idx].vertices.len().to_u32()
+        for v in poly.vertices {
+            let uv = project_uv(v, face.material, DEFAULT_TEX_SIZE, DEFAULT_TEX_SIZE)
+            surfaces[surf_idx].vertices.push(cbrx.schema.RawVertex {
+                pos: v,
+                uv,
+                normal: poly.normal,
+            })
+        }
+        for k in 1u64..(vcount - 1) {
+            surfaces[surf_idx].indices.push(base)
+            surfaces[surf_idx].indices.push(base + k.to_u32())
+            surfaces[surf_idx].indices.push(base + (k + 1).to_u32())
+        }
+    }
+
+    surfaces
+}
+
+/// Triangulate collision faces of a brush (includes `invisible_collision` and solid faces, skips `remove_face` and `solid_collision == false`).
+pub fn triangulate_brush_collision(brush: cbrx.schema.Brush) -> cbrx.schema.RawSurface {
+    if !brush.solid_collision {
+        return cbrx.schema.RawSurface {
+            id: "${brush.id}_col",
+            name: brush.name.clone(),
+            texture: "",
+            alpha: false,
+            collision: false,
+            vertices: [],
+            indices: [],
+        }
+    }
+
+    let polys = build_brush_polygons(brush)
+    let verts: Vec<cbrx.schema.RawVertex> = []
+    let indices: Vec<u32> = []
+
+    for poly in polys {
+        let face = brush.faces[poly.face_index]
+        if is_non_collision_role(face.material.tool_role) {
+            continue
+        }
+
+        let vcount = poly.vertices.len()
+        let base = verts.len().to_u32()
+        for v in poly.vertices {
+            verts.push(cbrx.schema.RawVertex {
+                pos: v,
+                uv: cbrx.math.Vec2.zero(),
+                normal: poly.normal,
+            })
+        }
+        for k in 1u64..(vcount - 1) {
+            indices.push(base)
+            indices.push(base + k.to_u32())
+            indices.push(base + (k + 1).to_u32())
+        }
+    }
+
+    cbrx.schema.RawSurface {
+        id: "${brush.id}_col",
+        name: brush.name.clone(),
+        texture: "",
+        alpha: false,
+        collision: true,
+        vertices: verts,
+        indices,
+    }
+}
+
+/// Compute the axis-aligned bounding box of a brush from its reconstructed vertices.
+pub fn brush_aabb(brush: cbrx.schema.Brush) -> cbrx.math.Aabb {
+    let polys = build_brush_polygons(brush)
+    let bounds = cbrx.math.Aabb.empty()
+    for poly in polys {
+        for v in poly.vertices {
+            bounds = bounds.include_point(v)
+        }
+    }
+    bounds
+}
+
+/// Compute the combined axis-aligned bounding box of all brushes and raw surfaces in a room document.
+pub fn document_aabb(doc: cbrx.schema.RoomDocument) -> cbrx.math.Aabb {
+    let bounds = cbrx.math.Aabb.empty()
+    for b in doc.brushes {
+        bounds = bounds.union(brush_aabb(b))
+    }
+    for s in doc.raw_surfaces {
+        for v in s.vertices {
+            bounds = bounds.include_point(v.pos)
+        }
+    }
+    bounds
+}
+
+priv fn polygons_volume(polys: Vec<FacePoly>) -> f64 {
+    let origin_sum = cbrx.math.Vec3.zero()
+    let total_verts: u64 = 0
+    for poly in polys {
+        for v in poly.vertices {
+            origin_sum = origin_sum.add(v)
+            total_verts += 1
+        }
+    }
+    if total_verts < 4 {
+        return 0.0
+    }
+    let origin = origin_sum.scale(1.0 / total_verts.to_f64())
+
+    let vol6: f64 = 0.0
+    for poly in polys {
+        let count = poly.vertices.len()
+        if count < 3 {
+            continue
+        }
+        let a = poly.vertices[0].sub(origin)
+        for k in 1u64..(count - 1) {
+            let b = poly.vertices[k].sub(origin)
+            let c = poly.vertices[k + 1].sub(origin)
+            vol6 += a.dot(b.cross(c))
+        }
+    }
+    vol6 / 6.0
+}
+
+/// Returns true iff the brush has at least 4 faces producing >= 4 non-degenerate polygons with positive volume.
+pub fn is_brush_valid(brush: cbrx.schema.Brush) -> bool {
+    if brush.faces.len() < 4 {
+        return false
+    }
+    let polys = build_brush_polygons(brush)
+    if polys.len() < 4 {
+        return false
+    }
+    polygons_volume(polys) > MIN_BRUSH_VOLUME
+}
+
+priv fn build_clipped_half(
+    brush: cbrx.schema.Brush,
+    cap_plane: cbrx.math.Plane,
+    new_id: str,
+) -> Option<cbrx.schema.Brush> {
+    let candidate_faces: Vec<cbrx.schema.BrushFace> = Vec.with_capacity(brush.faces.len() + 1)
+    for f in brush.faces {
+        candidate_faces.push(f.clone())
+    }
+    let cap_face = if brush.faces.len() > 0 {
+        make_cap_face(cap_plane, brush.faces[0].material)
+    } else {
+        make_face(cap_plane, "whitewall.png")
+    }
+    candidate_faces.push(cap_face)
+
+    let candidate = cbrx.schema.Brush {
+        id: new_id.clone(),
+        name: brush.name.clone(),
+        group: brush.group.clone(),
+        tags: brush.tags.clone(),
+        visible: brush.visible,
+        locked: brush.locked,
+        solid_collision: brush.solid_collision,
+        faces: candidate_faces,
+    }
+
+    let polys = build_brush_polygons(candidate)
+    if polys.len() < 4 || polygons_volume(polys) <= MIN_BRUSH_VOLUME {
+        return .None
+    }
+
+    // Prune dead half-spaces so sequential CSG clips remain minimal and fast.
+    let kept_faces: Vec<cbrx.schema.BrushFace> = Vec.with_capacity(polys.len())
+    for poly in polys {
+        kept_faces.push(candidate.faces[poly.face_index].clone())
+    }
+
+    .Some(cbrx.schema.Brush {
+        id: new_id.clone(),
+        name: brush.name.clone(),
+        group: brush.group.clone(),
+        tags: brush.tags.clone(),
+        visible: brush.visible,
+        locked: brush.locked,
+        solid_collision: brush.solid_collision,
+        faces: kept_faces,
+    })
+}
+
+/// Clip a convex brush against a plane, keeping Front, Back, or Both halves.
+pub fn clip_brush(
+    brush: cbrx.schema.Brush,
+    plane: cbrx.math.Plane,
+    keep: ClipKeep,
+) -> Vec<cbrx.schema.Brush> {
+    let nlen = plane.normal.len()
+    if nlen < 0.0000001 {
+        return [brush.clone()]
+    }
+    let clip_pl = cbrx.math.Plane {
+        normal: plane.normal.scale(1.0 / nlen),
+        dist: plane.dist / nlen,
+    }
+
+    let polys = build_brush_polygons(brush)
+    if polys.len() < 4 {
+        return []
+    }
+
+    let has_front = false
+    let has_back = false
+    for poly in polys {
+        for v in poly.vertices {
+            let d = clip_pl.signed_distance(v)
+            if d > PLANE_EPS {
+                has_front = true
+            }
+            if d < -PLANE_EPS {
+                has_back = true
+            }
+        }
+    }
+
+    if !has_front && !has_back {
+        return []
+    }
+    if !has_front {
+        return match keep {
+            .Front => []
+            .Back => [brush.clone()]
+            .Both => [brush.clone()]
+        }
+    }
+    if !has_back {
+        return match keep {
+            .Front => [brush.clone()]
+            .Back => []
+            .Both => [brush.clone()]
+        }
+    }
+
+    let out: Vec<cbrx.schema.Brush> = []
+    if keep == .Front || keep == .Both {
+        if build_clipped_half(brush, clip_pl.flip(), "${brush.id}_f") is .Some(front_b) {
+            out.push(front_b)
+        }
+    }
+    if keep == .Back || keep == .Both {
+        if build_clipped_half(brush, clip_pl, "${brush.id}_b") is .Some(back_b) {
+            out.push(back_b)
+        }
+    }
+    out
+}
+
+priv fn hole_planes(hole: cbrx.math.Aabb) -> Vec<cbrx.math.Plane> {
+    [
+        cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.new(-1.0, 0.0, 0.0), hole.min),
+        cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.new(1.0, 0.0, 0.0), hole.max),
+        cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.new(0.0, -1.0, 0.0), hole.min),
+        cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.new(0.0, 1.0, 0.0), hole.max),
+        cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.new(0.0, 0.0, -1.0), hole.min),
+        cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.new(0.0, 0.0, 1.0), hole.max),
+    ]
+}
+
+priv fn brush_overlaps_aabb_volume(brush: cbrx.schema.Brush, hole: cbrx.math.Aabb) -> bool {
+    let ba = brush_aabb(brush)
+    if ba.is_empty() {
+        return false
+    }
+    if ba.max.x <= hole.min.x + PLANE_EPS || ba.min.x >= hole.max.x - PLANE_EPS
+        || ba.max.y <= hole.min.y + PLANE_EPS || ba.min.y >= hole.max.y - PLANE_EPS
+        || ba.max.z <= hole.min.z + PLANE_EPS || ba.min.z >= hole.max.z - PLANE_EPS
+    {
+        return false
+    }
+
+    let test_faces: Vec<cbrx.schema.BrushFace> = Vec.with_capacity(brush.faces.len() + 6)
+    for f in brush.faces {
+        test_faces.push(f.clone())
+    }
+    let planes = hole_planes(hole)
+    for pl in planes {
+        test_faces.push(make_face(pl, ""))
+    }
+    let probe = cbrx.schema.Brush {
+        id: "_probe",
+        faces: test_faces,
+    }
+    is_brush_valid(probe)
+}
+
+/// Carve an axis-aligned cutout out of a convex brush by sequential clipping into up to 6 clean convex pieces.
+pub fn carve_aabb(brush: cbrx.schema.Brush, hole: cbrx.math.Aabb) -> Vec<cbrx.schema.Brush> {
+    if !is_brush_valid(brush) {
+        return []
+    }
+    if hole.is_empty() {
+        return [brush.clone()]
+    }
+    if !brush_overlaps_aabb_volume(brush, hole) {
+        return [brush.clone()]
+    }
+
+    let pieces: Vec<cbrx.schema.Brush> = []
+    let piece_idx: u64 = 0
+    let rem = brush.clone()
+    let planes = hole_planes(hole)
+
+    for pl in planes {
+        let outside = clip_brush(rem, pl, .Front)
+        while (try outside.pop()).ok() is .Some(part) {
+            part.id = "${brush.id}_p${piece_idx}"
+            piece_idx += 1
+            pieces.push(part)
+        }
+        let inside = clip_brush(rem, pl, .Back)
+        let .Ok(next_rem) = try inside.pop() else {
+            return pieces
+        }
+        rem = next_rem
+    }
+
+    pieces
+}
+
+/// Build a 6-brush hollow room enclosure fitting strictly inside `[min, max]` with inward `thickness`.
+pub fn hollow_box(
+    base_id: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    thickness: f64,
+    wall_tex: str,
+    floor_tex: str,
+    ceil_tex: str,
+) -> Vec<cbrx.schema.Brush> {
+    let lo = min.min_comp(max)
+    let hi = min.max_comp(max)
+    let size = hi.sub(lo)
+    if thickness <= 0.0
+        || size.x <= 2.0 * thickness + 0.01
+        || size.y <= 2.0 * thickness + 0.01
+        || size.z <= 2.0 * thickness + 0.01
+    {
+        return [make_box(base_id, lo, hi, wall_tex, floor_tex, ceil_tex)]
+    }
+
+    let t = thickness
+    [
+        make_box(
+            "${base_id}_floor",
+            lo,
+            cbrx.math.Vec3.new(hi.x, lo.y + t, hi.z),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        ),
+        make_box(
+            "${base_id}_ceil",
+            cbrx.math.Vec3.new(lo.x, hi.y - t, lo.z),
+            hi,
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        ),
+        make_box(
+            "${base_id}_north",
+            cbrx.math.Vec3.new(lo.x, lo.y + t, hi.z - t),
+            cbrx.math.Vec3.new(hi.x, hi.y - t, hi.z),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        ),
+        make_box(
+            "${base_id}_south",
+            cbrx.math.Vec3.new(lo.x, lo.y + t, lo.z),
+            cbrx.math.Vec3.new(hi.x, hi.y - t, lo.z + t),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        ),
+        make_box(
+            "${base_id}_east",
+            cbrx.math.Vec3.new(hi.x - t, lo.y + t, lo.z + t),
+            cbrx.math.Vec3.new(hi.x, hi.y - t, hi.z - t),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        ),
+        make_box(
+            "${base_id}_west",
+            cbrx.math.Vec3.new(lo.x, lo.y + t, lo.z + t),
+            cbrx.math.Vec3.new(lo.x + t, hi.y - t, hi.z - t),
+            wall_tex,
+            floor_tex,
+            ceil_tex,
+        ),
+    ]
+}

@@ -1,0 +1,309 @@
+namespace cbrx.formats
+
+/// One `[section]` parsed from a CB2 INI file (`rooms.ini`, `materials.ini`, `props.ini`).
+@derive(Show, std.Json)
+pub struct IniSection {
+    pub name: str
+    pub pairs: Vec<cbrx.schema.KeyValue> = []
+}
+
+/// Complete PBR material definition parsed from CB2 `Data\materials.ini` (all 16 verified keys).
+@derive(Show, std.Json)
+pub struct PbrMaterialDef {
+    pub texture: str
+    pub normal: str = ""
+    pub roughmetalmap: str = ""
+    pub ormmap: str = ""
+    pub emissive: str = ""
+    pub heightmap: str = ""
+    pub roughness: f64 = 0.0
+    pub metallic: f64 = 0.0
+    /// Surface type (`type` key in `materials.ini`: 0=default/concrete, 2=metal, 3=glass).
+    pub material_type: i32 = 0
+    /// Footstep ground type (0=Normal, 1=Metal, 2=PD, 3=Cloth, 4=Forest, 5=Fluid).
+    pub stepsound: i32 = 0
+    pub reactblackout: bool = false
+    pub emissivecolor: bool = false
+    /// Sprite-sheet animation format `W|H|start|count`.
+    pub animated: str = ""
+    pub envmap: str = ""
+    pub envmapadd: bool = false
+    pub transparent: bool = false
+    pub masked: bool = false
+}
+
+priv fn ini_strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        return s[3..s.len()].clone()
+    }
+    s.clone()
+}
+
+priv fn ini_parse_section_header(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("[") {
+        return .None
+    }
+    let close = trimmed.find("]") catch { NotFound => return .None }
+    if close <= 1 {
+        return .None
+    }
+    .Some(trimmed[1..close].trim())
+}
+
+/// Generic INI parser supporting `;` comments and CRLF/LF line endings.
+pub fn parse_ini(text: str) -> Vec<IniSection> {
+    let clean = ini_strip_bom(text)
+    let sections: Vec<IniSection> = []
+    let has_current = false
+    let cur_name = ""
+    let cur_pairs: Vec<cbrx.schema.KeyValue> = []
+
+    let lines = clean.lines()
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with(";") {
+            continue
+        }
+        if ini_parse_section_header(trimmed) is .Some(sec_name) {
+            if has_current {
+                sections.push(IniSection { name: cur_name, pairs: cur_pairs })
+                cur_pairs = []
+            }
+            cur_name = sec_name
+            has_current = true
+            continue
+        }
+        let eq = trimmed.find("=") catch { NotFound => continue }
+        let key = trimmed[0..eq].trim()
+        let value = trimmed[eq + 1..trimmed.len()].trim()
+        if !has_current {
+            cur_name = ""
+            has_current = true
+        }
+        cur_pairs.push(cbrx.schema.KeyValue { key, value })
+    }
+
+    if has_current {
+        sections.push(IniSection { name: cur_name, pairs: cur_pairs })
+    }
+
+    sections
+}
+
+priv fn ini_format_custom_room(meta: cbrx.schema.RoomIniMeta, nl: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[${meta.section_name}]${nl}")
+    b.push_str("Descr = ${meta.descr}${nl}")
+    b.push_str("Mesh Path = ..\\..\\addons\\${meta.addon_name}\\rooms\\${meta.section_name}\\${meta.section_name}.rmesh${nl}")
+    b.push_str("Shape = ${meta.shape.to_ini_str()}${nl}")
+    b.push_str("Commonness = ${meta.commonness}${nl}")
+    if meta.disable_decals > 0 {
+        b.push_str("DisableDecals = ${meta.disable_decals}${nl}")
+    }
+    if meta.disable_overlap_check {
+        b.push_str("DisableOverlapCheck = 1${nl}")
+    }
+    if meta.special_clip {
+        b.push_str("SpecialClip = 1${nl}")
+    }
+    let z = meta.zone.to_ini_int()
+    if z > 0 {
+        b.push_str("Zone1 = ${z}${nl}")
+    }
+    b.finish()
+}
+
+/// Merges `custom_rooms` onto a complete `stock_ini` (`Data\rooms.ini`).
+///
+/// Preserves `[room ambience]` and all untouched stock room sections verbatim, replaces any
+/// matching section in-place (case-insensitive), and appends new custom sections with the exact
+/// CB2 addon `Mesh Path = ..\..\addons\<addon>\rooms\<name>\<name>.rmesh`.
+pub fn merge_rooms_ini(stock_ini: str, custom_rooms: Vec<cbrx.schema.RoomIniMeta>) -> str {
+    let nl = if stock_ini.contains("\r\n") { "\r\n" } else { "\n" }
+    let emitted = Vec.filled<bool>(custom_rooms.len(), false)
+    let out = std.text.Builder.new()
+
+    let clean = ini_strip_bom(stock_ini)
+    let lines = clean.lines()
+    let skipping_replaced = false
+
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if ini_parse_section_header(trimmed) is .Some(sec_name) {
+            let sec_lower = std.text.ascii_lower_str(sec_name)
+            let matched_idx: u64 = custom_rooms.len()
+            for i in 0..custom_rooms.len() {
+                if std.text.ascii_lower_str(custom_rooms[i].section_name) == sec_lower {
+                    matched_idx = i
+                    break
+                }
+            }
+            if matched_idx < custom_rooms.len() {
+                out.push_str(ini_format_custom_room(custom_rooms[matched_idx], nl))
+                out.push_str(nl)
+                emitted[matched_idx] = true
+                skipping_replaced = true
+                continue
+            }
+            skipping_replaced = false
+            out.push_str(raw_line)
+            out.push_str(nl)
+            continue
+        }
+
+        if skipping_replaced {
+            continue
+        }
+        out.push_str(raw_line)
+        out.push_str(nl)
+    }
+
+    let has_new = for i in 0..custom_rooms.len() {
+        if !emitted[i] {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_new {
+        out.push_str(nl)
+        out.push_str("; =============================${nl}")
+        out.push_str(";  ~ CUSTOM ADDON ROOMS${nl}")
+        out.push_str("; =============================${nl}${nl}")
+        for i in 0..custom_rooms.len() {
+            if !emitted[i] {
+                out.push_str(ini_format_custom_room(custom_rooms[i], nl))
+                out.push_str(nl)
+            }
+        }
+    }
+
+    out.finish()
+}
+
+priv fn ini_parse_i64_or(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s.trim()) catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn ini_parse_i32_or(s: str, fallback: i32) -> i32 {
+    std.num.parse_i32(s.trim()) catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn ini_parse_f64_or(s: str, fallback: f64) -> f64 {
+    std.num.parse_f64(s.trim()) catch {
+        std.Malformed { .. } => fallback
+    }
+}
+
+priv fn ini_is_zone_key(k_lower: str) -> bool {
+    if !k_lower.starts_with("zone") || k_lower.len() <= 4 {
+        return false
+    }
+    for i in 4..k_lower.len() {
+        let ch = k_lower.byte(i)
+        if ch < '0' || ch > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes the sum of `Commonness` weights across all rooms matching `(zone, shape)`.
+///
+/// Pass `zone = 1` (LCZ), `2` (HCZ), `3` (EZ), or `0` (unzoned rooms without `Zone*` keys).
+pub fn rooms_ini_commonness_sum(sections: Vec<IniSection>, zone: i32, shape: str) -> i64 {
+    let want_shape = std.text.ascii_lower_str(shape.trim())
+    let total: i64 = 0
+
+    for sec in sections {
+        let sec_lower = std.text.ascii_lower_str(sec.name)
+        if sec_lower == "room ambience" {
+            continue
+        }
+        let sec_shape = ""
+        let commonness: i64 = 0
+        let has_any_zone = false
+        let matches_zone = false
+
+        for kv in sec.pairs {
+            let k = std.text.ascii_lower_str(kv.key)
+            if k == "shape" {
+                sec_shape = std.text.ascii_lower_str(kv.value.trim())
+            } else if k == "commonness" {
+                commonness = ini_parse_i64_or(kv.value, 0)
+            } else if ini_is_zone_key(k) {
+                has_any_zone = true
+                if ini_parse_i32_or(kv.value, -1) == zone {
+                    matches_zone = true
+                }
+            }
+        }
+
+        let zone_ok = if zone == 0 { !has_any_zone } else { matches_zone }
+        if zone_ok && sec_shape == want_shape {
+            total += commonness
+        }
+    }
+
+    total
+}
+
+priv fn ini_parse_flag(s: str) -> bool {
+    let t = std.text.ascii_lower_str(s.trim())
+    t == "1" || t == "true" || t == "yes"
+}
+
+/// Parses CB2 `Data\materials.ini` into typed `PbrMaterialDef` entries covering all 16 verified keys.
+pub fn parse_materials_ini(text: str) -> Vec<PbrMaterialDef> {
+    let sections = parse_ini(text)
+    let mats = Vec.with_capacity<PbrMaterialDef>(sections.len())
+
+    for sec in sections {
+        let m = PbrMaterialDef { texture: sec.name.clone() }
+        for kv in sec.pairs {
+            let k = std.text.ascii_lower_str(kv.key)
+            if k == "normal" {
+                m.normal = kv.value.clone()
+            } else if k == "roughmetalmap" {
+                m.roughmetalmap = kv.value.clone()
+            } else if k == "ormmap" {
+                m.ormmap = kv.value.clone()
+            } else if k == "emissive" {
+                m.emissive = kv.value.clone()
+            } else if k == "heightmap" {
+                m.heightmap = kv.value.clone()
+            } else if k == "roughness" {
+                m.roughness = ini_parse_f64_or(kv.value, 0.0)
+            } else if k == "metallic" {
+                m.metallic = ini_parse_f64_or(kv.value, 0.0)
+            } else if k == "type" {
+                m.material_type = ini_parse_i32_or(kv.value, 0)
+            } else if k == "stepsound" {
+                m.stepsound = ini_parse_i32_or(kv.value, 0)
+            } else if k == "reactblackout" {
+                m.reactblackout = ini_parse_flag(kv.value)
+            } else if k == "emissivecolor" {
+                m.emissivecolor = ini_parse_flag(kv.value)
+            } else if k == "animated" {
+                m.animated = kv.value.clone()
+            } else if k == "envmap" {
+                m.envmap = kv.value.clone()
+            } else if k == "envmapadd" {
+                m.envmapadd = ini_parse_flag(kv.value)
+            } else if k == "transparent" {
+                m.transparent = ini_parse_flag(kv.value)
+            } else if k == "masked" {
+                m.masked = ini_parse_flag(kv.value)
+            }
+        }
+        mats.push(m)
+    }
+
+    mats
+}

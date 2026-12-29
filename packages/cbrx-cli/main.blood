@@ -1,0 +1,746 @@
+namespace cbrx.cli
+
+pub const CLI_VERSION: str = "0.1.0"
+
+@derive(Show)
+priv struct CliError {
+    message: str
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes("${text}\n"))
+    std.sys.Stdio.write_out(bytes) catch {
+        err => std.sys.Stdio.eprintln("stdout write failed: ${err}")
+    }
+}
+
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn default_safety_policy(project_root: str, extra_game_roots: Vec<str>) -> cbrx.acp.SafetyPolicy needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = []
+    let install = cbrx.formats.discover_cb2_install("")
+    if !install.game_dir.is_empty() {
+        roots.push(install.game_dir)
+    }
+    if !install.server_dir.is_empty() {
+        roots.push(install.server_dir)
+    }
+    for r in extra_game_roots {
+        let t = r.trim()
+        if !t.is_empty() {
+            roots.push(t)
+        }
+    }
+    cbrx.acp.SafetyPolicy {
+        project_root: project_root.clone(),
+        readonly_game_roots: roots,
+    }
+}
+
+priv fn guard_writable(policy: cbrx.acp.SafetyPolicy, path: str, label: str) fails { CliError } {
+    if path.trim().is_empty() {
+        fail CliError { message: "${label} cannot be empty" }
+    }
+    if policy.is_protected_path(path) {
+        fail CliError {
+            message: "Safety policy refused write to protected read-only CB2 game/server path (${label}): '${path}'",
+        }
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let trimmed = path.trim()
+    let end = trimmed.len()
+    while end > 0 && (trimmed.byte(end - 1) == '/' || trimmed.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..end {
+        let ch = trimmed.byte(i)
+        if ch == '/' || ch == '\\' {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found || last_sep == 0 {
+        return ""
+    }
+    if last_sep == 2 && trimmed.byte(1) == ':' {
+        return ""
+    }
+    trimmed[0..last_sep].clone()
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    let p = parent_dir_of(path)
+    if !p.is_empty() && p != "." && p != "/" {
+        std.sys.Fs.make_dir_all(p) catch {
+            err => fail CliError { message: "Failed to create directory '${p}': ${err}" }
+        }
+    }
+}
+
+priv fn parse_zone(raw: str) -> cbrx.schema.Zone fails { CliError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "lcz" || s == "1" { return .Lcz }
+    if s == "hcz" || s == "2" { return .Hcz }
+    if s == "ez" || s == "3" { return .Ez }
+    if s == "other" || s == "0" { return .Other }
+    fail CliError { message: "Invalid zone '${raw}' (expected lcz, hcz, ez, or other)" }
+}
+
+priv fn parse_shape(raw: str) -> cbrx.schema.RoomShape fails { CliError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "1" || s == "deadend" || s == "dead_end" { return .DeadEnd }
+    if s == "2" || s == "hallway" { return .Hallway }
+    if s == "2c" || s == "corner" { return .Corner }
+    if s == "3" || s == "tjunction" || s == "t_junction" { return .TJunction }
+    if s == "4" || s == "cross" { return .Cross }
+    if s == "custom" { return .Custom }
+    fail CliError { message: "Invalid shape '${raw}' (expected 1, 2, 2C, 3, 4, or custom)" }
+}
+
+priv fn parse_pass(raw: str) -> cbrx.render.RenderPass fails { CliError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "lit" { return .Lit }
+    if s == "normals" { return .Normals }
+    if s == "lux" || s == "lux_heatmap" { return .LuxHeatmap }
+    if s == "collision" { return .Collision }
+    if s == "wireframe" { return .Wireframe }
+    fail CliError { message: "Invalid render pass '${raw}' (expected lit, normals, lux, collision, or wireframe)" }
+}
+
+priv fn parse_f64_flag(flag: str, raw: str) -> f64 fails { CliError } {
+    std.num.parse_f64(raw.trim()) catch {
+        std.Malformed { .. } => fail CliError { message: "Invalid float for ${flag}: '${raw}'" }
+    }
+}
+
+priv fn parse_u32_flag(flag: str, raw: str) -> u32 fails { CliError } {
+    let v = std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } => fail CliError { message: "Invalid integer for ${flag}: '${raw}'" }
+        std.Overflow { .. } => fail CliError { message: "Integer overflow for ${flag}: '${raw}'" }
+    }
+    if v < 32 || v > 1024 {
+        fail CliError { message: "${flag} must be between 32 and 1024 (got ${v})" }
+    }
+    v.to_u32()
+}
+
+priv fn next_flag_value(args: Vec<str>, idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1 >= args.len() {
+        fail CliError { message: "Missing value after ${flag}" }
+    }
+    args[idx + 1].clone()
+}
+
+priv fn load_room_file(path: str) -> cbrx.schema.RoomDocument needs { std.sys.Fs } fails { CliError } {
+    let lower = std.text.ascii_lower_str(path.trim())
+    if lower.ends_with(".rmesh") {
+        let bytes = std.sys.Fs.read(path) catch {
+            err => fail CliError { message: "Failed to read .rmesh '${path}': ${err}" }
+        }
+        let doc = cbrx.formats.decode_rmesh(bytes) catch {
+            err => fail CliError { message: "Failed to decode .rmesh '${path}': ${err.message}" }
+        }
+        return doc
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to read '${path}'" }
+        std.Malformed { .. } => fail CliError { message: "File '${path}' is not valid UTF-8" }
+    }
+    cbrx.schema.RoomDocument.from_json(text) catch {
+        err => fail CliError { message: "Failed to parse .cbrx.json '${path}': ${err}" }
+    }
+}
+
+priv fn compile_room_surfaces(
+    doc: cbrx.schema.RoomDocument,
+) -> (Vec<cbrx.schema.RawSurface>, Vec<cbrx.schema.RawSurface>) {
+    let visual: Vec<cbrx.schema.RawSurface> = []
+    let coll_verts: Vec<cbrx.schema.RawVertex> = []
+    let coll_indices: Vec<u32> = []
+
+    for b in doc.brushes {
+        if !b.visible {
+            continue
+        }
+        let vis = cbrx.csg.triangulate_brush(b)
+        for s in move vis {
+            if !s.vertices.is_empty() && !s.indices.is_empty() {
+                visual.push(move s)
+            }
+        }
+        if b.solid_collision {
+            let col = cbrx.csg.triangulate_brush_collision(b)
+            let base = coll_verts.len().to_u32()
+            for v in col.vertices {
+                coll_verts.push(v)
+            }
+            for idx in col.indices {
+                coll_indices.push(base + idx)
+            }
+        }
+    }
+
+    for rs in doc.raw_surfaces {
+        if !rs.vertices.is_empty() && !rs.indices.is_empty() {
+            visual.push(rs.clone())
+            if rs.collision {
+                let base = coll_verts.len().to_u32()
+                for v in rs.vertices {
+                    coll_verts.push(v)
+                }
+                for idx in rs.indices {
+                    coll_indices.push(base + idx)
+                }
+            }
+        }
+    }
+
+    let coll: Vec<cbrx.schema.RawSurface> = []
+    if !coll_verts.is_empty() && !coll_indices.is_empty() {
+        coll.push(cbrx.schema.RawSurface {
+            id: "collision_merged",
+            name: "collision_merged",
+            texture: "",
+            alpha: false,
+            collision: true,
+            vertices: coll_verts,
+            indices: coll_indices,
+        })
+    }
+    (visual, coll)
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_line("CBRE-EX-BLOOD CLI (cbrx ${CLI_VERSION}) — SCP: Containment Breach 2 v2.1.5 Room Toolset")
+    write_line("")
+    write_line("USAGE:")
+    write_line("  cbrx mcp [--stdio] [--room FILE] [--project-root DIR] [--game-root DIR]")
+    write_line("  cbrx new <out.cbrx.json> [--name SEC] [--zone lcz|hcz|ez|other] [--shape 1|2|2C|3|4|custom]")
+    write_line("           [--wall-thickness N] [--corridor-half-width N] [--no-shell]")
+    write_line("  cbrx audit <room.cbrx.json|room.rmesh> [--json] [--strict]")
+    write_line("  cbrx render <room> --out <sheet.png> [--pass lit|normals|lux|collision|wireframe]")
+    write_line("              [--tile-w N] [--tile-h N]")
+    write_line("  cbrx export <room> --rmesh <out.rmesh> [--obj <out.obj>] [--as <out.as>]")
+    write_line("              [--stock-rooms-ini <path>] [--out-rooms-ini <path>] [--base-url URL]")
+    write_line("  cbrx convert <in.rmesh> <out.cbrx.json>")
+    write_line("  cbrx cbpak list <archive.cbpak>")
+    write_line("  cbrx cbpak md5 <file>")
+    write_line("  cbrx cbpak pack <dir> <out.cbpak>")
+    write_line("  cbrx cbpak unpack <archive.cbpak> <out_dir>")
+    write_line("  cbrx kb list | show <uri> | search <query>")
+    write_line("  cbrx version | help")
+}
+
+priv fn cmd_mcp(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let room_file = ""
+    let project_root = "."
+    let game_roots: Vec<str> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--stdio" {
+            i += 1
+        } else if tok == "--room" {
+            room_file = next_flag_value(args, i, "--room")?
+            i += 2
+        } else if tok == "--project-root" {
+            project_root = next_flag_value(args, i, "--project-root")?
+            i += 2
+        } else if tok == "--game-root" {
+            game_roots.push(next_flag_value(args, i, "--game-root")?)
+            i += 2
+        } else {
+            fail CliError { message: "Unknown flag for 'cbrx mcp': '${tok}'" }
+        }
+    }
+
+    let policy = default_safety_policy(project_root, game_roots)
+    let state = cbrx.mcp.ServerState.new(policy.project_root, policy.readonly_game_roots)
+    if !room_file.is_empty() {
+        let doc = load_room_file(room_file)?
+        state.session = cbrx.commands.EditorSession.new(doc)
+        state.active_file = room_file
+    }
+    cbrx.mcp.serve_stdio(mut state) catch {
+        err => fail CliError { message: err.message }
+    }
+}
+
+priv fn cmd_new(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 2 {
+        fail CliError { message: "Usage: cbrx new <out.cbrx.json> [--name SEC] [--zone lcz|hcz|ez] [--shape 1|2|2C|3|4]" }
+    }
+    let out_path = args[1].clone()
+    let name = "custom_room"
+    let zone = cbrx.schema.Zone.Lcz
+    let shape = cbrx.schema.RoomShape.Hallway
+    let wall_thickness: f64 = 32.0
+    let corridor_half_width: f64 = 256.0
+    let build_shell = true
+
+    let i: u64 = 2
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--name" {
+            name = next_flag_value(args, i, "--name")?
+            i += 2
+        } else if tok == "--zone" {
+            zone = parse_zone(next_flag_value(args, i, "--zone")?)?
+            i += 2
+        } else if tok == "--shape" {
+            shape = parse_shape(next_flag_value(args, i, "--shape")?)?
+            i += 2
+        } else if tok == "--wall-thickness" {
+            wall_thickness = parse_f64_flag("--wall-thickness", next_flag_value(args, i, "--wall-thickness")?)?
+            i += 2
+        } else if tok == "--corridor-half-width" {
+            corridor_half_width = parse_f64_flag("--corridor-half-width", next_flag_value(args, i, "--corridor-half-width")?)?
+            i += 2
+        } else if tok == "--no-shell" {
+            build_shell = false
+            i += 1
+        } else {
+            fail CliError { message: "Unknown flag for 'cbrx new': '${tok}'" }
+        }
+    }
+
+    let policy = default_safety_policy(".", [])
+    guard_writable(policy, out_path, "out.cbrx.json")?
+
+    let doc = cbrx.schema.RoomDocument.new(name, zone, shape)
+    if build_shell {
+        cbrx.csg.build_cb2_room_shell(mut doc, wall_thickness, corridor_half_width)
+    }
+    let pretty = doc.to_json_pretty() catch {
+        err => fail CliError { message: "Failed to serialize room document: ${err}" }
+    }
+    ensure_parent_dir(out_path)?
+    std.sys.write_text(out_path, pretty) catch {
+        err => fail CliError { message: "Failed to write '${out_path}': ${err}" }
+    }
+    write_line("Created CB2 room '${name}' (zone=${zone}, shape=${shape}, brushes=${doc.brushes.len()}, entities=${doc.entities.len()}) -> ${out_path}")
+}
+
+priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 2 {
+        fail CliError { message: "Usage: cbrx audit <room.cbrx.json|room.rmesh> [--json] [--strict]" }
+    }
+    let in_path = args[1].clone()
+    let as_json = false
+    let strict = false
+
+    let i: u64 = 2
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--json" {
+            as_json = true
+            i += 1
+        } else if tok == "--strict" {
+            strict = true
+            i += 1
+        } else {
+            fail CliError { message: "Unknown flag for 'cbrx audit': '${tok}'" }
+        }
+    }
+
+    let doc = load_room_file(in_path)?
+    let report = cbrx.audit.run_audit(doc)
+    if as_json {
+        let raw = std.json.encode(report)
+        let pretty = std.json.format_pretty(raw) catch {
+            std.json.Bad { .. } => raw
+        }
+        write_line(pretty)
+    } else {
+        let status = if report.ready_for_cb2 { "READY FOR CB2" } else { "BLOCKED (ERRORS)" }
+        write_line("Audit: ${doc.meta.section_name} [${status}]")
+        write_line("Scores: beauty=${report.beauty_score}/100, geometry=${report.geometry_score}/100, lighting=${report.lighting_score}/100, detail=${report.detail_score}/100")
+        write_line("Issues: errors=${report.error_count}, warnings=${report.warning_count}, aesthetic=${report.aesthetic_count}")
+        for issue in report.issues {
+            write_line("  [${issue.severity}] ${issue.code}: ${issue.message}")
+            if !issue.suggested_fix.is_empty() {
+                write_line("    fix: ${issue.suggested_fix}")
+            }
+        }
+    }
+    if strict && !report.ready_for_cb2 {
+        return 2
+    }
+    0
+}
+
+priv fn cmd_render(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 2 {
+        fail CliError { message: "Usage: cbrx render <room> --out <sheet.png> [--pass lit|normals|lux|collision|wireframe] [--tile-w N] [--tile-h N]" }
+    }
+    let in_path = args[1].clone()
+    let out_path = ""
+    let pass = cbrx.render.RenderPass.Lit
+    let tile_w: u32 = 240
+    let tile_h: u32 = 180
+
+    let i: u64 = 2
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--out" {
+            out_path = next_flag_value(args, i, "--out")?
+            i += 2
+        } else if tok == "--pass" {
+            pass = parse_pass(next_flag_value(args, i, "--pass")?)?
+            i += 2
+        } else if tok == "--tile-w" {
+            tile_w = parse_u32_flag("--tile-w", next_flag_value(args, i, "--tile-w")?)?
+            i += 2
+        } else if tok == "--tile-h" {
+            tile_h = parse_u32_flag("--tile-h", next_flag_value(args, i, "--tile-h")?)?
+            i += 2
+        } else {
+            fail CliError { message: "Unknown flag for 'cbrx render': '${tok}'" }
+        }
+    }
+    if out_path.is_empty() {
+        fail CliError { message: "Missing required --out <sheet.png> flag" }
+    }
+
+    let policy = default_safety_policy(".", [])
+    guard_writable(policy, out_path, "--out")?
+
+    let doc = load_room_file(in_path)?
+    let fb = cbrx.render.render_contact_sheet(doc, tile_w, tile_h, pass)
+    let png = cbrx.render.encode_png(fb) catch {
+        err => fail CliError { message: "PNG encode failed: ${err}" }
+    }
+    ensure_parent_dir(out_path)?
+    std.sys.Fs.write(out_path, png) catch {
+        err => fail CliError { message: "Failed to write '${out_path}': ${err}" }
+    }
+    write_line("Rendered ${fb.width}x${fb.height} (${pass}) contact sheet (${png.len()} bytes) -> ${out_path}")
+}
+
+priv fn cmd_export(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 2 {
+        fail CliError { message: "Usage: cbrx export <room> --rmesh <out.rmesh> [--obj FILE] [--as FILE] [--stock-rooms-ini FILE --out-rooms-ini FILE]" }
+    }
+    let in_path = args[1].clone()
+    let rmesh_out = ""
+    let obj_out = ""
+    let as_out = ""
+    let stock_ini = ""
+    let out_ini = ""
+    let base_url = "http://127.0.0.1:8080/addons"
+
+    let i: u64 = 2
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--rmesh" {
+            rmesh_out = next_flag_value(args, i, "--rmesh")?
+            i += 2
+        } else if tok == "--obj" {
+            obj_out = next_flag_value(args, i, "--obj")?
+            i += 2
+        } else if tok == "--as" {
+            as_out = next_flag_value(args, i, "--as")?
+            i += 2
+        } else if tok == "--stock-rooms-ini" {
+            stock_ini = next_flag_value(args, i, "--stock-rooms-ini")?
+            i += 2
+        } else if tok == "--out-rooms-ini" {
+            out_ini = next_flag_value(args, i, "--out-rooms-ini")?
+            i += 2
+        } else if tok == "--base-url" {
+            base_url = next_flag_value(args, i, "--base-url")?
+            i += 2
+        } else {
+            fail CliError { message: "Unknown flag for 'cbrx export': '${tok}'" }
+        }
+    }
+    if rmesh_out.is_empty() {
+        fail CliError { message: "Missing required --rmesh <out.rmesh> flag" }
+    }
+
+    let policy = default_safety_policy(".", [])
+    guard_writable(policy, rmesh_out, "--rmesh")?
+    if !obj_out.is_empty() { guard_writable(policy, obj_out, "--obj")? }
+    if !as_out.is_empty() { guard_writable(policy, as_out, "--as")? }
+    if !out_ini.is_empty() { guard_writable(policy, out_ini, "--out-rooms-ini")? }
+
+    let doc = load_room_file(in_path)?
+    let (vis, col) = compile_room_surfaces(doc)
+    let rmesh_bytes = cbrx.formats.encode_rmesh(doc, vis, col) catch {
+        err => fail CliError { message: "Failed to encode .rmesh: ${err.message}" }
+    }
+    ensure_parent_dir(rmesh_out)?
+    std.sys.Fs.write(rmesh_out, rmesh_bytes) catch {
+        err => fail CliError { message: "Failed to write '${rmesh_out}': ${err}" }
+    }
+    let md5 = cbrx.formats.md5_hex(rmesh_bytes)
+    write_line("Exported RoomMesh2.1 (${rmesh_bytes.len()} bytes, md5=${md5}, vis=${vis.len()}, col=${col.len()}) -> ${rmesh_out}")
+
+    if !obj_out.is_empty() {
+        let obj_text = cbrx.formats.encode_obj(vis)
+        ensure_parent_dir(obj_out)?
+        std.sys.write_text(obj_out, obj_text) catch {
+            err => fail CliError { message: "Failed to write '${obj_out}': ${err}" }
+        }
+        write_line("Exported Wavefront OBJ (${obj_text.len()} bytes) -> ${obj_out}")
+    }
+
+    if !as_out.is_empty() {
+        let as_text = cbrx.kb.generate_room_spawner_as(doc)
+        ensure_parent_dir(as_out)?
+        std.sys.write_text(as_out, as_text) catch {
+            err => fail CliError { message: "Failed to write '${as_out}': ${err}" }
+        }
+        write_line("Exported AngelScript spawner (${as_text.len()} bytes) -> ${as_out}")
+    }
+
+    if !out_ini.is_empty() {
+        let stock_text = if !stock_ini.is_empty() {
+            std.sys.Fs.read_text(stock_ini) catch {
+                std.sys.IoError { .. } => fail CliError { message: "Failed to read stock rooms.ini '${stock_ini}'" }
+                std.Malformed { .. } => fail CliError { message: "Stock rooms.ini '${stock_ini}' is not valid UTF-8" }
+            }
+        } else {
+            ""
+        }
+        let merged = cbrx.formats.merge_rooms_ini(stock_text, [doc.meta.clone()])
+        ensure_parent_dir(out_ini)?
+        std.sys.write_text(out_ini, merged) catch {
+            err => fail CliError { message: "Failed to write '${out_ini}': ${err}" }
+        }
+        write_line("Exported merged rooms.ini (${merged.len()} bytes) -> ${out_ini}")
+    }
+
+    let snippet = cbrx.kb.generate_addons_jsonc_snippet(doc, base_url, md5)
+    write_line("addons.jsonc snippet:\n${snippet}")
+}
+
+priv fn cmd_convert(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 3 {
+        fail CliError { message: "Usage: cbrx convert <in.rmesh> <out.cbrx.json>" }
+    }
+    let in_path = args[1].clone()
+    let out_path = args[2].clone()
+    let policy = default_safety_policy(".", [])
+    guard_writable(policy, out_path, "out.cbrx.json")?
+
+    let doc = load_room_file(in_path)?
+    let pretty = doc.to_json_pretty() catch {
+        err => fail CliError { message: "Failed to serialize converted room: ${err}" }
+    }
+    ensure_parent_dir(out_path)?
+    std.sys.write_text(out_path, pretty) catch {
+        err => fail CliError { message: "Failed to write '${out_path}': ${err}" }
+    }
+    write_line("Converted '${in_path}' (target=${doc.target}, surfaces=${doc.raw_surfaces.len()}, entities=${doc.entities.len()}) -> ${out_path}")
+}
+
+priv fn rel_path_from_root(root: str, full_path: str) -> str {
+    let r_norm = root.replace("\\", "/")
+    let f_norm = full_path.replace("\\", "/")
+    let prefix = if r_norm.ends_with("/") { r_norm } else { "${r_norm}/" }
+    if f_norm.starts_with(prefix) {
+        return f_norm[prefix.len()..f_norm.len()].clone()
+    }
+    f_norm
+}
+
+priv fn cmd_cbpak(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 3 {
+        fail CliError { message: "Usage: cbrx cbpak list <pak> | md5 <file> | pack <dir> <out.cbpak> | unpack <pak> <out_dir>" }
+    }
+    let action = std.text.ascii_lower_str(args[1].trim())
+    let policy = default_safety_policy(".", [])
+
+    if action == "list" {
+        let pak_path = args[2].clone()
+        let bytes = std.sys.Fs.read(pak_path) catch {
+            err => fail CliError { message: "Failed to read '${pak_path}': ${err}" }
+        }
+        let entries = cbrx.formats.decode_cbpak(bytes) catch {
+            err => fail CliError { message: "Failed to decode .cbpak '${pak_path}': ${err.message}" }
+        }
+        write_line("CBPAK '${pak_path}': ${entries.len()} entries")
+        for e in entries {
+            write_line("  ${e.path} (${e.data.len()} bytes, md5=${e.md5_hex})")
+        }
+        return
+    }
+
+    if action == "md5" {
+        let file_path = args[2].clone()
+        let bytes = std.sys.Fs.read(file_path) catch {
+            err => fail CliError { message: "Failed to read '${file_path}': ${err}" }
+        }
+        write_line("${cbrx.formats.md5_hex(bytes)}  ${file_path}")
+        return
+    }
+
+    if action == "pack" {
+        if args.len() < 4 {
+            fail CliError { message: "Usage: cbrx cbpak pack <dir> <out.cbpak>" }
+        }
+        let src_dir = args[2].clone()
+        let out_pak = args[3].clone()
+        guard_writable(policy, out_pak, "out.cbpak")?
+
+        let walked = std.fs_ops.walk_dir(src_dir) catch {
+            err => fail CliError { message: "Failed to walk directory '${src_dir}': ${err}" }
+        }
+        let entries: Vec<cbrx.formats.CbpakEntry> = []
+        for w in walked {
+            if w.is_dir {
+                continue
+            }
+            let rel = rel_path_from_root(src_dir, w.path)
+            let data = std.sys.Fs.read(w.path) catch {
+                err => fail CliError { message: "Failed to read '${w.path}': ${err}" }
+            }
+            entries.push(cbrx.formats.CbpakEntry {
+                path: rel,
+                md5_hex: "",
+                data,
+            })
+        }
+        let packed = cbrx.formats.encode_cbpak(entries) catch {
+            err => fail CliError { message: "Failed to pack .cbpak: ${err.message}" }
+        }
+        ensure_parent_dir(out_pak)?
+        std.sys.Fs.write(out_pak, packed) catch {
+            err => fail CliError { message: "Failed to write '${out_pak}': ${err}" }
+        }
+        let pak_md5 = cbrx.formats.md5_hex(packed)
+        write_line("Packed ${entries.len()} files (${packed.len()} bytes, md5=${pak_md5}) -> ${out_pak}")
+        return
+    }
+
+    if action == "unpack" {
+        if args.len() < 4 {
+            fail CliError { message: "Usage: cbrx cbpak unpack <archive.cbpak> <out_dir>" }
+        }
+        let pak_path = args[2].clone()
+        let out_dir = args[3].clone()
+        guard_writable(policy, out_dir, "out_dir")?
+
+        let bytes = std.sys.Fs.read(pak_path) catch {
+            err => fail CliError { message: "Failed to read '${pak_path}': ${err}" }
+        }
+        let entries = cbrx.formats.decode_cbpak(bytes) catch {
+            err => fail CliError { message: "Failed to decode .cbpak '${pak_path}': ${err.message}" }
+        }
+        let count = entries.len()
+        for e in entries {
+            let dest = std.path.join(out_dir, e.path)
+            guard_writable(policy, dest, "unpacked entry")?
+            ensure_parent_dir(dest)?
+            std.sys.Fs.write(dest, e.data) catch {
+                err => fail CliError { message: "Failed to extract '${dest}': ${err}" }
+            }
+        }
+        write_line("Unpacked ${count} entries from '${pak_path}' -> ${out_dir}")
+        return
+    }
+
+    fail CliError { message: "Unknown cbpak action '${action}' (expected list, md5, pack, or unpack)" }
+}
+
+priv fn cmd_kb(args: Vec<str>) needs { std.sys.Stdio } fails { CliError } {
+    if args.len() < 2 {
+        fail CliError { message: "Usage: cbrx kb list | show <uri> | search <query>" }
+    }
+    let action = std.text.ascii_lower_str(args[1].trim())
+    if action == "list" {
+        let arts = cbrx.kb.list_articles()
+        for a in arts {
+            write_line("${a.uri} — ${a.title}")
+            write_line("  ${a.summary}")
+        }
+        return
+    }
+    if action == "show" {
+        if args.len() < 3 {
+            fail CliError { message: "Usage: cbrx kb show <docs://cb2/...>" }
+        }
+        let uri = args[2].clone()
+        let .Some(art) = cbrx.kb.get_article(uri) else {
+            fail CliError { message: "Knowledge base article not found: '${uri}'" }
+        }
+        write_line(art.content)
+        return
+    }
+    if action == "search" {
+        if args.len() < 3 {
+            fail CliError { message: "Usage: cbrx kb search <query>" }
+        }
+        let q = args[2].clone()
+        let hits = cbrx.kb.search_articles(q)
+        write_line("Found ${hits.len()} article(s) matching '${q}':")
+        for a in hits {
+            write_line("  ${a.uri} — ${a.title}")
+        }
+        return
+    }
+    fail CliError { message: "Unknown kb action '${action}' (expected list, show, or search)" }
+}
+
+/// Dispatches CLI subcommands on `args` (without program argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        print_usage()
+        return 0
+    }
+    let cmd = std.text.ascii_lower_str(args[0].trim())
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_usage()
+        return 0
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-v" {
+        write_line("cbrx ${CLI_VERSION} (CBRE-EX-BLOOD for SCP: Containment Breach 2 v2.1.5)")
+        return 0
+    }
+    if cmd == "audit" {
+        return cmd_audit(args) catch {
+            err => {
+                write_err("error: ${err.message}")
+                return 1
+            }
+        }
+    }
+    let res: Result<(), CliError> = try {
+        if cmd == "mcp" {
+            cmd_mcp(args)?
+        } else if cmd == "new" {
+            cmd_new(args)?
+        } else if cmd == "render" {
+            cmd_render(args)?
+        } else if cmd == "export" {
+            cmd_export(args)?
+        } else if cmd == "convert" {
+            cmd_convert(args)?
+        } else if cmd == "cbpak" {
+            cmd_cbpak(args)?
+        } else if cmd == "kb" {
+            cmd_kb(args)?
+        } else {
+            fail CliError { message: "Unknown command '${cmd}'. Run 'cbrx help' for usage." }
+        }
+    }
+    match res {
+        .Ok(_) => 0
+        .Err(err) => {
+            write_err("error: ${err.message}")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_cli(std.os.args())
+}

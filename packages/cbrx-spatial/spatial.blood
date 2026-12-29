@@ -1,0 +1,1337 @@
+namespace cbrx.spatial
+
+/// Indexed world-space triangle extracted from a brush or raw surface.
+@derive(Show)
+pub struct SceneTri {
+    pub source_id: str
+    pub v0: cbrx.math.Vec3
+    pub v1: cbrx.math.Vec3
+    pub v2: cbrx.math.Vec3
+    pub normal: cbrx.math.Vec3
+    pub bounds: cbrx.math.Aabb
+    pub is_collision: bool
+}
+
+/// Cached world-space AABB for a single brush in the scene.
+@derive(Show)
+pub struct BrushBound {
+    pub id: str
+    pub bounds: cbrx.math.Aabb
+}
+
+/// Flat BVH node for accelerating raycast and overlap queries (64 bytes).
+@derive(Copy, Show)
+pub struct BvhNode {
+    pub bounds: cbrx.math.Aabb
+    /// For leaf nodes (`count > 0`): start offset in `bvh_indices`.
+    /// For internal nodes (`count == 0`): left child index in `bvh_nodes`.
+    pub first_or_left: u32
+    /// For internal nodes: right child index in `bvh_nodes`.
+    pub right: u32
+    /// Triangle count (`> 0` indicates leaf node, `0` indicates internal node).
+    pub count: u32
+}
+
+/// BVH- and AABB-accelerated spatial index over all room geometry.
+@derive(Show)
+pub struct SpatialIndex {
+    pub bounds: cbrx.math.Aabb
+    pub tris: Vec<SceneTri>
+    pub brush_bounds: Vec<BrushBound>
+    pub bvh_nodes: Vec<BvhNode> = []
+    pub bvh_indices: Vec<u64> = []
+}
+
+/// Nearest surface intersection returned by `raycast`.
+@derive(Show, std.Json)
+pub struct RayHit {
+    pub distance: f64
+    pub point: cbrx.math.Vec3
+    pub normal: cbrx.math.Vec3
+    pub source_id: str
+}
+
+/// Reported brush-brush volumetric overlap or coplanar z-fighting face pair.
+@derive(Show, std.Json)
+pub struct OverlapPair {
+    pub a_id: str
+    pub b_id: str
+    pub overlap_bounds: cbrx.math.Aabb
+    pub is_coplanar: bool
+}
+
+/// Validation result for one canonical CB2 room doorway socket.
+@derive(Show, std.Json)
+pub struct DoorwayCheck {
+    pub side: cbrx.schema.Side
+    pub open_clearance: bool
+    pub has_exit_waypoint: bool
+    pub blocked_by: str
+}
+
+/// Analytic room lighting distribution statistics sampled across walkable interior space.
+@derive(Copy, Show, std.Json)
+pub struct LightingStats {
+    pub sample_count: u64
+    pub dark_ratio: f64
+    pub bright_ratio: f64
+    pub mean_luminance: f64
+    pub contrast_ratio: f64
+    pub light_count: u64
+    pub spotlight_count: u64
+    pub probe_count: u64
+}
+
+priv const BVH_LEAF_SIZE: u64 = 4
+priv const AABB_RAY_PAD: f64 = 0.0005
+priv const COPLANAR_PLANE_EPS: f64 = 0.1
+priv const COPLANAR_MIN_AREA: f64 = 0.5
+priv const OVERLAP_MIN_VOLUME: f64 = 1.0
+priv const EXIT_WAYPOINT_MAX_DIST: f64 = 256.0
+priv const DARK_LUMINANCE_THRESHOLD: f64 = 0.05
+priv const BRIGHT_LUMINANCE_THRESHOLD: f64 = 0.95
+
+priv fn is_non_visual_role(role: str) -> bool {
+    role == "remove_face" || role == "invisible_collision" || role == "block_light"
+}
+
+priv fn is_non_collision_role(role: str) -> bool {
+    role == "remove_face" || role == "block_light"
+}
+
+priv fn tri_aabb(v0: cbrx.math.Vec3, v1: cbrx.math.Vec3, v2: cbrx.math.Vec3) -> cbrx.math.Aabb {
+    let mn = v0.min_comp(v1).min_comp(v2)
+    let mx = v0.max_comp(v1).max_comp(v2)
+    cbrx.math.Aabb { min: mn, max: mx }
+}
+
+priv fn vec3_axis(v: cbrx.math.Vec3, axis: u64) -> f64 {
+    if axis == 0 {
+        return v.x
+    }
+    if axis == 1 {
+        return v.y
+    }
+    v.z
+}
+
+priv fn build_bvh_recursive(
+    tris: Vec<SceneTri>,
+    centroids: Vec<cbrx.math.Vec3>,
+    mut indices: Vec<u64>,
+    mut nodes: Vec<BvhNode>,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let count = end - start
+    let node_bounds = cbrx.math.Aabb.empty()
+    let centroid_bounds = cbrx.math.Aabb.empty()
+    for i in start..end {
+        let ti = indices[i]
+        node_bounds = node_bounds.union(tris[ti].bounds)
+        centroid_bounds = centroid_bounds.include_point(centroids[ti])
+    }
+
+    let my_idx = nodes.len().to_u32()
+    if count <= BVH_LEAF_SIZE {
+        nodes.push(BvhNode {
+            bounds: node_bounds,
+            first_or_left: start.to_u32(),
+            right: 0u32,
+            count: count.to_u32(),
+        })
+        return my_idx
+    }
+
+    let extent = centroid_bounds.size()
+    let axis: u64 = if extent.y >= extent.x && extent.y >= extent.z {
+        1
+    } else if extent.z >= extent.x && extent.z >= extent.y {
+        2
+    } else {
+        0
+    }
+
+    let axis_extent = vec3_axis(extent, axis)
+    if axis_extent < 0.0001 {
+        nodes.push(BvhNode {
+            bounds: node_bounds,
+            first_or_left: start.to_u32(),
+            right: 0u32,
+            count: count.to_u32(),
+        })
+        return my_idx
+    }
+
+    let split_val = 0.5 * (vec3_axis(centroid_bounds.min, axis) + vec3_axis(centroid_bounds.max, axis))
+    let mid = start
+    for i in start..end {
+        let cval = vec3_axis(centroids[indices[i]], axis)
+        if cval < split_val {
+            let tmp = indices[mid]
+            indices[mid] = indices[i]
+            indices[i] = tmp
+            mid += 1
+        }
+    }
+
+    if mid == start || mid == end {
+        mid = start + (count / 2)
+    }
+
+    nodes.push(BvhNode {
+        bounds: node_bounds,
+        first_or_left: 0u32,
+        right: 0u32,
+        count: 0u32,
+    })
+
+    let left_idx = build_bvh_recursive(tris, centroids, mut indices, mut nodes, start, mid)
+    let right_idx = build_bvh_recursive(tris, centroids, mut indices, mut nodes, mid, end)
+    nodes[my_idx.to_u64()] = BvhNode {
+        bounds: node_bounds,
+        first_or_left: left_idx,
+        right: right_idx,
+        count: 0u32,
+    }
+    my_idx
+}
+
+/// Build an AABB/BVH-accelerated spatial index over all brushes and raw surfaces in `doc`.
+pub fn build_index(doc: cbrx.schema.RoomDocument) -> SpatialIndex {
+    let tris: Vec<SceneTri> = []
+    let brush_bounds: Vec<BrushBound> = []
+    let scene_bounds = cbrx.math.Aabb.empty()
+
+    for brush in doc.brushes {
+        let polys = cbrx.csg.build_brush_polygons(brush)
+        let b_aabb = cbrx.math.Aabb.empty()
+        for poly in polys {
+            for v in poly.vertices {
+                b_aabb = b_aabb.include_point(v)
+            }
+
+            let face = brush.faces[poly.face_index]
+            let role = face.material.tool_role
+            let is_visual = brush.visible && !is_non_visual_role(role)
+            let is_col = brush.solid_collision && !is_non_collision_role(role)
+            if !is_visual && !is_col {
+                continue
+            }
+
+            let vcount = poly.vertices.len()
+            if vcount < 3 {
+                continue
+            }
+            let v0 = poly.vertices[0]
+            for k in 1u64..(vcount - 1) {
+                let v1 = poly.vertices[k]
+                let v2 = poly.vertices[k + 1]
+                let tb = tri_aabb(v0, v1, v2)
+                scene_bounds = scene_bounds.union(tb)
+                tris.push(SceneTri {
+                    source_id: brush.id.clone(),
+                    v0,
+                    v1,
+                    v2,
+                    normal: poly.normal,
+                    bounds: tb,
+                    is_collision: is_col,
+                })
+            }
+        }
+
+        if !b_aabb.is_empty() {
+            scene_bounds = scene_bounds.union(b_aabb)
+            brush_bounds.push(BrushBound {
+                id: brush.id.clone(),
+                bounds: b_aabb,
+            })
+        }
+    }
+
+    for surf in doc.raw_surfaces {
+        let vlen = surf.vertices.len()
+        let tri_count = surf.indices.len() / 3
+        for t in 0u64..tri_count {
+            let i0 = surf.indices[t * 3].to_u64()
+            let i1 = surf.indices[t * 3 + 1].to_u64()
+            let i2 = surf.indices[t * 3 + 2].to_u64()
+            if i0 >= vlen || i1 >= vlen || i2 >= vlen {
+                continue
+            }
+            let v0 = surf.vertices[i0].pos
+            let v1 = surf.vertices[i1].pos
+            let v2 = surf.vertices[i2].pos
+            let raw_n = v1.sub(v0).cross(v2.sub(v0))
+            if raw_n.len_sq() < 0.00000001 {
+                continue
+            }
+            let normal = raw_n.normalize()
+            let tb = tri_aabb(v0, v1, v2)
+            scene_bounds = scene_bounds.union(tb)
+            tris.push(SceneTri {
+                source_id: surf.id.clone(),
+                v0,
+                v1,
+                v2,
+                normal,
+                bounds: tb,
+                is_collision: surf.collision,
+            })
+        }
+    }
+
+    let n_tris = tris.len()
+    let bvh_nodes: Vec<BvhNode> = []
+    let bvh_indices: Vec<u64> = Vec.with_capacity(n_tris)
+    if n_tris > 0 {
+        let centroids: Vec<cbrx.math.Vec3> = Vec.with_capacity(n_tris)
+        for i in 0u64..n_tris {
+            bvh_indices.push(i)
+            let c = tris[i].v0.add(tris[i].v1).add(tris[i].v2).scale(1.0 / 3.0)
+            centroids.push(c)
+        }
+        let _ = build_bvh_recursive(tris, centroids, mut bvh_indices, mut bvh_nodes, 0u64, n_tris)
+    }
+
+    SpatialIndex {
+        bounds: scene_bounds,
+        tris,
+        brush_bounds,
+        bvh_nodes,
+        bvh_indices,
+    }
+}
+
+priv fn ray_aabb_hit_dist(ray: cbrx.math.Ray, box_: cbrx.math.Aabb, max_dist: f64) -> Option<f64> {
+    let padded = cbrx.math.Aabb {
+        min: cbrx.math.Vec3.new(
+            box_.min.x - AABB_RAY_PAD,
+            box_.min.y - AABB_RAY_PAD,
+            box_.min.z - AABB_RAY_PAD,
+        ),
+        max: cbrx.math.Vec3.new(
+            box_.max.x + AABB_RAY_PAD,
+            box_.max.y + AABB_RAY_PAD,
+            box_.max.z + AABB_RAY_PAD,
+        ),
+    }
+    let .Some(t) = ray.intersect_aabb(padded) else {
+        return .None
+    }
+    if t <= max_dist {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+/// Cast a ray against the spatial index and return the nearest hit within `max_dist`.
+pub fn raycast(
+    idx: SpatialIndex,
+    ray: cbrx.math.Ray,
+    max_dist: f64,
+    collision_only: bool,
+) -> Option<RayHit> {
+    if max_dist <= 0.0 || idx.tris.is_empty() {
+        return .None
+    }
+    let dlen = ray.dir.len()
+    if dlen < 0.000000001 {
+        return .None
+    }
+    let unit_ray = cbrx.math.Ray {
+        origin: ray.origin,
+        dir: ray.dir.scale(1.0 / dlen),
+    }
+
+    let best_t = max_dist
+    let best_tri: Option<u64> = .None
+
+    if !idx.bvh_nodes.is_empty() && idx.bvh_indices.len() == idx.tris.len() {
+        if ray_aabb_hit_dist(unit_ray, idx.bvh_nodes[0].bounds, best_t) is .None {
+            return .None
+        }
+        let stack: Vec<u32> = [0u32]
+        while (try stack.pop()).ok() is .Some(node_idx) {
+            let node = idx.bvh_nodes[node_idx.to_u64()]
+            if ray_aabb_hit_dist(unit_ray, node.bounds, best_t) is .None {
+                continue
+            }
+            if node.count > 0 {
+                let start = node.first_or_left.to_u64()
+                let end = start + node.count.to_u64()
+                for i in start..end {
+                    let ti = idx.bvh_indices[i]
+                    if collision_only && !idx.tris[ti].is_collision {
+                        continue
+                    }
+                    if ray_aabb_hit_dist(unit_ray, idx.tris[ti].bounds, best_t) is .None {
+                        continue
+                    }
+                    if unit_ray.intersect_triangle(idx.tris[ti].v0, idx.tris[ti].v1, idx.tris[ti].v2) is .Some(t) {
+                        if t <= best_t {
+                            best_t = t
+                            best_tri = .Some(ti)
+                        }
+                    }
+                }
+            } else {
+                let left_i = node.first_or_left
+                let right_i = node.right
+                let hl = ray_aabb_hit_dist(unit_ray, idx.bvh_nodes[left_i.to_u64()].bounds, best_t)
+                let hr = ray_aabb_hit_dist(unit_ray, idx.bvh_nodes[right_i.to_u64()].bounds, best_t)
+                if hl is .Some(tl) && hr is .Some(tr) {
+                    if tl <= tr {
+                        stack.push(right_i)
+                        stack.push(left_i)
+                    } else {
+                        stack.push(left_i)
+                        stack.push(right_i)
+                    }
+                } else if hl is .Some(_) {
+                    stack.push(left_i)
+                } else if hr is .Some(_) {
+                    stack.push(right_i)
+                }
+            }
+        }
+    } else {
+        for ti in 0u64..idx.tris.len() {
+            if collision_only && !idx.tris[ti].is_collision {
+                continue
+            }
+            if ray_aabb_hit_dist(unit_ray, idx.tris[ti].bounds, best_t) is .None {
+                continue
+            }
+            if unit_ray.intersect_triangle(idx.tris[ti].v0, idx.tris[ti].v1, idx.tris[ti].v2) is .Some(t) {
+                if t <= best_t {
+                    best_t = t
+                    best_tri = .Some(ti)
+                }
+            }
+        }
+    }
+
+    let .Some(hit_idx) = best_tri else {
+        return .None
+    }
+    .Some(RayHit {
+        distance: best_t,
+        point: unit_ray.origin.add(unit_ray.dir.scale(best_t)),
+        normal: idx.tris[hit_idx].normal,
+        source_id: idx.tris[hit_idx].source_id.clone(),
+    })
+}
+
+/// Returns true iff the segment between `from` and `to` has unobstructed line of sight.
+pub fn has_line_of_sight(idx: SpatialIndex, from: cbrx.math.Vec3, to: cbrx.math.Vec3) -> bool {
+    let delta = to.sub(from)
+    let dist = delta.len()
+    if dist <= 0.01 {
+        return true
+    }
+    let dir = delta.scale(1.0 / dist)
+    let margin = std.f64.min(0.05, dist * 0.01)
+    let max_d = dist - 2.0 * margin
+    if max_d <= 0.001 {
+        return true
+    }
+    let ray = cbrx.math.Ray {
+        origin: from.add(dir.scale(margin)),
+        dir,
+    }
+    raycast(idx, ray, max_d, false).is_none()
+}
+
+/// Find the highest collision floor surface at or below `pos` within `max_drop` units.
+pub fn floor_height_below(idx: SpatialIndex, pos: cbrx.math.Vec3, max_drop: f64) -> Option<f64> {
+    if max_drop < 0.0 {
+        return .None
+    }
+    let down = cbrx.math.Vec3.new(0.0, -1.0, 0.0)
+    // Catch exact contact when `pos` already rests directly on an upward-facing floor surface.
+    let contact_ray = cbrx.math.Ray {
+        origin: cbrx.math.Vec3.new(pos.x, pos.y + 0.01, pos.z),
+        dir: down,
+    }
+    if raycast(idx, contact_ray, 0.02, true) is .Some(hit) {
+        if hit.normal.y > 0.01 && hit.point.y <= pos.y + 0.01 && (pos.y - hit.point.y) <= max_drop + 0.01 {
+            return .Some(hit.point.y)
+        }
+    }
+    if max_drop <= 0.0 {
+        return .None
+    }
+    let ray = cbrx.math.Ray { origin: pos, dir: down }
+    if raycast(idx, ray, max_drop, true) is .Some(hit) {
+        return .Some(hit.point.y)
+    }
+    .None
+}
+
+/// Find the lowest collision ceiling surface at or above `pos` within `max_rise` units.
+pub fn ceiling_height_above(idx: SpatialIndex, pos: cbrx.math.Vec3, max_rise: f64) -> Option<f64> {
+    if max_rise < 0.0 {
+        return .None
+    }
+    let up = cbrx.math.Vec3.new(0.0, 1.0, 0.0)
+    // Catch exact contact when `pos` already touches a downward-facing ceiling surface.
+    let contact_ray = cbrx.math.Ray {
+        origin: cbrx.math.Vec3.new(pos.x, pos.y - 0.01, pos.z),
+        dir: up,
+    }
+    if raycast(idx, contact_ray, 0.02, true) is .Some(hit) {
+        if hit.normal.y < -0.01 && hit.point.y >= pos.y - 0.01 && (hit.point.y - pos.y) <= max_rise + 0.01 {
+            return .Some(hit.point.y)
+        }
+    }
+    if max_rise <= 0.0 {
+        return .None
+    }
+    let ray = cbrx.math.Ray { origin: pos, dir: up }
+    if raycast(idx, ray, max_rise, true) is .Some(hit) {
+        return .Some(hit.point.y)
+    }
+    .None
+}
+
+priv fn point_triangle_dist_sq(
+    p: cbrx.math.Vec3,
+    a: cbrx.math.Vec3,
+    b: cbrx.math.Vec3,
+    c: cbrx.math.Vec3,
+) -> f64 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.len_sq()
+    }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.len_sq()
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        let q = a.add(ab.scale(v))
+        return p.sub(q).len_sq()
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.len_sq()
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        let q = a.add(ac.scale(w))
+        return p.sub(q).len_sq()
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let q = b.add(c.sub(b).scale(w))
+        return p.sub(q).len_sq()
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let q = a.add(ab.scale(v)).add(ac.scale(w))
+    p.sub(q).len_sq()
+}
+
+priv fn segment_segment_dist_sq(
+    p1: cbrx.math.Vec3,
+    q1: cbrx.math.Vec3,
+    p2: cbrx.math.Vec3,
+    q2: cbrx.math.Vec3,
+) -> f64 {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let eps = 0.00000001
+
+    if a <= eps && e <= eps {
+        return r.len_sq()
+    }
+
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= eps {
+        t = std.f64.clamp(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= eps {
+            s = std.f64.clamp(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom > eps {
+                s = std.f64.clamp((b * f - c * e) / denom, 0.0, 1.0)
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = std.f64.clamp(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = std.f64.clamp((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+
+    let c1 = p1.add(d1.scale(s))
+    let c2 = p2.add(d2.scale(t))
+    c1.sub(c2).len_sq()
+}
+
+priv fn segment_triangle_dist_sq(
+    a: cbrx.math.Vec3,
+    b: cbrx.math.Vec3,
+    v0: cbrx.math.Vec3,
+    v1: cbrx.math.Vec3,
+    v2: cbrx.math.Vec3,
+) -> f64 {
+    let seg = b.sub(a)
+    let seg_len = seg.len()
+    if seg_len > 0.0001 {
+        let ray = cbrx.math.Ray {
+            origin: a,
+            dir: seg.scale(1.0 / seg_len),
+        }
+        if ray.intersect_triangle(v0, v1, v2) is .Some(t) {
+            if t <= seg_len {
+                return 0.0
+            }
+        }
+    }
+
+    let d_a = point_triangle_dist_sq(a, v0, v1, v2)
+    let d_b = point_triangle_dist_sq(b, v0, v1, v2)
+    let best = std.f64.min(d_a, d_b)
+    let d_01 = segment_segment_dist_sq(a, b, v0, v1)
+    best = std.f64.min(best, d_01)
+    let d_12 = segment_segment_dist_sq(a, b, v1, v2)
+    best = std.f64.min(best, d_12)
+    let d_20 = segment_segment_dist_sq(a, b, v2, v0)
+    std.f64.min(best, d_20)
+}
+
+priv fn point_inside_solid(idx: SpatialIndex, pt: cbrx.math.Vec3) -> bool {
+    let dirs: Vec<cbrx.math.Vec3> = [
+        cbrx.math.Vec3.unit_x(),
+        cbrx.math.Vec3.unit_x().neg(),
+        cbrx.math.Vec3.unit_z(),
+        cbrx.math.Vec3.unit_z().neg(),
+    ]
+    for d in dirs {
+        let ray = cbrx.math.Ray { origin: pt, dir: d }
+        let .Some(hit) = raycast(idx, ray, 8192.0, true) else {
+            return false
+        }
+        if d.dot(hit.normal) <= 0.01 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn collect_overlapping_tris(
+    idx: SpatialIndex,
+    query: cbrx.math.Aabb,
+    collision_only: bool,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if idx.tris.is_empty() {
+        return out
+    }
+    if !idx.bvh_nodes.is_empty() && idx.bvh_indices.len() == idx.tris.len() {
+        if !idx.bvh_nodes[0].bounds.intersects(query, 0.0) {
+            return out
+        }
+        let stack: Vec<u32> = [0u32]
+        while (try stack.pop()).ok() is .Some(ni) {
+            let node = idx.bvh_nodes[ni.to_u64()]
+            if !node.bounds.intersects(query, 0.0) {
+                continue
+            }
+            if node.count > 0 {
+                let start = node.first_or_left.to_u64()
+                let end = start + node.count.to_u64()
+                for i in start..end {
+                    let ti = idx.bvh_indices[i]
+                    if collision_only && !idx.tris[ti].is_collision {
+                        continue
+                    }
+                    if idx.tris[ti].bounds.intersects(query, 0.0) {
+                        out.push(ti)
+                    }
+                }
+            } else {
+                stack.push(node.right)
+                stack.push(node.first_or_left)
+            }
+        }
+    } else {
+        for ti in 0u64..idx.tris.len() {
+            if collision_only && !idx.tris[ti].is_collision {
+                continue
+            }
+            if idx.tris[ti].bounds.intersects(query, 0.0) {
+                out.push(ti)
+            }
+        }
+    }
+    out
+}
+
+/// Returns true iff an upright player/NPC capsule standing at `base_pos` with `radius` and `height`
+/// is unobstructed by collision geometry.
+pub fn is_capsule_clear(
+    idx: SpatialIndex,
+    base_pos: cbrx.math.Vec3,
+    radius: f64,
+    height: f64,
+) -> bool {
+    if radius <= 0.0 || height <= 0.0 {
+        return true
+    }
+    let margin = std.f64.min(0.5, std.f64.min(radius * 0.1, height * 0.1))
+    let r_eff = radius - margin
+    let y_bot = base_pos.y + margin
+    let y_top = base_pos.y + height - margin
+    if y_top <= y_bot || r_eff <= 0.0 {
+        return true
+    }
+
+    let mid_pt = cbrx.math.Vec3.new(base_pos.x, 0.5 * (y_bot + y_top), base_pos.z)
+    if point_inside_solid(idx, mid_pt) {
+        return false
+    }
+
+    let cap_box = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(base_pos.x - r_eff, y_bot, base_pos.z - r_eff),
+        cbrx.math.Vec3.new(base_pos.x + r_eff, y_top, base_pos.z + r_eff),
+    )
+
+    let r_cap = std.f64.min(r_eff, 0.5 * (y_top - y_bot))
+    let seg_a = cbrx.math.Vec3.new(base_pos.x, y_bot + r_cap, base_pos.z)
+    let seg_b = cbrx.math.Vec3.new(base_pos.x, y_top - r_cap, base_pos.z)
+    let r_sq = r_eff * r_eff
+
+    let candidates = collect_overlapping_tris(idx, cap_box, true)
+    for ti in candidates {
+        let d_sq = segment_triangle_dist_sq(
+            seg_a,
+            seg_b,
+            idx.tris[ti].v0,
+            idx.tris[ti].v1,
+            idx.tris[ti].v2,
+        )
+        if d_sq < r_sq {
+            return false
+        }
+    }
+    true
+}
+
+priv fn polygons_aabb(polys: Vec<cbrx.csg.FacePoly>) -> cbrx.math.Aabb {
+    let bounds = cbrx.math.Aabb.empty()
+    for poly in polys {
+        for v in poly.vertices {
+            bounds = bounds.include_point(v)
+        }
+    }
+    bounds
+}
+
+priv fn polygons_volume(polys: Vec<cbrx.csg.FacePoly>) -> f64 {
+    let sum = cbrx.math.Vec3.zero()
+    let total: u64 = 0
+    for poly in polys {
+        for v in poly.vertices {
+            sum = sum.add(v)
+            total += 1
+        }
+    }
+    if total < 4 {
+        return 0.0
+    }
+    let origin = sum.scale(1.0 / total.to_f64())
+    let vol6: f64 = 0.0
+    for poly in polys {
+        let n = poly.vertices.len()
+        if n < 3 {
+            continue
+        }
+        let a = poly.vertices[0].sub(origin)
+        for k in 1u64..(n - 1) {
+            let b = poly.vertices[k].sub(origin)
+            let c = poly.vertices[k + 1].sub(origin)
+            vol6 += a.dot(b.cross(c))
+        }
+    }
+    std.f64.abs(vol6) / 6.0
+}
+
+priv fn cross2d(a: cbrx.math.Vec2, b: cbrx.math.Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn poly2d_signed_area(pts: Vec<cbrx.math.Vec2>) -> f64 {
+    let n = pts.len()
+    if n < 3 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..n {
+        let j = (i + 1) % n
+        sum += pts[i].x * pts[j].y - pts[j].x * pts[i].y
+    }
+    0.5 * sum
+}
+
+priv fn clip_poly2d_edge(
+    subject: Vec<cbrx.math.Vec2>,
+    e0: cbrx.math.Vec2,
+    e1: cbrx.math.Vec2,
+) -> Vec<cbrx.math.Vec2> {
+    let n = subject.len()
+    if n == 0 {
+        return []
+    }
+    let edge = e1.sub(e0)
+    let out: Vec<cbrx.math.Vec2> = []
+    let eps = -0.000001
+    for i in 0u64..n {
+        let s = subject[i]
+        let e = subject[(i + 1) % n]
+        let ds = cross2d(edge, s.sub(e0))
+        let de = cross2d(edge, e.sub(e0))
+        let s_in = ds >= eps
+        let e_in = de >= eps
+        if s_in && e_in {
+            out.push(e)
+        } else if s_in && !e_in {
+            let denom = ds - de
+            if std.f64.abs(denom) > 0.000000001 {
+                let t = ds / denom
+                out.push(s.add(e.sub(s).scale(t)))
+            }
+        } else if !s_in && e_in {
+            let denom = ds - de
+            if std.f64.abs(denom) > 0.000000001 {
+                let t = ds / denom
+                out.push(s.add(e.sub(s).scale(t)))
+            }
+            out.push(e)
+        }
+    }
+    out
+}
+
+priv fn coplanar_face_overlap_bounds(
+    pa: cbrx.csg.FacePoly,
+    pb: cbrx.csg.FacePoly,
+) -> Option<cbrx.math.Aabb> {
+    if pa.vertices.len() < 3 || pb.vertices.len() < 3 {
+        return .None
+    }
+    let n = pa.normal
+    let origin = pa.vertices[0]
+    let ref_vec = if std.f64.abs(n.y) < 0.9 {
+        cbrx.math.Vec3.unit_y()
+    } else {
+        cbrx.math.Vec3.unit_x()
+    }
+    let u = ref_vec.cross(n).normalize()
+    let v = n.cross(u).normalize()
+
+    let poly_a: Vec<cbrx.math.Vec2> = Vec.with_capacity(pa.vertices.len())
+    for pt in pa.vertices {
+        let rel = pt.sub(origin)
+        poly_a.push(cbrx.math.Vec2.new(rel.dot(u), rel.dot(v)))
+    }
+    let poly_b: Vec<cbrx.math.Vec2> = Vec.with_capacity(pb.vertices.len())
+    for pt in pb.vertices {
+        let rel = pt.sub(origin)
+        poly_b.push(cbrx.math.Vec2.new(rel.dot(u), rel.dot(v)))
+    }
+
+    if poly2d_signed_area(poly_b) < 0.0 {
+        poly_b.reverse()
+    }
+
+    let clipped = poly_a
+    let nb = poly_b.len()
+    for i in 0u64..nb {
+        let e0 = poly_b[i]
+        let e1 = poly_b[(i + 1) % nb]
+        clipped = clip_poly2d_edge(clipped, e0, e1)
+        if clipped.len() < 3 {
+            return .None
+        }
+    }
+
+    let area = std.f64.abs(poly2d_signed_area(clipped))
+    if area <= COPLANAR_MIN_AREA {
+        return .None
+    }
+
+    let bounds = cbrx.math.Aabb.empty()
+    for p2 in clipped {
+        let p3 = origin.add(u.scale(p2.x)).add(v.scale(p2.y))
+        bounds = bounds.include_point(p3)
+    }
+    .Some(bounds)
+}
+
+/// Detect significant brush-brush volumetric overlaps and coplanar z-fighting visible face pairs.
+pub fn detect_brush_overlaps(doc: cbrx.schema.RoomDocument) -> Vec<OverlapPair> {
+    let n = doc.brushes.len()
+    if n < 2 {
+        return []
+    }
+
+    let all_polys: Vec<Vec<cbrx.csg.FacePoly>> = Vec.with_capacity(n)
+    let all_aabbs: Vec<cbrx.math.Aabb> = Vec.with_capacity(n)
+    for b in doc.brushes {
+        let polys = cbrx.csg.build_brush_polygons(b)
+        let aabb = polygons_aabb(polys)
+        all_polys.push(polys)
+        all_aabbs.push(aabb)
+    }
+
+    let out: Vec<OverlapPair> = []
+    for i in 0u64..n {
+        let ai = all_aabbs[i]
+        if ai.is_empty() {
+            continue
+        }
+        for j in (i + 1)..n {
+            let aj = all_aabbs[j]
+            if aj.is_empty() {
+                continue
+            }
+
+            let ox = std.f64.min(ai.max.x, aj.max.x) - std.f64.max(ai.min.x, aj.min.x)
+            let oy = std.f64.min(ai.max.y, aj.max.y) - std.f64.max(ai.min.y, aj.min.y)
+            let oz = std.f64.min(ai.max.z, aj.max.z) - std.f64.max(ai.min.z, aj.min.z)
+            if ox < -COPLANAR_PLANE_EPS || oy < -COPLANAR_PLANE_EPS || oz < -COPLANAR_PLANE_EPS {
+                continue
+            }
+
+            // Check same-normal coplanar visible face z-fighting.
+            let has_coplanar = false
+            let coplanar_bounds = cbrx.math.Aabb.empty()
+            if doc.brushes[i].visible && doc.brushes[j].visible {
+                for pa in all_polys[i] {
+                    if is_non_visual_role(doc.brushes[i].faces[pa.face_index].material.tool_role) {
+                        continue
+                    }
+                    let da = pa.normal.dot(pa.vertices[0])
+                    for pb in all_polys[j] {
+                        if is_non_visual_role(doc.brushes[j].faces[pb.face_index].material.tool_role) {
+                            continue
+                        }
+                        if pa.normal.dot(pb.normal) <= 0.999 {
+                            continue
+                        }
+                        let db = pb.normal.dot(pb.vertices[0])
+                        if std.f64.abs(da - db) > COPLANAR_PLANE_EPS {
+                            continue
+                        }
+                        if coplanar_face_overlap_bounds(pa, pb) is .Some(cb) {
+                            has_coplanar = true
+                            coplanar_bounds = coplanar_bounds.union(cb)
+                        }
+                    }
+                }
+            }
+
+            // Check true 3D convex intersection volume.
+            let has_vol = false
+            let vol_bounds = cbrx.math.Aabb.empty()
+            if ox > COPLANAR_PLANE_EPS && oy > COPLANAR_PLANE_EPS && oz > COPLANAR_PLANE_EPS {
+                let combined_faces: Vec<cbrx.schema.BrushFace> = Vec.with_capacity(
+                    doc.brushes[i].faces.len() + doc.brushes[j].faces.len(),
+                )
+                for f in doc.brushes[i].faces {
+                    combined_faces.push(f.clone())
+                }
+                for f in doc.brushes[j].faces {
+                    combined_faces.push(f.clone())
+                }
+                let probe = cbrx.schema.Brush {
+                    id: "_overlap_probe",
+                    faces: combined_faces,
+                }
+                let inter_polys = cbrx.csg.build_brush_polygons(probe)
+                if inter_polys.len() >= 4 && polygons_volume(inter_polys) > OVERLAP_MIN_VOLUME {
+                    has_vol = true
+                    vol_bounds = polygons_aabb(inter_polys)
+                }
+            }
+
+            if has_vol {
+                out.push(OverlapPair {
+                    a_id: doc.brushes[i].id.clone(),
+                    b_id: doc.brushes[j].id.clone(),
+                    overlap_bounds: vol_bounds,
+                    is_coplanar: has_coplanar,
+                })
+            } else if has_coplanar {
+                out.push(OverlapPair {
+                    a_id: doc.brushes[i].id.clone(),
+                    b_id: doc.brushes[j].id.clone(),
+                    overlap_bounds: coplanar_bounds,
+                    is_coplanar: true,
+                })
+            }
+        }
+    }
+
+    out
+}
+
+/// Probe every canonical exit doorway of `doc.meta.shape` (`192x320` at `+-1024`) for solid obstructions
+/// and verify each exit has a nearby navigation `waypoint` entity.
+pub fn check_doorway_sockets(
+    doc: cbrx.schema.RoomDocument,
+    idx: SpatialIndex,
+) -> Vec<DoorwayCheck> {
+    let exits = doc.meta.shape.exit_sides()
+    let out: Vec<DoorwayCheck> = Vec.with_capacity(exits.len())
+
+    let probe_heights: Vec<f64> = [160.0, 96.0, 240.0]
+    let probe_offsets: Vec<f64> = [0.0, -64.0, 64.0]
+    let probe_start_out: f64 = 16.0
+    let probe_depth_in: f64 = 160.0
+    let probe_len = probe_start_out + probe_depth_in
+
+    for side in exits {
+        let center = side.exit_center()
+        let inward = side.inward_normal()
+        let tangent = cbrx.math.Vec3.unit_y().cross(inward)
+
+        let open_clearance = true
+        let blocked_by = ""
+        for y in probe_heights {
+            if !open_clearance {
+                break
+            }
+            for off in probe_offsets {
+                let start = center
+                    .sub(inward.scale(probe_start_out))
+                    .add(tangent.scale(off))
+                    .add(cbrx.math.Vec3.new(0.0, y, 0.0))
+                let ray = cbrx.math.Ray { origin: start, dir: inward }
+                if raycast(idx, ray, probe_len, true) is .Some(hit) {
+                    open_clearance = false
+                    blocked_by = hit.source_id
+                    break
+                }
+            }
+        }
+
+        let target_wp = side.waypoint_pos()
+        let has_exit_waypoint = for ent in doc.entities {
+            if ent.kind is .Waypoint && ent.pos.dist(target_wp) <= EXIT_WAYPOINT_MAX_DIST {
+                break true
+            }
+        } else {
+            false
+        }
+
+        out.push(DoorwayCheck {
+            side,
+            open_clearance,
+            has_exit_waypoint,
+            blocked_by,
+        })
+    }
+
+    out
+}
+
+priv fn waypoints_have_nav_los(
+    idx: SpatialIndex,
+    a: cbrx.math.Vec3,
+    b: cbrx.math.Vec3,
+) -> bool {
+    let offsets: Vec<f64> = [2.0, 64.0, 128.0]
+    for dy in offsets {
+        let pa = a.add(cbrx.math.Vec3.new(0.0, dy, 0.0))
+        let pb = b.add(cbrx.math.Vec3.new(0.0, dy, 0.0))
+        if !has_line_of_sight(idx, pa, pb) {
+            return false
+        }
+    }
+    true
+}
+
+/// Verify via BFS that all `Waypoint` entities in `doc` form a single connected component
+/// under unobstructed line-of-sight across heights `Y = 32..160`.
+pub fn check_waypoint_connectivity(doc: cbrx.schema.RoomDocument, idx: SpatialIndex) -> bool {
+    let waypoints: Vec<cbrx.math.Vec3> = []
+    for ent in doc.entities {
+        if ent.kind is .Waypoint {
+            waypoints.push(ent.pos)
+        }
+    }
+
+    let n = waypoints.len()
+    if n == 0 {
+        return false
+    }
+    if n == 1 {
+        return true
+    }
+
+    let visited = Vec.filled(n, false)
+    let queue: Vec<u64> = [0u64]
+    visited[0] = true
+    let head: u64 = 0
+    let seen: u64 = 1
+
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        for v in 0u64..n {
+            if visited[v] {
+                continue
+            }
+            if waypoints_have_nav_los(idx, waypoints[u], waypoints[v]) {
+                visited[v] = true
+                seen += 1
+                queue.push(v)
+            }
+        }
+    }
+
+    seen == n
+}
+
+priv fn color_luminance(c: cbrx.math.ColorRgb) -> f64 {
+    let r = std.f64.clamp(c.r, 0.0, 255.0) / 255.0
+    let g = std.f64.clamp(c.g, 0.0, 255.0) / 255.0
+    let b = std.f64.clamp(c.b, 0.0, 255.0) / 255.0
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn spotlight_direction(pitch_deg: f64, yaw_deg: f64) -> cbrx.math.Vec3 {
+    let norm_pitch = if std.f64.abs(pitch_deg - 450.0) < 1.0 {
+        -90.0
+    } else {
+        pitch_deg
+    }
+    let p = cbrx.math.deg_to_rad(norm_pitch)
+    let y = cbrx.math.deg_to_rad(yaw_deg)
+    let cp = std.f64.cos(p)
+    cbrx.math.Vec3.new(cp * std.f64.sin(y), std.f64.sin(p), cp * std.f64.cos(y)).normalize()
+}
+
+priv fn sample_point_luminance(
+    doc: cbrx.schema.RoomDocument,
+    idx: SpatialIndex,
+    pt: cbrx.math.Vec3,
+) -> f64 {
+    let lum: f64 = 0.0
+    for ent in doc.entities {
+        match ent.kind {
+            .Light(pl) => {
+                if pl.range <= 0.001 || pl.intensity <= 0.0 {
+                    continue
+                }
+                let d = pt.dist(ent.pos)
+                if d >= pl.range {
+                    continue
+                }
+                if !has_line_of_sight(idx, pt, ent.pos) {
+                    continue
+                }
+                let u = d / pl.range
+                let att = 1.0 - u * u
+                lum += pl.intensity * color_luminance(pl.color) * att
+            }
+            .Spotlight(sp) => {
+                if sp.range <= 0.001 || sp.intensity <= 0.0 {
+                    continue
+                }
+                let to_sample = pt.sub(ent.pos)
+                let d = to_sample.len()
+                if d >= sp.range {
+                    continue
+                }
+                let sdir = spotlight_direction(sp.pitch, sp.yaw)
+                let dir_to = if d > 0.0001 { to_sample.scale(1.0 / d) } else { sdir }
+                let cos_theta = sdir.dot(dir_to)
+                let half_outer = cbrx.math.deg_to_rad(std.f64.clamp(sp.outer_cone_angle, 1.0, 360.0) * 0.5)
+                let cos_outer = std.f64.cos(half_outer)
+                if cos_theta <= cos_outer {
+                    continue
+                }
+                if !has_line_of_sight(idx, pt, ent.pos) {
+                    continue
+                }
+                let cos_inner = std.f64.cos(half_outer * 0.7)
+                let cone_att = if cos_inner > cos_outer + 0.0001 {
+                    std.f64.clamp((cos_theta - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0)
+                } else {
+                    1.0
+                }
+                let u = d / sp.range
+                let dist_att = 1.0 - u * u
+                lum += sp.intensity * color_luminance(sp.color) * dist_att * cone_att
+            }
+            _ => {}
+        }
+    }
+    lum
+}
+
+priv fn collect_walkable_samples(idx: SpatialIndex) -> Vec<cbrx.math.Vec3> {
+    if idx.bounds.is_empty() {
+        return []
+    }
+    let span_x = idx.bounds.max.x - idx.bounds.min.x
+    let span_z = idx.bounds.max.z - idx.bounds.min.z
+    if span_x <= 1.0 || span_z <= 1.0 {
+        return []
+    }
+
+    let sample_y = if idx.bounds.min.y <= 64.0 && idx.bounds.max.y >= 64.0 {
+        64.0
+    } else {
+        idx.bounds.center().y
+    }
+
+    let raw_nx = std.f64.round(span_x / 128.0).to_u64()
+    let raw_nz = std.f64.round(span_z / 128.0).to_u64()
+    let nx = std.num.clamp(raw_nx, 4u64, 16u64)
+    let nz = std.num.clamp(raw_nz, 4u64, 16u64)
+    let dx = span_x / nx.to_f64()
+    let dz = span_z / nz.to_f64()
+
+    let enclosed: Vec<cbrx.math.Vec3> = []
+    let floor_only: Vec<cbrx.math.Vec3> = []
+    for ix in 0u64..nx {
+        let x = idx.bounds.min.x + (ix.to_f64() + 0.5) * dx
+        for iz in 0u64..nz {
+            let z = idx.bounds.min.z + (iz.to_f64() + 0.5) * dz
+            let pt = cbrx.math.Vec3.new(x, sample_y, z)
+            if point_inside_solid(idx, pt) {
+                continue
+            }
+            let .Some(fy) = floor_height_below(idx, pt, 128.0) else {
+                continue
+            }
+            if fy > sample_y - 4.0 {
+                continue
+            }
+            floor_only.push(pt)
+            if ceiling_height_above(idx, pt, 1600.0) is .Some(cy) {
+                if cy > sample_y + 4.0 {
+                    enclosed.push(pt)
+                }
+            }
+        }
+    }
+
+    if !enclosed.is_empty() {
+        enclosed
+    } else {
+        floor_only
+    }
+}
+
+/// Sample analytic lighting across the room's walkable interior (`Y = 64`) with raycast shadow occlusion.
+pub fn estimate_lighting_stats(doc: cbrx.schema.RoomDocument, idx: SpatialIndex) -> LightingStats {
+    let light_count: u64 = 0
+    let spotlight_count: u64 = 0
+    let probe_count: u64 = 0
+    for ent in doc.entities {
+        match ent.kind {
+            .Light(_) => {
+                light_count += 1
+            }
+            .Spotlight(_) => {
+                spotlight_count += 1
+            }
+            .ReflectionProbe(_) => {
+                probe_count += 1
+            }
+            _ => {}
+        }
+    }
+
+    let samples = collect_walkable_samples(idx)
+    let sample_count = samples.len()
+    if sample_count == 0 {
+        return LightingStats {
+            sample_count: 0,
+            dark_ratio: 0.0,
+            bright_ratio: 0.0,
+            mean_luminance: 0.0,
+            contrast_ratio: 0.0,
+            light_count,
+            spotlight_count,
+            probe_count,
+        }
+    }
+
+    let dark_count: u64 = 0
+    let bright_count: u64 = 0
+    let lum_sum: f64 = 0.0
+    let min_lum: f64 = 1_000_000_000.0
+    let max_lum: f64 = 0.0
+
+    for pt in samples {
+        let l = sample_point_luminance(doc, idx, pt)
+        lum_sum += l
+        if l < DARK_LUMINANCE_THRESHOLD {
+            dark_count += 1
+        }
+        if l > BRIGHT_LUMINANCE_THRESHOLD {
+            bright_count += 1
+        }
+        if l < min_lum {
+            min_lum = l
+        }
+        if l > max_lum {
+            max_lum = l
+        }
+    }
+
+    let nf = sample_count.to_f64()
+    let mean_luminance = lum_sum / nf
+    let contrast_ratio = (max_lum + 0.05) / (min_lum + 0.05)
+
+    LightingStats {
+        sample_count,
+        dark_ratio: dark_count.to_f64() / nf,
+        bright_ratio: bright_count.to_f64() / nf,
+        mean_luminance,
+        contrast_ratio,
+        light_count,
+        spotlight_count,
+        probe_count,
+    }
+}

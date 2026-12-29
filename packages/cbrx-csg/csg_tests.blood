@@ -1,0 +1,460 @@
+namespace cbrx.csg
+
+priv fn point_strictly_inside_brush(b: cbrx.schema.Brush, pt: cbrx.math.Vec3) -> bool {
+    for f in b.faces {
+        if f.plane.signed_distance(pt) >= -0.5 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn point_inside_any_brush(brushes: Vec<cbrx.schema.Brush>, pt: cbrx.math.Vec3) -> bool {
+    for b in brushes {
+        if point_strictly_inside_brush(b, pt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_valid_shell(
+    shape: cbrx.schema.RoomShape,
+    zone: cbrx.schema.Zone,
+    corridor_hw: f64,
+) {
+    let doc = cbrx.schema.RoomDocument.new("test_room", zone, shape)
+    build_cb2_room_shell(mut doc, 16.0, corridor_hw)
+
+    assert doc.brushes.len() >= 6
+    for b in doc.brushes {
+        assert is_brush_valid(b)
+    }
+
+    // Verify zero pairwise overlap among all generated shell brushes.
+    for i in 0u64..doc.brushes.len() {
+        let ai = brush_aabb(doc.brushes[i])
+        for j in (i + 1)..doc.brushes.len() {
+            let aj = brush_aabb(doc.brushes[j])
+            let ox = std.f64.min(ai.max.x, aj.max.x) - std.f64.max(ai.min.x, aj.min.x)
+            let oy = std.f64.min(ai.max.y, aj.max.y) - std.f64.max(ai.min.y, aj.min.y)
+            let oz = std.f64.min(ai.max.z, aj.max.z) - std.f64.max(ai.min.z, aj.min.z)
+            let overlap_vol = std.f64.max(0.0, ox) * std.f64.max(0.0, oy) * std.f64.max(0.0, oz)
+            assert overlap_vol < 0.01
+        }
+    }
+
+    let bounds = document_aabb(doc)
+    assert bounds.fits_cb2_cell(0.1)
+    assert std.f64.abs(bounds.min.y - (-16.0)) < 0.01
+    assert std.f64.abs(bounds.max.y - (zone.default_ceiling() + 16.0)) < 0.01
+
+    // Verify floor below center and ceiling above center are solid.
+    assert point_inside_any_brush(doc.brushes, cbrx.math.Vec3.new(0.0, -8.0, 0.0))
+    assert point_inside_any_brush(doc.brushes, cbrx.math.Vec3.new(0.0, zone.default_ceiling() + 8.0, 0.0))
+
+    // Verify doorway openings have zero brush geometry inside them and solid lintels above them.
+    let exits = shape.exit_sides()
+    for side in exits {
+        let door_mid = side.exit_center().add(cbrx.math.Vec3.new(0.0, 160.0, 0.0)).add(side.inward_normal().scale(8.0))
+        assert !point_inside_any_brush(doc.brushes, door_mid)
+
+        let lintel_pt = side.exit_center().add(cbrx.math.Vec3.new(0.0, 350.0, 0.0)).add(side.inward_normal().scale(8.0))
+        assert point_inside_any_brush(doc.brushes, lintel_pt)
+    }
+
+    // Verify waypoints, anchors, spotlight, and reflectionprobe exist and waypoints are in open space.
+    let wp_count: u64 = 0
+    let spot_count: u64 = 0
+    let probe_count: u64 = 0
+    for ent in doc.entities {
+        match ent.kind {
+            .Waypoint => {
+                wp_count += 1
+                assert !point_inside_any_brush(doc.brushes, ent.pos)
+            }
+            .Spotlight(sd) => {
+                spot_count += 1
+                assert std.f64.abs(sd.pitch - (-90.0)) < 0.001
+                assert std.f64.abs(sd.range - 900.0) < 0.001
+                assert std.f64.abs(sd.intensity - 0.85) < 0.001
+            }
+            .ReflectionProbe(rp) => {
+                probe_count += 1
+                assert !rp.bounds.is_empty()
+                assert rp.bounds.fits_cb2_cell(0.1)
+            }
+            _ => {}
+        }
+    }
+    assert wp_count == exits.len() + 1
+    assert spot_count == 1
+    assert probe_count == 1
+
+    // Verify named anchors: center_floor, center_ceiling, plus doorway_<side>.
+    assert doc.anchors.len() == exits.len() + 2
+    let has_center_floor = false
+    let has_center_ceil = false
+    for a in doc.anchors {
+        if a.name == "center_floor" {
+            has_center_floor = true
+        }
+        if a.name == "center_ceiling" {
+            has_center_ceil = true
+        }
+    }
+    assert has_center_floor
+    assert has_center_ceil
+    for side in exits {
+        let expected_name = "doorway_${side.name()}"
+        let found_anchor = false
+        for a in doc.anchors {
+            if a.name == expected_name {
+                found_anchor = true
+                assert a.pos.approx_eq(side.exit_center(), 0.01)
+            }
+        }
+        assert found_anchor
+    }
+}
+
+test "make_uniform_box polygons triangulation and aabb" {
+    let min = cbrx.math.Vec3.new(-64.0, 0.0, -32.0)
+    let max = cbrx.math.Vec3.new(64.0, 128.0, 96.0)
+    let box_b = make_uniform_box("b1", min, max, "whitewall.png")
+
+    assert is_brush_valid(box_b)
+    let polys = build_brush_polygons(box_b)
+    assert polys.len() == 6
+    for p in polys {
+        assert p.vertices.len() == 4
+        // Verify CCW outward winding for every face triangle.
+        let v0 = p.vertices[0]
+        let v1 = p.vertices[1]
+        let v2 = p.vertices[2]
+        assert v1.sub(v0).cross(v2.sub(v0)).dot(p.normal) > 0.0
+    }
+
+    let surfs = triangulate_brush(box_b)
+    assert surfs.len() == 1
+    assert surfs[0].vertices.len() == 24
+    assert surfs[0].indices.len() == 36
+
+    let col = triangulate_brush_collision(box_b)
+    assert col.collision
+    assert col.vertices.len() == 24
+    assert col.indices.len() == 36
+
+    let aabb = brush_aabb(box_b)
+    assert aabb.min.approx_eq(min, 0.001)
+    assert aabb.max.approx_eq(max, 0.001)
+}
+
+test "make_box material grouping and tool roles" {
+    let b = make_box(
+        "room_block",
+        cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(256.0, 128.0, 256.0),
+        "whitewall.png",
+        "concretefloor.jpg",
+        "ceiling.jpg",
+    )
+    let surfs = triangulate_brush(b)
+    assert surfs.len() == 3
+
+    // Mark one wall face remove_face and another invisible_collision.
+    b.faces[0].material.tool_role = "remove_face"
+    b.faces[1].material.tool_role = "invisible_collision"
+
+    let vis = triangulate_brush(b)
+    let vis_tris: u64 = 0
+    for s in vis {
+        vis_tris += s.indices.len() / 3
+    }
+    assert vis_tris == 8
+
+    let col = triangulate_brush_collision(b)
+    assert col.indices.len() / 3 == 10
+
+    b.solid_collision = false
+    let no_col = triangulate_brush_collision(b)
+    assert !no_col.collision
+    assert no_col.indices.len() == 0
+}
+
+test "uv axes and project_uv" {
+    let (fu, fv) = default_uv_axes(cbrx.math.Vec3.unit_y())
+    assert fu.approx_eq(cbrx.math.Vec3.new(1.0, 0.0, 0.0), 0.0001)
+    assert fv.approx_eq(cbrx.math.Vec3.new(0.0, 0.0, -1.0), 0.0001)
+
+    let (wu, wv) = default_uv_axes(cbrx.math.Vec3.unit_x())
+    assert wu.approx_eq(cbrx.math.Vec3.new(0.0, 0.0, 1.0), 0.0001)
+    assert wv.approx_eq(cbrx.math.Vec3.new(0.0, -1.0, 0.0), 0.0001)
+
+    let mat = cbrx.schema.FaceMaterial {
+        u_axis: cbrx.math.Vec3.unit_x(),
+        v_axis: cbrx.math.Vec3.unit_y().neg(),
+        u_shift: 64.0,
+        v_shift: 0.0,
+        u_scale: 1.0,
+        v_scale: 2.0,
+    }
+    let uv = project_uv(cbrx.math.Vec3.new(128.0, -256.0, 0.0), mat, 256.0, 256.0)
+    assert uv.approx_eq(cbrx.math.Vec2.new(0.75, 0.5), 0.0001)
+}
+
+test "clip_brush both halves preserve combined aabb" {
+    let min = cbrx.math.Vec3.new(-100.0, 0.0, -50.0)
+    let max = cbrx.math.Vec3.new(100.0, 200.0, 50.0)
+    let orig = make_uniform_box("clip_me", min, max, "metal3.jpg")
+    let plane = cbrx.math.Plane.from_normal_point(
+        cbrx.math.Vec3.unit_x(),
+        cbrx.math.Vec3.new(20.0, 0.0, 0.0),
+    )
+
+    let halves = clip_brush(orig, plane, .Both)
+    assert halves.len() == 2
+    assert is_brush_valid(halves[0])
+    assert is_brush_valid(halves[1])
+
+    let a0 = brush_aabb(halves[0])
+    let a1 = brush_aabb(halves[1])
+    let combined = a0.union(a1)
+    assert combined.min.approx_eq(min, 0.01)
+    assert combined.max.approx_eq(max, 0.01)
+    assert std.f64.abs(a0.min.x - 20.0) < 0.01
+    assert std.f64.abs(a1.max.x - 20.0) < 0.01
+}
+
+test "carve_aabb cuts canonical 192x320 doorway cleanly into 3 pieces" {
+    let wall = make_uniform_box(
+        "south_wall",
+        cbrx.math.Vec3.new(-1024.0, 0.0, -1024.0),
+        cbrx.math.Vec3.new(1024.0, 384.0, -1008.0),
+        "whitewall.png",
+    )
+    let doorway = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(-96.0, 0.0, -1025.0),
+        cbrx.math.Vec3.new(96.0, 320.0, -1007.0),
+    )
+
+    let pieces = carve_aabb(wall, doorway)
+    assert pieces.len() == 3
+
+    let total_vol: f64 = 0.0
+    for p in pieces {
+        assert is_brush_valid(p)
+        let pa = brush_aabb(p)
+        let sz = pa.size()
+        total_vol += sz.x * sz.y * sz.z
+        // Ensure zero piece geometry intrudes into the interior of the doorway opening.
+        assert !brush_overlaps_aabb_volume(p, doorway)
+    }
+
+    // Wall volume minus doorway volume: (2048*384 - 192*320) * 16 = 11,599,872.
+    let expected_vol = (2048.0 * 384.0 - 192.0 * 320.0) * 16.0
+    assert std.f64.abs(total_vol - expected_vol) < 1.0
+
+    // Ensure the 3 pieces are mutually non-overlapping.
+    for i in 0u64..pieces.len() {
+        let ai = brush_aabb(pieces[i])
+        for j in (i + 1)..pieces.len() {
+            let aj = brush_aabb(pieces[j])
+            let ox = std.f64.min(ai.max.x, aj.max.x) - std.f64.max(ai.min.x, aj.min.x)
+            let oy = std.f64.min(ai.max.y, aj.max.y) - std.f64.max(ai.min.y, aj.min.y)
+            let oz = std.f64.min(ai.max.z, aj.max.z) - std.f64.max(ai.min.z, aj.min.z)
+            let overlap_vol = std.f64.max(0.0, ox) * std.f64.max(0.0, oy) * std.f64.max(0.0, oz)
+            assert overlap_vol < 0.01
+        }
+    }
+}
+
+test "hollow_box builds 6 valid non-overlapping shell pieces" {
+    let min = cbrx.math.Vec3.new(-256.0, 0.0, -256.0)
+    let max = cbrx.math.Vec3.new(256.0, 384.0, 256.0)
+    let parts = hollow_box("hb", min, max, 16.0, "whitewall.png", "concretefloor.jpg", "ceiling.jpg")
+    assert parts.len() == 6
+
+    let combined = cbrx.math.Aabb.empty()
+    for p in parts {
+        assert is_brush_valid(p)
+        combined = combined.union(brush_aabb(p))
+    }
+    assert combined.min.approx_eq(min, 0.01)
+    assert combined.max.approx_eq(max, 0.01)
+}
+
+test "primitives cylinder wedge stairs and arch are valid convex brushes" {
+    let cyl = make_cylinder("cyl1", cbrx.math.Vec3.new(0.0, 192.0, 0.0), 32.0, 384.0, 12, "metal3.jpg")
+    assert is_brush_valid(cyl)
+    assert build_brush_polygons(cyl).len() == 14
+    let ca = brush_aabb(cyl)
+    assert std.f64.abs(ca.min.y - 0.0) < 0.01
+    assert std.f64.abs(ca.max.y - 384.0) < 0.01
+
+    let wedge_px = make_wedge("w1", cbrx.math.Vec3.new(0.0, 0.0, 0.0), cbrx.math.Vec3.new(128.0, 64.0, 64.0), "+x", "concretefloor.jpg")
+    let wedge_nx = make_wedge("w2", cbrx.math.Vec3.new(0.0, 0.0, 0.0), cbrx.math.Vec3.new(128.0, 64.0, 64.0), "-x", "concretefloor.jpg")
+    let wedge_pz = make_wedge("w3", cbrx.math.Vec3.new(0.0, 0.0, 0.0), cbrx.math.Vec3.new(64.0, 64.0, 128.0), "+z", "concretefloor.jpg")
+    let wedge_nz = make_wedge("w4", cbrx.math.Vec3.new(0.0, 0.0, 0.0), cbrx.math.Vec3.new(64.0, 64.0, 128.0), "-z", "concretefloor.jpg")
+    assert is_brush_valid(wedge_px) && build_brush_polygons(wedge_px).len() == 5
+    assert is_brush_valid(wedge_nx) && build_brush_polygons(wedge_nx).len() == 5
+    assert is_brush_valid(wedge_pz) && build_brush_polygons(wedge_pz).len() == 5
+    assert is_brush_valid(wedge_nz) && build_brush_polygons(wedge_nz).len() == 5
+
+    let stairs = make_stairs("st", cbrx.math.Vec3.new(0.0, 0.0, 0.0), cbrx.math.Vec3.new(128.0, 64.0, 96.0), 8, "+x", "metalfloor.jpg")
+    assert stairs.len() == 8
+    let stair_bounds = cbrx.math.Aabb.empty()
+    for s in stairs {
+        assert is_brush_valid(s)
+        stair_bounds = stair_bounds.union(brush_aabb(s))
+    }
+    assert stair_bounds.min.approx_eq(cbrx.math.Vec3.zero(), 0.01)
+    assert stair_bounds.max.approx_eq(cbrx.math.Vec3.new(128.0, 64.0, 96.0), 0.01)
+
+    let arch = make_arch("ar", cbrx.math.Vec3.new(0.0, 128.0, 0.0), 128.0, 96.0, 32.0, 6, "whitewall.png")
+    assert arch.len() == 6
+    for seg in arch {
+        assert is_brush_valid(seg)
+        assert build_brush_polygons(seg).len() == 6
+    }
+}
+
+test "build_cb2_room_shell corridor layout all 5 shapes" {
+    assert_valid_shell(.DeadEnd, .Lcz, 256.0)
+    assert_valid_shell(.Hallway, .Hcz, 256.0)
+    assert_valid_shell(.Corner, .Ez, 256.0)
+    assert_valid_shell(.TJunction, .Lcz, 320.0)
+    assert_valid_shell(.Cross, .Hcz, 256.0)
+}
+
+test "build_cb2_room_shell full-cell layout all 5 shapes" {
+    assert_valid_shell(.DeadEnd, .Ez, 1024.0)
+    assert_valid_shell(.Hallway, .Lcz, 1024.0)
+    assert_valid_shell(.Corner, .Hcz, 1024.0)
+    assert_valid_shell(.TJunction, .Ez, 1024.0)
+    assert_valid_shell(.Cross, .Lcz, 1024.0)
+}
+
+test "is_brush_valid rejects degenerate and open brushes" {
+    let empty_b = cbrx.schema.Brush { id: "empty", faces: [] }
+    assert !is_brush_valid(empty_b)
+
+    let flat_b = make_uniform_box(
+        "flat",
+        cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(64.0, 0.0, 64.0),
+        "whitewall.png",
+    )
+    assert !is_brush_valid(flat_b)
+
+    // Remove the top face of a valid box so it becomes unbounded/open.
+    let open_b = make_uniform_box(
+        "open",
+        cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(64.0, 64.0, 64.0),
+        "whitewall.png",
+    )
+    let _ = try open_b.faces.pop()
+    assert !is_brush_valid(open_b)
+}
+
+test "carve_aabb miss engulf window and cavity cases" {
+    let wall = make_uniform_box(
+        "wall",
+        cbrx.math.Vec3.new(-256.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(256.0, 256.0, 16.0),
+        "whitewall.png",
+    )
+
+    // Disjoint hole leaves brush intact.
+    let miss_hole = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(500.0, 0.0, -10.0),
+        cbrx.math.Vec3.new(600.0, 100.0, 30.0),
+    )
+    let miss = carve_aabb(wall, miss_hole)
+    assert miss.len() == 1
+    assert is_brush_valid(miss[0])
+
+    // Enclosing hole removes entire brush.
+    let big_hole = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(-500.0, -10.0, -10.0),
+        cbrx.math.Vec3.new(500.0, 500.0, 30.0),
+    )
+    let gone = carve_aabb(wall, big_hole)
+    assert gone.len() == 0
+
+    // Window cutout centered inside wall yields 4 pieces (left, right, sill, lintel).
+    let win_hole = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(-64.0, 64.0, -2.0),
+        cbrx.math.Vec3.new(64.0, 192.0, 18.0),
+    )
+    let win_pieces = carve_aabb(wall, win_hole)
+    assert win_pieces.len() == 4
+    for p in win_pieces {
+        assert is_brush_valid(p)
+        assert !brush_overlaps_aabb_volume(p, win_hole)
+    }
+
+    // Interior cavity inside a cube yields 6 pieces.
+    let cube = make_uniform_box(
+        "cube",
+        cbrx.math.Vec3.new(-100.0, -100.0, -100.0),
+        cbrx.math.Vec3.new(100.0, 100.0, 100.0),
+        "metal3.jpg",
+    )
+    let cavity = cbrx.math.Aabb.from_min_max(
+        cbrx.math.Vec3.new(-50.0, -50.0, -50.0),
+        cbrx.math.Vec3.new(50.0, 50.0, 50.0),
+    )
+    let shell_pieces = carve_aabb(cube, cavity)
+    assert shell_pieces.len() == 6
+    for p in shell_pieces {
+        assert is_brush_valid(p)
+        assert !brush_overlaps_aabb_volume(p, cavity)
+    }
+}
+
+test "triangulate_brush separates alpha flag and uv rotation" {
+    let b = make_uniform_box(
+        "glass_box",
+        cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+        cbrx.math.Vec3.new(128.0, 128.0, 128.0),
+        "glass.png",
+    )
+    b.faces[0].material.alpha = true
+    let surfs = triangulate_brush(b)
+    assert surfs.len() == 2
+
+    let rot_mat = cbrx.schema.FaceMaterial {
+        u_axis: cbrx.math.Vec3.unit_x(),
+        v_axis: cbrx.math.Vec3.unit_y(),
+        rotation: 90.0,
+    }
+    let uv = project_uv(cbrx.math.Vec3.new(256.0, 0.0, 0.0), rot_mat, 256.0, 256.0)
+    assert uv.approx_eq(cbrx.math.Vec2.new(0.0, 1.0), 0.0001)
+}
+
+test "document_aabb includes raw surfaces and shell json round-trip" {
+    let doc = cbrx.schema.RoomDocument.new("lcz_cross_01", .Lcz, .Cross)
+    build_cb2_room_shell(mut doc, 16.0, 256.0)
+
+    let extra_surf = cbrx.schema.RawSurface {
+        id: "raw_0",
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(0.0, 900.0, 0.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+        ],
+    }
+    doc.raw_surfaces.push(extra_surf)
+    let aabb = document_aabb(doc)
+    assert std.f64.abs(aabb.max.y - 900.0) < 0.01
+
+    let encoded = doc.to_json_pretty()?
+    let decoded = cbrx.schema.RoomDocument.from_json(encoded)?
+    assert decoded.brushes.len() == doc.brushes.len()
+    assert decoded.entities.len() == doc.entities.len()
+    assert decoded.anchors.len() == doc.anchors.len()
+}

@@ -1,0 +1,21 @@
+Package {
+    name: "cbrx.ui"
+    version: "0.1.0"
+    entry: "cbrx.ui.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "cbrx.math" }
+        Dep { name: "cbrx.schema" }
+        Dep { name: "cbrx.csg" }
+        Dep { name: "cbrx.formats" }
+        Dep { name: "cbrx.kb" }
+        Dep { name: "cbrx.spatial" }
+        Dep { name: "cbrx.commands" }
+        Dep { name: "cbrx.render" }
+        Dep { name: "cbrx.audit" }
+        Dep { name: "cbrx.acp" }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

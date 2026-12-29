@@ -1,0 +1,1086 @@
+namespace cbrx.formats
+
+/// Error raised when decoding or encoding CB2 binary or text formats fails.
+@derive(Show, Eq)
+pub struct FormatError {
+    pub message: str
+}
+
+priv fn rmesh_read_u8(mut r: std.bytes.Reader) -> u8 fails { FormatError } {
+    let .Some(v) = r.u8() else {
+        fail FormatError { message: "Unexpected EOF reading u8 at offset ${r.pos()}" }
+    }
+    v
+}
+
+priv fn rmesh_read_i32(mut r: std.bytes.Reader) -> i32 fails { FormatError } {
+    let .Some(v) = r.i32_le() else {
+        fail FormatError { message: "Unexpected EOF reading i32 at offset ${r.pos()}" }
+    }
+    v
+}
+
+priv fn rmesh_read_u32(mut r: std.bytes.Reader) -> u32 fails { FormatError } {
+    let .Some(v) = r.u32_le() else {
+        fail FormatError { message: "Unexpected EOF reading u32 at offset ${r.pos()}" }
+    }
+    v
+}
+
+priv fn rmesh_read_f32(mut r: std.bytes.Reader) -> f64 fails { FormatError } {
+    let bits = rmesh_read_u32(mut r)?
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn rmesh_read_vec2(mut r: std.bytes.Reader) -> cbrx.math.Vec2 fails { FormatError } {
+    let x = rmesh_read_f32(mut r)?
+    let y = rmesh_read_f32(mut r)?
+    cbrx.math.Vec2.new(x, y)
+}
+
+priv fn rmesh_read_vec3(mut r: std.bytes.Reader) -> cbrx.math.Vec3 fails { FormatError } {
+    let x = rmesh_read_f32(mut r)?
+    let y = rmesh_read_f32(mut r)?
+    let z = rmesh_read_f32(mut r)?
+    cbrx.math.Vec3.new(x, y, z)
+}
+
+priv fn rmesh_skip(mut r: std.bytes.Reader, n: u64) fails { FormatError } {
+    let .Some(_) = r.skip(n) else {
+        fail FormatError { message: "Unexpected EOF skipping ${n} bytes at offset ${r.pos()}" }
+    }
+}
+
+priv fn rmesh_decode_latin1(raw: [u8]) -> str {
+    let b = std.text.Builder.new()
+    for byte in raw {
+        if byte < 128 {
+            b.push_byte(byte)
+        } else {
+            b.push_scalar(byte.to_u32())
+        }
+    }
+    b.finish()
+}
+
+priv fn rmesh_read_b3d_str(mut r: std.bytes.Reader) -> str fails { FormatError } {
+    let n = rmesh_read_i32(mut r)?
+    if n < 0 {
+        fail FormatError { message: "Negative b3d string length ${n} at offset ${r.pos()}" }
+    }
+    let len = n.to_u64()
+    if len == 0 {
+        return ""
+    }
+    let .Some(raw) = r.take(len) else {
+        fail FormatError { message: "Unexpected EOF reading b3d string (${len}B) at offset ${r.pos()}" }
+    }
+    rmesh_decode_latin1(raw)
+}
+
+priv fn rmesh_write_i32(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.cast_unsigned())
+}
+
+priv fn rmesh_write_f32(mut out: std.bytes.Bytes, v: f64) {
+    let f = v.to_f32()
+    out.push_u32_le(std.f32.to_bits(f))
+}
+
+priv fn rmesh_write_vec2(mut out: std.bytes.Bytes, v: cbrx.math.Vec2) {
+    rmesh_write_f32(mut out, v.x)
+    rmesh_write_f32(mut out, v.y)
+}
+
+priv fn rmesh_write_vec3(mut out: std.bytes.Bytes, v: cbrx.math.Vec3) {
+    rmesh_write_f32(mut out, v.x)
+    rmesh_write_f32(mut out, v.y)
+    rmesh_write_f32(mut out, v.z)
+}
+
+priv fn rmesh_write_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let words = count / 4
+    let rem = count % 4
+    for _ in 0..words {
+        out.push_u32_le(0)
+    }
+    for _ in 0..rem {
+        out.push_byte(0)
+    }
+}
+
+priv fn rmesh_write_b3d_str(mut out: std.bytes.Bytes, s: str) {
+    let ascii = for i in 0..s.len() {
+        if s.byte(i) >= 128 {
+            break false
+        }
+    } else {
+        true
+    }
+    if ascii {
+        out.push_u32_le(s.len().to_u32())
+        out.push_str(s)
+        return
+    }
+    let tmp = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c <= 255 {
+            tmp.push_byte(c.to_u8())
+        } else {
+            tmp.push_byte('?')
+        }
+    }
+    out.push_u32_le(tmp.len().to_u32())
+    out.push_bytes(tmp)
+}
+
+priv fn rmesh_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = s.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < len && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn rmesh_parse_f64_or(s: str, fallback: f64) -> f64 {
+    std.num.parse_f64(s) catch { std.Malformed { .. } => fallback }
+}
+
+priv fn rmesh_parse_i32_or(s: str, fallback: i32) -> i32 {
+    std.num.parse_i32(s) catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn rmesh_parse_color_str(s: str) -> cbrx.math.ColorRgb {
+    let parts = rmesh_split_ws(s)
+    let r = if parts.len() >= 1 { rmesh_parse_f64_or(parts[0], 255.0) } else { 255.0 }
+    let g = if parts.len() >= 2 { rmesh_parse_f64_or(parts[1], 255.0) } else { 255.0 }
+    let b = if parts.len() >= 3 { rmesh_parse_f64_or(parts[2], 255.0) } else { 255.0 }
+    cbrx.math.ColorRgb.new(r, g, b)
+}
+
+priv fn rmesh_format_color_str(c: cbrx.math.ColorRgb) -> str {
+    let r = std.f64.round(std.f64.clamp(c.r, 0.0, 255.0)).to_i64()
+    let g = std.f64.round(std.f64.clamp(c.g, 0.0, 255.0)).to_i64()
+    let b = std.f64.round(std.f64.clamp(c.b, 0.0, 255.0)).to_i64()
+    "${r} ${g} ${b}"
+}
+
+priv fn rmesh_read_visible_section(
+    mut r: std.bytes.Reader,
+    mut doc: cbrx.schema.RoomDocument,
+    has_normals: bool,
+    name_prefix: str,
+) fails { FormatError } {
+    let mesh_count = rmesh_read_i32(mut r)?
+    if mesh_count < 0 {
+        fail FormatError { message: "Negative visible mesh count: ${mesh_count}" }
+    }
+    let count = mesh_count.to_u64()
+    for i in 0..count {
+        let slot0_flag = rmesh_read_u8(mut r)?
+        let slot0_name = if slot0_flag != 0 { rmesh_read_b3d_str(mut r)? } else { "" }
+        let slot1_flag = rmesh_read_u8(mut r)?
+        let slot1_name = if slot1_flag != 0 { rmesh_read_b3d_str(mut r)? } else { "" }
+
+        let tex = if !slot1_name.is_empty() { slot1_name } else { slot0_name }
+        let is_alpha = slot1_flag == 3 || slot0_flag == 3
+
+        let v_count_i = rmesh_read_i32(mut r)?
+        if v_count_i < 0 {
+            fail FormatError { message: "Negative vertex count ${v_count_i} in surface ${i}" }
+        }
+        let v_count = v_count_i.to_u64()
+        let vertices = Vec.with_capacity<cbrx.schema.RawVertex>(v_count)
+        for _ in 0..v_count {
+            let pos = rmesh_read_vec3(mut r)?
+            let uv1 = rmesh_read_vec2(mut r)?
+            let _uv2 = rmesh_read_vec2(mut r)?
+            let _cr = rmesh_read_u8(mut r)?
+            let _cg = rmesh_read_u8(mut r)?
+            let _cb = rmesh_read_u8(mut r)?
+            let normal = if has_normals {
+                rmesh_read_vec3(mut r)?.swap_yz()
+            } else {
+                cbrx.math.Vec3.zero()
+            }
+            vertices.push(cbrx.schema.RawVertex { pos, uv: uv1, normal })
+        }
+
+        let t_count_i = rmesh_read_i32(mut r)?
+        if t_count_i < 0 {
+            fail FormatError { message: "Negative triangle count ${t_count_i} in surface ${i}" }
+        }
+        let t_count = t_count_i.to_u64()
+        let indices = Vec.with_capacity<u32>(t_count * 3)
+        for _ in 0..t_count {
+            let a = rmesh_read_i32(mut r)?
+            let b = rmesh_read_i32(mut r)?
+            let c = rmesh_read_i32(mut r)?
+            if a < 0 || b < 0 || c < 0 {
+                fail FormatError { message: "Negative triangle index (${a}, ${b}, ${c}) in surface ${i}" }
+            }
+            indices.push(a.to_u32())
+            indices.push(b.to_u32())
+            indices.push(c.to_u32())
+        }
+
+        let id = doc.alloc_id("vis")
+        doc.raw_surfaces.push(cbrx.schema.RawSurface {
+            id,
+            name: "${name_prefix}_${i}",
+            texture: tex,
+            alpha: is_alpha,
+            collision: false,
+            vertices,
+            indices,
+        })
+    }
+}
+
+priv fn rmesh_read_coll_section(
+    mut r: std.bytes.Reader,
+    mut doc: cbrx.schema.RoomDocument,
+) fails { FormatError } {
+    let coll_count_i = rmesh_read_i32(mut r)?
+    if coll_count_i < 0 {
+        fail FormatError { message: "Negative collision mesh count: ${coll_count_i}" }
+    }
+    let coll_count = coll_count_i.to_u64()
+    for i in 0..coll_count {
+        let v_count_i = rmesh_read_i32(mut r)?
+        if v_count_i < 0 {
+            fail FormatError { message: "Negative collision vertex count: ${v_count_i}" }
+        }
+        let v_count = v_count_i.to_u64()
+        let vertices = Vec.with_capacity<cbrx.schema.RawVertex>(v_count)
+        for _ in 0..v_count {
+            let pos = rmesh_read_vec3(mut r)?
+            vertices.push(cbrx.schema.RawVertex {
+                pos,
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.zero(),
+            })
+        }
+
+        let t_count_i = rmesh_read_i32(mut r)?
+        if t_count_i < 0 {
+            fail FormatError { message: "Negative collision triangle count: ${t_count_i}" }
+        }
+        let t_count = t_count_i.to_u64()
+        let indices = Vec.with_capacity<u32>(t_count * 3)
+        for _ in 0..t_count {
+            let a = rmesh_read_i32(mut r)?
+            let b = rmesh_read_i32(mut r)?
+            let c = rmesh_read_i32(mut r)?
+            if a < 0 || b < 0 || c < 0 {
+                fail FormatError { message: "Negative collision triangle index (${a}, ${b}, ${c})" }
+            }
+            indices.push(a.to_u32())
+            indices.push(b.to_u32())
+            indices.push(c.to_u32())
+        }
+
+        let id = doc.alloc_id("coll")
+        doc.raw_surfaces.push(cbrx.schema.RawSurface {
+            id,
+            name: "collision_${i}",
+            texture: "tooltextures/invisible_collision",
+            alpha: false,
+            collision: true,
+            vertices,
+            indices,
+        })
+    }
+}
+
+priv fn rmesh_read_trigger_boxes(
+    mut r: std.bytes.Reader,
+    mut doc: cbrx.schema.RoomDocument,
+) fails { FormatError } {
+    let tb_count_i = rmesh_read_i32(mut r)?
+    if tb_count_i < 0 {
+        fail FormatError { message: "Negative trigger box count: ${tb_count_i}" }
+    }
+    let tb_count = tb_count_i.to_u64()
+    for _ in 0..tb_count {
+        let mesh_count_i = rmesh_read_i32(mut r)?
+        if mesh_count_i < 0 {
+            fail FormatError { message: "Negative trigger box mesh count: ${mesh_count_i}" }
+        }
+        let bounds = cbrx.math.Aabb.empty()
+        for _ in 0..mesh_count_i.to_u64() {
+            let v_count_i = rmesh_read_i32(mut r)?
+            if v_count_i < 0 {
+                fail FormatError { message: "Negative trigger box vertex count: ${v_count_i}" }
+            }
+            for _ in 0..v_count_i.to_u64() {
+                let pt = rmesh_read_vec3(mut r)?
+                bounds = bounds.include_point(pt)
+            }
+            let t_count_i = rmesh_read_i32(mut r)?
+            if t_count_i < 0 {
+                fail FormatError { message: "Negative trigger box triangle count: ${t_count_i}" }
+            }
+            rmesh_skip(mut r, t_count_i.to_u64() * 12)?
+        }
+        let tb_name = rmesh_read_b3d_str(mut r)?
+        let center = if bounds.is_empty() { cbrx.math.Vec3.zero() } else { bounds.center() }
+        let id = doc.alloc_id("ent")
+        let props: Vec<cbrx.schema.KeyValue> = [
+            cbrx.schema.KeyValue { key: "name", value: tb_name.clone() },
+        ]
+        doc.entities.push(cbrx.schema.Entity {
+            id,
+            name: tb_name,
+            pos: center,
+            kind: .Custom(cbrx.schema.CustomEntityData {
+                classname: "trigger_box",
+                properties: props,
+            }),
+        })
+    }
+}
+
+/// Decodes a CB2 (`RoomMesh2`, `RoomMesh2.1`) or legacy (`RoomMesh`, `RoomMesh.HasTriggerBox`,
+/// `RoomMesh.HasNoColl`, `RM`) binary `.rmesh` buffer into a `RoomDocument`.
+///
+/// Visual meshes are stored in `doc.raw_surfaces` with `collision == false`; explicit collision
+/// meshes are stored with `collision == true` and `texture == "tooltextures/invisible_collision"`.
+pub fn decode_rmesh(bytes: [u8]) -> cbrx.schema.RoomDocument fails { FormatError } {
+    let r = std.bytes.Reader.new(bytes)
+    let header = rmesh_read_b3d_str(mut r)?
+
+    let target = cbrx.schema.RmeshTarget.RoomMesh21
+    let is_uer2 = false
+    let is_v21 = false
+    let has_normals = false
+    let has_coll = true
+    let has_trigger_box = false
+    let is_salvage = false
+
+    if header == "RoomMesh2.1" {
+        target = .RoomMesh21
+        is_uer2 = true
+        is_v21 = true
+        has_normals = true
+    } else if header == "RoomMesh2" {
+        target = .RoomMesh2
+        is_uer2 = true
+        is_v21 = false
+        has_normals = true
+    } else if header == "RoomMesh" {
+        target = .LegacyRoomMesh
+    } else if header == "RoomMesh.HasTriggerBox" {
+        target = .LegacyRoomMesh
+        has_trigger_box = true
+    } else if header == "RoomMesh.HasNoColl" {
+        target = .LegacyRoomMesh
+        has_coll = false
+    } else if header == "RM" {
+        target = .LegacyRoomMesh
+        is_salvage = true
+        has_trigger_box = true
+    } else {
+        fail FormatError { message: "Unsupported rmesh header: '${header}'" }
+    }
+
+    let doc = cbrx.schema.RoomDocument.new("imported_room", .Lcz, .Custom)
+    doc.target = target
+
+    if is_salvage {
+        let _ver = rmesh_read_u8(mut r)?
+    }
+
+    rmesh_read_visible_section(mut r, mut doc, has_normals, "visible")?
+    if is_salvage {
+        rmesh_read_visible_section(mut r, mut doc, has_normals, "render")?
+    }
+    if has_coll {
+        rmesh_read_coll_section(mut r, mut doc)?
+    }
+    if has_trigger_box {
+        rmesh_read_trigger_boxes(mut r, mut doc)?
+    }
+
+    let entity_count_i = rmesh_read_i32(mut r)?
+    if entity_count_i < 0 {
+        fail FormatError { message: "Negative entity count: ${entity_count_i}" }
+    }
+    let entity_count = entity_count_i.to_u64()
+    for idx in 0..entity_count {
+        let class_name = rmesh_read_b3d_str(mut r)?
+        if class_name == "light" || class_name == "light_fix" {
+            let is_fix = class_name == "light_fix"
+            let pos = rmesh_read_vec3(mut r)?
+            let range: f64 = 600.0
+            let color = cbrx.math.ColorRgb.white()
+            let intensity: f64 = 1.0
+            let has_sprite = false
+            let sprite_scale: f64 = 1.0
+            let casts_shadows = false
+            let scattering: f64 = 0.0
+            let tube_length: f64 = 0.0
+            let tube_pitch: f64 = 0.0
+            let tube_yaw: f64 = 0.0
+
+            if is_uer2 || !is_fix {
+                range = rmesh_read_f32(mut r)?
+                let color_str = rmesh_read_b3d_str(mut r)?
+                color = rmesh_parse_color_str(color_str)
+                intensity = rmesh_read_f32(mut r)?
+                if is_uer2 {
+                    has_sprite = rmesh_read_u8(mut r)? != 0
+                    sprite_scale = rmesh_read_f32(mut r)?
+                    casts_shadows = rmesh_read_u8(mut r)? != 0
+                    scattering = rmesh_read_f32(mut r)?
+                    tube_length = rmesh_read_f32(mut r)?
+                    tube_pitch = rmesh_read_f32(mut r)?
+                    tube_yaw = rmesh_read_f32(mut r)?
+                    // Remaining 28 reserved int32 dwords (112 bytes) in 134B tail
+                    rmesh_skip(mut r, 112)?
+                }
+            } else {
+                // Legacy RoomMesh light_fix field order
+                let color_str = rmesh_read_b3d_str(mut r)?
+                color = rmesh_parse_color_str(color_str)
+                intensity = rmesh_read_f32(mut r)?
+                range = rmesh_read_f32(mut r)?
+            }
+
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "${class_name}_${idx}",
+                pos,
+                kind: .Light(cbrx.schema.PointLightData {
+                    range,
+                    color,
+                    intensity,
+                    has_sprite,
+                    sprite_scale,
+                    casts_shadows,
+                    scattering,
+                    tube_length,
+                    tube_pitch,
+                    tube_yaw,
+                    is_fix,
+                }),
+            })
+        } else if class_name == "spotlight" {
+            let pos = rmesh_read_vec3(mut r)?
+            let range = rmesh_read_f32(mut r)?
+            let color_str = rmesh_read_b3d_str(mut r)?
+            let color = rmesh_parse_color_str(color_str)
+            let intensity = rmesh_read_f32(mut r)?
+            let has_sprite = false
+            let sprite_scale: f64 = 1.0
+            let casts_shadows = false
+            let pitch: f64 = -90.0
+            let yaw: f64 = 0.0
+            let outer_cone_angle: f64 = 140.0
+            let scattering: f64 = 0.0
+
+            if is_uer2 {
+                has_sprite = rmesh_read_u8(mut r)? != 0
+                sprite_scale = rmesh_read_f32(mut r)?
+                casts_shadows = rmesh_read_u8(mut r)? != 0
+                pitch = rmesh_read_f32(mut r)?
+                yaw = rmesh_read_f32(mut r)?
+                outer_cone_angle = rmesh_read_f32(mut r)?
+                scattering = rmesh_read_f32(mut r)?
+                // Remaining 31 reserved int32 dwords (124 bytes) in 146B tail
+                rmesh_skip(mut r, 124)?
+            } else {
+                let angles_str = rmesh_read_b3d_str(mut r)?
+                let parts = rmesh_split_ws(angles_str)
+                if parts.len() >= 1 { pitch = rmesh_parse_f64_or(parts[0], -90.0) }
+                if parts.len() >= 2 { yaw = rmesh_parse_f64_or(parts[1], 0.0) }
+                let _inner_cone = rmesh_read_i32(mut r)?
+                outer_cone_angle = rmesh_read_i32(mut r)?.to_f64()
+            }
+
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "spotlight_${idx}",
+                pos,
+                kind: .Spotlight(cbrx.schema.SpotlightData {
+                    range,
+                    color,
+                    intensity,
+                    has_sprite,
+                    sprite_scale,
+                    casts_shadows,
+                    pitch,
+                    yaw,
+                    outer_cone_angle,
+                    scattering,
+                }),
+            })
+        } else if class_name == "mesh" {
+            let pos = rmesh_read_vec3(mut r)?
+            let model_name = rmesh_read_b3d_str(mut r)?
+            let rotation = rmesh_read_vec3(mut r)?
+            let scale = rmesh_read_vec3(mut r)?
+            let has_collision = rmesh_read_u8(mut r)? != 0
+            let fx = rmesh_read_i32(mut r)?
+            let texture_name = rmesh_read_b3d_str(mut r)?
+            let color = if is_v21 {
+                let cr = rmesh_read_f32(mut r)?
+                let cg = rmesh_read_f32(mut r)?
+                let cb = rmesh_read_f32(mut r)?
+                cbrx.math.ColorRgb.new(cr, cg, cb)
+            } else {
+                cbrx.math.ColorRgb.white()
+            }
+
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: model_name.clone(),
+                pos,
+                kind: .PropMesh(cbrx.schema.PropMeshData {
+                    model_name,
+                    rotation,
+                    scale,
+                    has_collision,
+                    fx,
+                    texture_name,
+                    color,
+                }),
+            })
+        } else if class_name == "save_screen" {
+            let pos = rmesh_read_vec3(mut r)?
+            let model_name = rmesh_read_b3d_str(mut r)?
+            let rotation = rmesh_read_vec3(mut r)?
+            let scale = rmesh_read_vec3(mut r)?
+            let texture_name = rmesh_read_b3d_str(mut r)?
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "save_screen_${idx}",
+                pos,
+                kind: .SaveScreen(cbrx.schema.SaveScreenData {
+                    model_name,
+                    rotation,
+                    scale,
+                    texture_name,
+                }),
+            })
+        } else if class_name == "waypoint" {
+            let pos = rmesh_read_vec3(mut r)?
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "waypoint_${idx}",
+                pos,
+                kind: .Waypoint,
+            })
+        } else if class_name == "soundemitter" {
+            let pos = rmesh_read_vec3(mut r)?
+            let sound_id = rmesh_read_i32(mut r)?
+            let range = rmesh_read_f32(mut r)?
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "soundemitter_${idx}",
+                pos,
+                kind: .SoundEmitter(cbrx.schema.SoundEmitterData {
+                    sound_id,
+                    range,
+                }),
+            })
+        } else if class_name == "reflectionprobe" {
+            let v_count_i = rmesh_read_i32(mut r)?
+            if v_count_i < 0 {
+                fail FormatError { message: "Negative reflectionprobe vertex count: ${v_count_i}" }
+            }
+            let bounds = cbrx.math.Aabb.empty()
+            for _ in 0..v_count_i.to_u64() {
+                let pt = rmesh_read_vec3(mut r)?
+                bounds = bounds.include_point(pt)
+            }
+            let t_count_i = rmesh_read_i32(mut r)?
+            if t_count_i < 0 {
+                fail FormatError { message: "Negative reflectionprobe triangle count: ${t_count_i}" }
+            }
+            rmesh_skip(mut r, t_count_i.to_u64() * 12)?
+            let center = if bounds.is_empty() { cbrx.math.Vec3.zero() } else { bounds.center() }
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "reflectionprobe_${idx}",
+                pos: center,
+                kind: .ReflectionProbe(cbrx.schema.ReflectionProbeData { bounds }),
+            })
+        } else if class_name == "door" {
+            if is_uer2 {
+                let pos = rmesh_read_vec3(mut r)?
+                let rotation = rmesh_read_vec3(mut r)?
+                let start_open = rmesh_read_u8(mut r)? != 0
+                let door_type = rmesh_read_i32(mut r)?
+                let keycard = rmesh_read_i32(mut r)?
+                let keypad_code = rmesh_read_i32(mut r)?
+                let id = doc.alloc_id("ent")
+                doc.entities.push(cbrx.schema.Entity {
+                    id,
+                    name: "door_${idx}",
+                    pos,
+                    kind: .Door(cbrx.schema.DoorData {
+                        rotation,
+                        start_open,
+                        door_type,
+                        keycard,
+                        keypad_code,
+                    }),
+                })
+            } else {
+                let pos = rmesh_read_vec3(mut r)?
+                let door_type = rmesh_read_i32(mut r)?
+                let keycard = rmesh_read_i32(mut r)?
+                let keypad_str = rmesh_read_b3d_str(mut r)?
+                let angle = rmesh_read_f32(mut r)?
+                let start_open = rmesh_read_u8(mut r)? != 0
+                if is_salvage {
+                    // locked(1) + delete_half(1) + allow_079(1) + 4*vec3f(48) = 51 bytes
+                    rmesh_skip(mut r, 51)?
+                } else {
+                    // allow_079(1)
+                    rmesh_skip(mut r, 1)?
+                }
+                let keypad_code = rmesh_parse_i32_or(keypad_str.trim(), 0)
+                let id = doc.alloc_id("ent")
+                doc.entities.push(cbrx.schema.Entity {
+                    id,
+                    name: "door_${idx}",
+                    pos,
+                    kind: .Door(cbrx.schema.DoorData {
+                        rotation: cbrx.math.Vec3.new(0.0, angle, 0.0),
+                        start_open,
+                        door_type,
+                        keycard,
+                        keypad_code,
+                    }),
+                })
+            }
+        } else if !is_uer2 && class_name == "screen" {
+            let pos = rmesh_read_vec3(mut r)?
+            let texture_name = rmesh_read_b3d_str(mut r)?
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "screen_${idx}",
+                pos,
+                kind: .SaveScreen(cbrx.schema.SaveScreenData {
+                    model_name: "screen",
+                    texture_name,
+                }),
+            })
+        } else if !is_uer2 && class_name == "model" {
+            let model_name = rmesh_read_b3d_str(mut r)?
+            let pos = rmesh_read_vec3(mut r)?
+            let rotation = rmesh_read_vec3(mut r)?
+            let scale = rmesh_read_vec3(mut r)?
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: model_name.clone(),
+                pos,
+                kind: .PropMesh(cbrx.schema.PropMeshData {
+                    model_name,
+                    rotation,
+                    scale,
+                    has_collision: false,
+                }),
+            })
+        } else if !is_uer2 && class_name == "playerstart" {
+            let pos = rmesh_read_vec3(mut r)?
+            let angles = rmesh_read_b3d_str(mut r)?
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: "playerstart_${idx}",
+                pos,
+                kind: .Custom(cbrx.schema.CustomEntityData {
+                    classname: "playerstart",
+                    properties: [cbrx.schema.KeyValue { key: "angles", value: angles }],
+                }),
+            })
+        } else if !is_uer2 && class_name == "item" {
+            let pos = rmesh_read_vec3(mut r)?
+            let item_name = if is_salvage { "" } else { rmesh_read_b3d_str(mut r)? }
+            let model_name = rmesh_read_b3d_str(mut r)?
+            let _custom_rot = rmesh_read_u8(mut r)?
+            let rotation = rmesh_read_vec3(mut r)?
+            let _s1 = rmesh_read_f32(mut r)?
+            let _s2 = rmesh_read_f32(mut r)?
+            let spawn_chance = rmesh_read_f32(mut r)?
+            let tpl = if !item_name.is_empty() { item_name } else { model_name }
+            let id = doc.alloc_id("ent")
+            doc.entities.push(cbrx.schema.Entity {
+                id,
+                name: tpl.clone(),
+                pos,
+                kind: .ItemSpawn(cbrx.schema.ItemSpawnData {
+                    item_template: tpl,
+                    rotation,
+                    spawn_chance,
+                }),
+            })
+        } else {
+            fail FormatError {
+                message: "Unknown rmesh entity '${class_name}' (#${idx}) at offset ${r.pos()}",
+            }
+        }
+    }
+
+    if is_uer2 {
+        if r.remaining() != 0 {
+            fail FormatError {
+                message: "Unexpected ${r.remaining()} trailing bytes after entities in ${header}",
+            }
+        }
+    } else if r.remaining() >= 4 {
+        // Legacy RoomMesh files optionally end with b3d_str("EOF")
+        let _eof_marker = rmesh_read_b3d_str(mut r)?
+    }
+
+    doc
+}
+
+priv fn rmesh_should_emit_entity(kind: cbrx.schema.EntityKind, target: cbrx.schema.RmeshTarget) -> bool {
+    match kind {
+        .Light(_) => true
+        .Spotlight(_) => true
+        .PropMesh(_) => true
+        .SaveScreen(_) => true
+        .Waypoint => true
+        .SoundEmitter(_) => true
+        .ReflectionProbe(_) => target == .RoomMesh21
+        .Door(_) => true
+        .ItemSpawn(_) => false
+        .Custom(_) => false
+    }
+}
+
+priv fn rmesh_write_probe_box(mut out: std.bytes.Bytes, b: cbrx.math.Aabb) {
+    let x0 = b.min.x
+    let y0 = b.min.y
+    let z0 = b.min.z
+    let x1 = b.max.x
+    let y1 = b.max.y
+    let z1 = b.max.z
+
+    // 24 vertices (6 faces * 4 corners)
+    rmesh_write_i32(mut out, 24)
+    // -Y bottom
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y0, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y0, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y0, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y0, z1))
+    // +Y top
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y1, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y1, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y1, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y1, z0))
+    // -Z south
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y1, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y1, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y0, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y0, z0))
+    // +Z north
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y1, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y1, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y0, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y0, z1))
+    // -X west
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y1, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y1, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y0, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x0, y0, z1))
+    // +X east
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y1, z0))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y1, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y0, z1))
+    rmesh_write_vec3(mut out, cbrx.math.Vec3.new(x1, y0, z0))
+
+    // 12 triangles (6 faces * 2 triangles)
+    rmesh_write_i32(mut out, 12)
+    for f in 0..6 {
+        let base = (f * 4).to_i32()
+        rmesh_write_i32(mut out, base)
+        rmesh_write_i32(mut out, base + 1)
+        rmesh_write_i32(mut out, base + 2)
+        rmesh_write_i32(mut out, base)
+        rmesh_write_i32(mut out, base + 2)
+        rmesh_write_i32(mut out, base + 3)
+    }
+}
+
+/// Encodes a `RoomDocument` together with its compiled `visual_surfaces` and `coll_surfaces`
+/// into a byte-accurate CB2 `RoomMesh2`, `RoomMesh2.1`, or legacy `RoomMesh` binary buffer.
+pub fn encode_rmesh(
+    doc: cbrx.schema.RoomDocument,
+    visual_surfaces: Vec<cbrx.schema.RawSurface>,
+    coll_surfaces: Vec<cbrx.schema.RawSurface>,
+) -> Vec<u8> fails { FormatError } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+
+    let is_uer2 = doc.target == .RoomMesh2 || doc.target == .RoomMesh21
+    let is_v21 = doc.target == .RoomMesh21
+
+    let header = match doc.target {
+        .RoomMesh21 => "RoomMesh2.1"
+        .RoomMesh2 => "RoomMesh2"
+        .LegacyRoomMesh => "RoomMesh"
+    }
+    rmesh_write_b3d_str(mut out, header)
+
+    // Determine room AABB to pick canonical UV2 sentinel (-500.0 vs -1000.0 if room > 2048)
+    let bounds = cbrx.math.Aabb.empty()
+    for s in visual_surfaces {
+        for v in s.vertices {
+            bounds = bounds.include_point(v.pos)
+        }
+    }
+    let uv2_sentinel: f64 = if !bounds.is_empty() && (bounds.size().x > 2048.0 || bounds.size().z > 2048.0) {
+        -1000.0
+    } else {
+        -500.0
+    }
+
+    let lm_stub_name = if doc.meta.section_name.is_empty() {
+        "room_lm.png"
+    } else {
+        "${doc.meta.section_name}_lm.png"
+    }
+
+    // 1. Visible meshes
+    rmesh_write_i32(mut out, visual_surfaces.len().to_i32())
+    for s in visual_surfaces {
+        if s.indices.len() % 3 != 0 {
+            fail FormatError {
+                message: "Surface '${s.id}' has ${s.indices.len()} indices (not a multiple of 3)",
+            }
+        }
+        if s.alpha {
+            out.push_byte(0)
+            out.push_byte(3)
+            rmesh_write_b3d_str(mut out, s.texture)
+        } else {
+            out.push_byte(1)
+            rmesh_write_b3d_str(mut out, lm_stub_name)
+            out.push_byte(1)
+            rmesh_write_b3d_str(mut out, s.texture)
+        }
+
+        rmesh_write_i32(mut out, s.vertices.len().to_i32())
+        let uv2 = if s.alpha {
+            cbrx.math.Vec2.zero()
+        } else {
+            cbrx.math.Vec2.new(uv2_sentinel, uv2_sentinel)
+        }
+        for v in s.vertices {
+            rmesh_write_vec3(mut out, v.pos)
+            rmesh_write_vec2(mut out, v.uv)
+            rmesh_write_vec2(mut out, uv2)
+            out.push_byte(255)
+            out.push_byte(255)
+            out.push_byte(255)
+            if is_uer2 {
+                // CB2 stores normals as (nx, nz, ny)
+                rmesh_write_vec3(mut out, v.normal.swap_yz())
+            }
+        }
+
+        let tri_count = (s.indices.len() / 3).to_i32()
+        rmesh_write_i32(mut out, tri_count)
+        for idx in s.indices {
+            rmesh_write_i32(mut out, idx.to_i32())
+        }
+    }
+
+    // 2. Collision meshes
+    rmesh_write_i32(mut out, coll_surfaces.len().to_i32())
+    for c in coll_surfaces {
+        if c.indices.len() % 3 != 0 {
+            fail FormatError {
+                message: "Collision surface '${c.id}' has ${c.indices.len()} indices (not a multiple of 3)",
+            }
+        }
+        rmesh_write_i32(mut out, c.vertices.len().to_i32())
+        for v in c.vertices {
+            rmesh_write_vec3(mut out, v.pos)
+        }
+        let tri_count = (c.indices.len() / 3).to_i32()
+        rmesh_write_i32(mut out, tri_count)
+        for idx in c.indices {
+            rmesh_write_i32(mut out, idx.to_i32())
+        }
+    }
+
+    // 3. Entities
+    let emitted_count: i32 = 0
+    for ent in doc.entities {
+        if rmesh_should_emit_entity(ent.kind, doc.target) {
+            emitted_count += 1
+        }
+    }
+    rmesh_write_i32(mut out, emitted_count)
+
+    for ent in doc.entities {
+        if !rmesh_should_emit_entity(ent.kind, doc.target) {
+            continue
+        }
+        match ent.kind {
+            .Light(d) => {
+                let cname = if d.is_fix { "light_fix" } else { "light" }
+                rmesh_write_b3d_str(mut out, cname)
+                rmesh_write_vec3(mut out, ent.pos)
+                if is_uer2 || !d.is_fix {
+                    rmesh_write_f32(mut out, d.range)
+                    rmesh_write_b3d_str(mut out, rmesh_format_color_str(d.color))
+                    rmesh_write_f32(mut out, d.intensity)
+                    if is_uer2 {
+                        // 134B tail: has_sprite(1) + sprite_scale(4) + casts_shadows(1) + scattering(4)
+                        //            + tube_length(4) + tube_pitch(4) + tube_yaw(4) + 112B zero
+                        out.push_byte(if d.has_sprite { 1 } else { 0 })
+                        rmesh_write_f32(mut out, d.sprite_scale)
+                        out.push_byte(if d.casts_shadows { 1 } else { 0 })
+                        rmesh_write_f32(mut out, d.scattering)
+                        if is_v21 {
+                            rmesh_write_f32(mut out, d.tube_length)
+                            rmesh_write_f32(mut out, d.tube_pitch)
+                            rmesh_write_f32(mut out, d.tube_yaw)
+                        } else {
+                            rmesh_write_zeros(mut out, 12)
+                        }
+                        rmesh_write_zeros(mut out, 112)
+                    }
+                } else {
+                    rmesh_write_b3d_str(mut out, rmesh_format_color_str(d.color))
+                    rmesh_write_f32(mut out, d.intensity)
+                    rmesh_write_f32(mut out, d.range)
+                }
+            }
+            .Spotlight(d) => {
+                rmesh_write_b3d_str(mut out, "spotlight")
+                rmesh_write_vec3(mut out, ent.pos)
+                rmesh_write_f32(mut out, d.range)
+                rmesh_write_b3d_str(mut out, rmesh_format_color_str(d.color))
+                rmesh_write_f32(mut out, d.intensity)
+                if is_uer2 {
+                    // 146B tail: has_sprite(1) + sprite_scale(4) + casts_shadows(1)
+                    //            + pitch(4) + yaw(4) + outer_cone_angle(4) + scattering(4) + 124B zero
+                    out.push_byte(if d.has_sprite { 1 } else { 0 })
+                    rmesh_write_f32(mut out, d.sprite_scale)
+                    out.push_byte(if d.casts_shadows { 1 } else { 0 })
+                    rmesh_write_f32(mut out, d.pitch)
+                    rmesh_write_f32(mut out, d.yaw)
+                    rmesh_write_f32(mut out, d.outer_cone_angle)
+                    rmesh_write_f32(mut out, d.scattering)
+                    rmesh_write_zeros(mut out, 124)
+                } else {
+                    rmesh_write_b3d_str(mut out, "${d.pitch} ${d.yaw}")
+                    rmesh_write_i32(mut out, (d.outer_cone_angle * 0.5).to_i32())
+                    rmesh_write_i32(mut out, d.outer_cone_angle.to_i32())
+                }
+            }
+            .PropMesh(d) => {
+                if is_uer2 {
+                    rmesh_write_b3d_str(mut out, "mesh")
+                    rmesh_write_vec3(mut out, ent.pos)
+                    rmesh_write_b3d_str(mut out, d.model_name)
+                    rmesh_write_vec3(mut out, d.rotation)
+                    rmesh_write_vec3(mut out, d.scale)
+                    out.push_byte(if d.has_collision { 1 } else { 0 })
+                    rmesh_write_i32(mut out, d.fx)
+                    rmesh_write_b3d_str(mut out, d.texture_name)
+                    if is_v21 {
+                        rmesh_write_f32(mut out, d.color.r)
+                        rmesh_write_f32(mut out, d.color.g)
+                        rmesh_write_f32(mut out, d.color.b)
+                    }
+                } else {
+                    rmesh_write_b3d_str(mut out, "model")
+                    rmesh_write_b3d_str(mut out, d.model_name)
+                    rmesh_write_vec3(mut out, ent.pos)
+                    rmesh_write_vec3(mut out, d.rotation)
+                    rmesh_write_vec3(mut out, d.scale)
+                }
+            }
+            .SaveScreen(d) => {
+                if is_uer2 {
+                    rmesh_write_b3d_str(mut out, "save_screen")
+                    rmesh_write_vec3(mut out, ent.pos)
+                    rmesh_write_b3d_str(mut out, d.model_name)
+                    rmesh_write_vec3(mut out, d.rotation)
+                    rmesh_write_vec3(mut out, d.scale)
+                    rmesh_write_b3d_str(mut out, d.texture_name)
+                } else {
+                    rmesh_write_b3d_str(mut out, "screen")
+                    rmesh_write_vec3(mut out, ent.pos)
+                    rmesh_write_b3d_str(mut out, d.texture_name)
+                }
+            }
+            .Waypoint => {
+                rmesh_write_b3d_str(mut out, "waypoint")
+                rmesh_write_vec3(mut out, ent.pos)
+            }
+            .SoundEmitter(d) => {
+                rmesh_write_b3d_str(mut out, "soundemitter")
+                rmesh_write_vec3(mut out, ent.pos)
+                rmesh_write_i32(mut out, d.sound_id)
+                rmesh_write_f32(mut out, d.range)
+            }
+            .ReflectionProbe(d) => {
+                rmesh_write_b3d_str(mut out, "reflectionprobe")
+                rmesh_write_probe_box(mut out, d.bounds)
+            }
+            .Door(d) => {
+                rmesh_write_b3d_str(mut out, "door")
+                if is_uer2 {
+                    // Exact 37B CB2 door layout
+                    rmesh_write_vec3(mut out, ent.pos)
+                    rmesh_write_vec3(mut out, d.rotation)
+                    out.push_byte(if d.start_open { 1 } else { 0 })
+                    rmesh_write_i32(mut out, d.door_type)
+                    rmesh_write_i32(mut out, d.keycard)
+                    rmesh_write_i32(mut out, d.keypad_code)
+                } else {
+                    rmesh_write_vec3(mut out, ent.pos)
+                    rmesh_write_i32(mut out, d.door_type)
+                    rmesh_write_i32(mut out, d.keycard)
+                    let code_s = if d.keypad_code == 0 { "" } else { "${d.keypad_code}" }
+                    rmesh_write_b3d_str(mut out, code_s)
+                    rmesh_write_f32(mut out, d.rotation.y)
+                    out.push_byte(if d.start_open { 1 } else { 0 })
+                    out.push_byte(0)
+                }
+            }
+            .ItemSpawn(_) => {}
+            .Custom(_) => {}
+        }
+    }
+
+    // Legacy RoomMesh ends with b3d_str("EOF"); RoomMesh2 / RoomMesh2.1 do NOT.
+    if !is_uer2 {
+        rmesh_write_b3d_str(mut out, "EOF")
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}

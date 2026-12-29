@@ -1,0 +1,12 @@
+Package {
+    name: "cbrx.audit"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "cbrx.math" }
+        Dep { name: "cbrx.schema" }
+        Dep { name: "cbrx.csg" }
+        Dep { name: "cbrx.spatial" }
+        Dep { name: "cbrx.kb" }
+    ]
+}

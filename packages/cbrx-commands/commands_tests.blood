@@ -1,0 +1,774 @@
+namespace cbrx.commands
+
+test "undo and redo exact json invertibility across commands" {
+    let base_doc = cbrx.schema.RoomDocument.new("lcz_undo_test", .Lcz, .Hallway)
+    let sess = EditorSession.new(base_doc)
+
+    let snap0 = sess.doc.to_json_pretty()?
+
+    let out1 = sess.execute(
+        "add_crate",
+        .AddBox {
+            name: "crate_a",
+            min: cbrx.math.Vec3.new(-32.0, 0.0, -32.0),
+            max: cbrx.math.Vec3.new(32.0, 64.0, 32.0),
+            wall_tex: "whitewall.png",
+            floor_tex: "concretefloor.jpg",
+            ceil_tex: "ceiling.jpg",
+        },
+    )?
+    assert out1.created_ids.len() == 1
+    let crate_id = out1.created_ids[0].clone()
+    let snap1 = sess.doc.to_json_pretty()?
+    assert snap1 != snap0
+
+    let out2 = sess.execute(
+        "move_crate",
+        .TranslateObject {
+            id: crate_id.clone(),
+            delta: cbrx.math.Vec3.new(128.0, 0.0, -64.0),
+        },
+    )?
+    assert out2.modified_ids.len() == 1
+    let snap2 = sess.doc.to_json_pretty()?
+    assert snap2 != snap1
+
+    // Undo move -> exact match to snap1.
+    assert sess.undo()
+    assert sess.doc.to_json_pretty()? == snap1
+
+    // Undo add -> exact match to snap0.
+    assert sess.undo()
+    assert sess.doc.to_json_pretty()? == snap0
+    assert !sess.undo()
+
+    // Redo add -> exact match to snap1.
+    assert sess.redo()
+    assert sess.doc.to_json_pretty()? == snap1
+
+    // Redo move -> exact match to snap2.
+    assert sess.redo()
+    assert sess.doc.to_json_pretty()? == snap2
+    assert !sess.redo()
+
+    // New edit after undo clears redo stack.
+    assert sess.undo()
+    assert sess.redo_stack.len() == 1
+    let _ = sess.execute("delete_crate", .DeleteObject { id: crate_id })?
+    assert sess.redo_stack.len() == 0
+    assert sess.doc.brushes.len() == 0
+}
+
+test "execute_batch atomic rollback on mid-batch failure" {
+    let base_doc = cbrx.schema.RoomDocument.new("hcz_batch_test", .Hcz, .Corner)
+    let sess = EditorSession.new(base_doc)
+
+    // Pre-populate one valid edit so we verify undo_stack stays untouched on failed batch.
+    let _ = sess.execute(
+        "seed_box",
+        .AddBox {
+            name: "pillar_base",
+            min: cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+            max: cbrx.math.Vec3.new(64.0, 128.0, 64.0),
+            wall_tex: "metal3.jpg",
+            floor_tex: "metalfloor.jpg",
+            ceil_tex: "metal_darker.jpg",
+        },
+    )?
+    let before_json = sess.doc.to_json_pretty()?
+    let before_undo_len = sess.undo_stack.len()
+
+    let bad_batch: Vec<Command> = [
+        .AddBox {
+            name: "transient_box",
+            min: cbrx.math.Vec3.new(100.0, 0.0, 100.0),
+            max: cbrx.math.Vec3.new(200.0, 100.0, 200.0),
+            wall_tex: "metal3.jpg",
+            floor_tex: "metalfloor.jpg",
+            ceil_tex: "metal_darker.jpg",
+        },
+        .AddEntity {
+            name: "transient_wp",
+            pos: cbrx.math.Vec3.new(0.0, 32.0, 0.0),
+            kind: .Waypoint,
+        },
+        .DeleteObject { id: "missing_object_id" },
+    ]
+
+    let batch_res = try sess.execute_batch("failing_batch", bad_batch)
+    assert batch_res is .Err(err) && err.code == "not_found"
+
+    // Document, next_id, and undo_stack must be 100% unchanged.
+    assert sess.doc.to_json_pretty()? == before_json
+    assert sess.undo_stack.len() == before_undo_len
+    assert sess.doc.brushes.len() == 1
+    assert sess.doc.entities.len() == 0
+}
+
+test "transactions commit as single undo step and rollback cleanly" {
+    let sess = EditorSession.new(cbrx.schema.RoomDocument.new("ez_tx_test", .Ez, .DeadEnd))
+    let initial_json = sess.doc.to_json_pretty()?
+
+    // Rollback case.
+    sess.begin_transaction("discarded_layout")?
+    assert sess.active_tx_snapshot.is_some()
+    let _ = sess.execute(
+        "box1",
+        .AddBox {
+            name: "desk_a",
+            min: cbrx.math.Vec3.new(-64.0, 0.0, -32.0),
+            max: cbrx.math.Vec3.new(64.0, 48.0, 32.0),
+            wall_tex: "officewall.jpg",
+            floor_tex: "tilefloor.jpg",
+            ceil_tex: "ceiling.jpg",
+        },
+    )?
+    let _ = sess.execute(
+        "wp1",
+        .AddEntity {
+            name: "wp_a",
+            pos: cbrx.math.Vec3.new(0.0, 32.0, 0.0),
+            kind: .Waypoint,
+        },
+    )?
+    // Undo is blocked while transaction is active.
+    assert !sess.undo()
+    // Nested transaction must fail cleanly.
+    let nested = try sess.begin_transaction("nested")
+    assert nested is .Err(e) && e.code == "transaction_active"
+
+    sess.rollback_transaction()?
+    assert sess.active_tx_snapshot.is_none()
+    assert sess.doc.to_json_pretty()? == initial_json
+    assert sess.undo_stack.len() == 0
+
+    // Commit case: 2 commands collapse into 1 undo entry.
+    sess.begin_transaction("furnish_office")?
+    let _ = sess.execute(
+        "box2",
+        .AddBox {
+            name: "desk_b",
+            min: cbrx.math.Vec3.new(-64.0, 0.0, -32.0),
+            max: cbrx.math.Vec3.new(64.0, 48.0, 32.0),
+            wall_tex: "officewall.jpg",
+            floor_tex: "tilefloor.jpg",
+            ceil_tex: "ceiling.jpg",
+        },
+    )?
+    let _ = sess.execute(
+        "ent2",
+        .AddEntity {
+            name: "monitor_1",
+            pos: cbrx.math.Vec3.new(0.0, 48.0, 0.0),
+            kind: .PropMesh(cbrx.schema.PropMeshData { model_name: "monitor" }),
+        },
+    )?
+    sess.commit_transaction()?
+
+    assert sess.undo_stack.len() == 1
+    assert sess.undo_stack[0].label == "furnish_office"
+    assert sess.doc.brushes.len() == 1
+    assert sess.doc.entities.len() == 1
+    let committed_json = sess.doc.to_json_pretty()?
+
+    // Single undo reverts both commands at once.
+    assert sess.undo()
+    assert sess.doc.to_json_pretty()? == initial_json
+    assert sess.redo()
+    assert sess.doc.to_json_pretty()? == committed_json
+
+    // Committing or rolling back with no active transaction fails cleanly.
+    let no_tx = try sess.commit_transaction()
+    assert no_tx is .Err(e) && e.code == "no_active_transaction"
+}
+
+test "checkpoints support variant A vs variant B branching" {
+    let sess = EditorSession.new(cbrx.schema.RoomDocument.new("hcz_variants", .Hcz, .Hallway))
+    let _ = sess.execute("shell", .BuildRoomShell {})?
+    sess.create_checkpoint("base_shell")
+
+    // Build Variant A: emergency red lighting + steam pipe.
+    let _ = sess.execute_batch(
+        "variant_a_build",
+        [
+            .ApplyLightingPreset { preset: "hcz_emergency_red" },
+            .AddPipeRun {
+                name: "overhead_steam",
+                start: cbrx.math.Vec3.new(-220.0, 320.0, -512.0),
+                end: cbrx.math.Vec3.new(-220.0, 320.0, 512.0),
+                radius: 14.0,
+            },
+        ],
+    )?
+    sess.create_checkpoint("variant_a")
+    let var_a_json = sess.doc.to_json_pretty()?
+
+    // Branch from base_shell to build Variant B: blackout lighting + stairs + wall trim.
+    assert sess.restore_checkpoint("base_shell")
+    let _ = sess.execute_batch(
+        "variant_b_build",
+        [
+            .ApplyLightingPreset { preset: "breach_blackout" },
+            .AddWallTrim {
+                name: "baseboard",
+                min_x: -256.0,
+                max_x: 256.0,
+                min_z: -256.0,
+                max_z: 256.0,
+                y_bottom: 0.0,
+                height: 24.0,
+                depth: 8.0,
+            },
+        ],
+    )?
+    sess.create_checkpoint("variant_b")
+    let var_b_json = sess.doc.to_json_pretty()?
+    assert var_a_json != var_b_json
+
+    let names = sess.list_checkpoints()
+    assert names.len() == 3
+    assert names[0] == "base_shell"
+    assert names[1] == "variant_a"
+    assert names[2] == "variant_b"
+
+    // Switch seamlessly between Variant A and Variant B.
+    assert sess.restore_checkpoint("variant_a")
+    assert sess.doc.to_json_pretty()? == var_a_json
+
+    assert sess.restore_checkpoint("variant_b")
+    assert sess.doc.to_json_pretty()? == var_b_json
+
+    assert !sess.restore_checkpoint("nonexistent_variant")
+}
+
+test "shell anchor placement lighting preset replace material carve and clip" {
+    let sess = EditorSession.new(cbrx.schema.RoomDocument.new("hcz_cross_ops", .Hcz, .Cross))
+    let shell_out = sess.execute(
+        "build_shell",
+        .BuildRoomShell {
+            wall_thickness: 32.0,
+            corridor_half_width: 256.0,
+            clear_existing: true,
+        },
+    )?
+    assert shell_out.created_ids.len() > 10
+
+    // Place entity relative to canonical "doorway_south" anchor (pos=(0,0,-1024), forward=+Z, up=+Y).
+    let rel_out = sess.execute(
+        "place_door_panel",
+        .PlaceEntityRelative {
+            anchor_name: "doorway_south",
+            offset: cbrx.math.Vec3.new(112.0, 120.0, 64.0),
+            name: "south_card_reader",
+            group: "props",
+            kind: .PropMesh(cbrx.schema.PropMeshData {
+                model_name: "keycard_reader",
+                has_collision: false,
+            }),
+        },
+    )?
+    assert rel_out.created_ids.len() == 1
+    let reader_id = rel_out.created_ids[0].clone()
+
+    let found_reader = false
+    for e in sess.doc.entities {
+        if e.id == reader_id {
+            found_reader = true
+            // doorway_south is at (0,0,-1024) looking inward (+Z), so offset (112, 120, 64) -> (112, 120, -960).
+            assert e.pos.approx_eq(cbrx.math.Vec3.new(112.0, 120.0, -960.0), 0.01)
+        }
+    }
+    assert found_reader
+
+    // UpdateEntityPos and TranslateObject on entity.
+    let _ = sess.execute(
+        "reposition_reader",
+        .UpdateEntityPos {
+            id: reader_id.clone(),
+            pos: cbrx.math.Vec3.new(120.0, 128.0, -950.0),
+        },
+    )?
+    let _ = sess.execute(
+        "nudge_reader",
+        .TranslateObject {
+            id: reader_id.clone(),
+            delta: cbrx.math.Vec3.new(0.0, 4.0, 10.0),
+        },
+    )?
+    for e in sess.doc.entities {
+        if e.id == reader_id {
+            assert e.pos.approx_eq(cbrx.math.Vec3.new(120.0, 132.0, -940.0), 0.01)
+        }
+    }
+
+    // ApplyLightingPreset("hcz_emergency_red") replaces starter lights with red spotlight + tubes + fill + probe.
+    let light_out = sess.execute(
+        "emergency_lights",
+        .ApplyLightingPreset { preset: "hcz_emergency_red" },
+    )?
+    assert light_out.deleted_ids.len() == 2
+    assert light_out.created_ids.len() >= 7
+    let summary = sess.summary()
+    assert summary.entity_counts.spotlights == 1
+    assert summary.entity_counts.lights >= 5
+    assert summary.entity_counts.reflection_probes == 1
+
+    // Add a partition wall, apply material, replace material globally, carve a window, then clip a piece.
+    let wall_out = sess.execute(
+        "add_partition",
+        .AddBox {
+            name: "partition_wall",
+            min: cbrx.math.Vec3.new(-256.0, 0.0, -16.0),
+            max: cbrx.math.Vec3.new(256.0, 320.0, 16.0),
+            wall_tex: "metal3.jpg",
+            floor_tex: "metalfloor.jpg",
+            ceil_tex: "metal_darker.jpg",
+        },
+    )?
+    let wall_id = wall_out.created_ids[0].clone()
+
+    let _ = sess.execute(
+        "glass_face",
+        .ApplyMaterial {
+            target_brush_id: wall_id.clone(),
+            texture: "hazard_strip.png",
+            alpha: false,
+            face_index: 0,
+        },
+    )?
+
+    let rep_out = sess.execute(
+        "swap_metal",
+        .ReplaceMaterial {
+            old_texture: "metal3.jpg",
+            new_texture: "metal_reinforced.jpg",
+        },
+    )?
+    assert rep_out.modified_ids.len() > 0
+    for b in sess.doc.brushes {
+        for f in b.faces {
+            assert f.material.texture != "metal3.jpg"
+        }
+    }
+
+    // Carve a window opening in the partition wall -> 4 valid convex pieces.
+    let carve_out = sess.execute(
+        "carve_window",
+        .CarveOpening {
+            target_brush_id: wall_id.clone(),
+            hole: cbrx.math.Aabb.from_min_max(
+                cbrx.math.Vec3.new(-64.0, 96.0, -24.0),
+                cbrx.math.Vec3.new(64.0, 224.0, 24.0),
+            ),
+        },
+    )?
+    assert carve_out.deleted_ids.len() == 1
+    assert carve_out.deleted_ids[0] == wall_id
+    assert carve_out.created_ids.len() == 4
+
+    // Clip one carved piece in half with keep="both" -> 2 valid brushes.
+    let piece0 = carve_out.created_ids[0].clone()
+    let piece0_aabb = cbrx.math.Aabb.empty()
+    for b in sess.doc.brushes {
+        if b.id == piece0 {
+            piece0_aabb = cbrx.csg.brush_aabb(b)
+        }
+    }
+    let clip_plane = cbrx.math.Plane.from_normal_point(
+        cbrx.math.Vec3.unit_y(),
+        piece0_aabb.center(),
+    )
+    let clip_out = sess.execute(
+        "split_piece",
+        .ClipBrush {
+            target_brush_id: piece0.clone(),
+            plane: clip_plane,
+            keep: "both",
+        },
+    )?
+    assert clip_out.deleted_ids.len() == 1
+    assert clip_out.created_ids.len() == 2
+
+    // All remaining brushes must remain geometrically valid.
+    for b in sess.doc.brushes {
+        assert cbrx.csg.is_brush_valid(b)
+    }
+
+    // Compact summary_json must decode back to SessionSummary cleanly.
+    let sjson = sess.summary_json()
+    let decoded_summary = std.json.decode<SessionSummary>(sjson)?
+    assert decoded_summary.room_name == "hcz_cross_ops"
+    assert decoded_summary.brush_count == sess.doc.brushes.len()
+    assert decoded_summary.fits_cb2_cell
+}
+
+test "architectural macros cylinder wedge stairs arch pipe trim and custom anchor" {
+    let sess = EditorSession.new(cbrx.schema.RoomDocument.new("lcz_macros", .Lcz, .Custom))
+
+    let out = sess.execute_batch(
+        "build_macros",
+        [
+            .SetRoomMeta {
+                meta: cbrx.schema.RoomIniMeta {
+                    section_name: "lcz_atrium_01",
+                    descr: "Custom LCZ atrium.",
+                    shape: .Custom,
+                    zone: .Lcz,
+                    commonness: 25,
+                },
+                ceiling_height: 640.0,
+            },
+            .AddCylinder {
+                name: "central_column",
+                center: cbrx.math.Vec3.new(0.0, 160.0, 0.0),
+                radius: 40.0,
+                height: 320.0,
+                sides: 12,
+                tex: "whitewall.png",
+            },
+            .AddWedge {
+                name: "loading_ramp",
+                min: cbrx.math.Vec3.new(128.0, 0.0, -64.0),
+                max: cbrx.math.Vec3.new(256.0, 64.0, 64.0),
+                slope_axis: "+x",
+                tex: "concretefloor.jpg",
+            },
+            .AddStairs {
+                name: "mezzanine_stairs",
+                min: cbrx.math.Vec3.new(-256.0, 0.0, -128.0),
+                max: cbrx.math.Vec3.new(-128.0, 96.0, 128.0),
+                steps: 6,
+                dir: "+z",
+                tex: "metalfloor.jpg",
+            },
+            .AddArch {
+                name: "entry_arch",
+                center: cbrx.math.Vec3.new(0.0, 192.0, -256.0),
+                outer_r: 144.0,
+                inner_r: 112.0,
+                depth: 32.0,
+                segments: 6,
+                tex: "whitewall.png",
+            },
+            .AddPipeRun {
+                name: "coolant_pipe",
+                start: cbrx.math.Vec3.new(-300.0, 280.0, -200.0),
+                end: cbrx.math.Vec3.new(300.0, 280.0, -200.0),
+                radius: 12.0,
+                tex: "metal_darker.jpg",
+            },
+            .AddWallTrim {
+                name: "dado_rail",
+                min_x: -384.0,
+                max_x: 384.0,
+                min_z: -384.0,
+                max_z: 384.0,
+                y_bottom: 128.0,
+                height: 16.0,
+                depth: 8.0,
+                tex: "metal_darker.jpg",
+            },
+            .AddAnchor {
+                anchor: cbrx.schema.Anchor {
+                    name: "alcove_east",
+                    pos: cbrx.math.Vec3.new(384.0, 0.0, 0.0),
+                    forward: cbrx.math.Vec3.new(-1.0, 0.0, 0.0),
+                    up: cbrx.math.Vec3.unit_y(),
+                    tags: ["alcove"],
+                },
+            },
+            .PlaceEntityRelative {
+                anchor_name: "alcove_east",
+                offset: cbrx.math.Vec3.new(0.0, 96.0, 48.0),
+                name: "alcove_terminal",
+                kind: .SaveScreen(cbrx.schema.SaveScreenData {
+                    model_name: "save_screen",
+                    texture_name: "screen_lcz.png",
+                }),
+            },
+            .ApplyLightingPreset { preset: "lcz_sterile" },
+        ],
+    )?
+
+    assert sess.doc.meta.section_name == "lcz_atrium_01"
+    assert std.f64.abs(sess.doc.ceiling_height - 640.0) < 0.001
+    // 1 cyl + 1 wedge + 6 stairs + 6 arch + 5 pipe (2 shafts + 3 flanges) + 4 trim = 23 brushes.
+    assert sess.doc.brushes.len() == 23
+    for b in sess.doc.brushes {
+        assert cbrx.csg.is_brush_valid(b)
+    }
+
+    // Verify alcove_east relative placement: pos(384,0,0) + 48*forward(-1,0,0) + 96*up(0,1,0) = (336, 96, 0).
+    let checked_terminal = false
+    for e in sess.doc.entities {
+        if e.name == "alcove_terminal" {
+            checked_terminal = true
+            assert e.pos.approx_eq(cbrx.math.Vec3.new(336.0, 96.0, 0.0), 0.01)
+        }
+    }
+    assert checked_terminal
+    assert out.created_ids.len() >= 25
+}
+
+test "vec command json round-trip for mcp tool calls" {
+    let cmds: Vec<Command> = [
+        .BuildRoomShell {
+            wall_thickness: 32.0,
+            corridor_half_width: 256.0,
+            clear_existing: true,
+        },
+        .AddBox {
+            name: "console_desk",
+            min: cbrx.math.Vec3.new(-64.0, 0.0, -32.0),
+            max: cbrx.math.Vec3.new(64.0, 48.0, 32.0),
+            wall_tex: "metal3.jpg",
+            floor_tex: "metalfloor.jpg",
+            ceil_tex: "metal_darker.jpg",
+        },
+        .AddPipeRun {
+            name: "vent_pipe",
+            start: cbrx.math.Vec3.new(-200.0, 300.0, -100.0),
+            end: cbrx.math.Vec3.new(200.0, 300.0, -100.0),
+        },
+        .PlaceEntityRelative {
+            anchor_name: "doorway_south",
+            offset: cbrx.math.Vec3.new(0.0, 160.0, 128.0),
+            name: "door_lamp",
+            kind: .Spotlight(cbrx.schema.SpotlightData {
+                range: 700.0,
+                intensity: 0.75,
+                pitch: -90.0,
+            }),
+        },
+        .ReplaceMaterial {
+            old_texture: "metal3.jpg",
+            new_texture: "metal_alt.jpg",
+        },
+        .ApplyLightingPreset { preset: "ez_dim_office" },
+    ]
+
+    let encoded = std.json.encode(cmds)
+    let decoded = std.json.decode<Vec<Command>>(encoded)?
+    assert decoded.len() == cmds.len()
+
+    // Execute both original and decoded batches on identical sessions and verify identical documents!
+    let sess_a = EditorSession.new(cbrx.schema.RoomDocument.new("mcp_rt", .Ez, .Hallway))
+    let sess_b = EditorSession.new(cbrx.schema.RoomDocument.new("mcp_rt", .Ez, .Hallway))
+
+    let _ = sess_a.execute_batch("orig", cmds)?
+    let _ = sess_b.execute_batch("decoded", decoded)?
+
+    assert sess_a.doc.to_json_pretty()? == sess_b.doc.to_json_pretty()?
+}
+
+test "translate replace material and delete across brushes entities and raw surfaces" {
+    let doc = cbrx.schema.RoomDocument.new("raw_and_probe", .Hcz, .Hallway)
+    doc.raw_surfaces.push(cbrx.schema.RawSurface {
+        id: "raw_0",
+        name: "imported_grate",
+        texture: "metal3.jpg",
+        vertices: [
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(0.0, 4.0, 0.0),
+                uv: cbrx.math.Vec2.zero(),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(64.0, 4.0, 0.0),
+                uv: cbrx.math.Vec2.new(1.0, 0.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+            cbrx.schema.RawVertex {
+                pos: cbrx.math.Vec3.new(0.0, 4.0, 64.0),
+                uv: cbrx.math.Vec2.new(0.0, 1.0),
+                normal: cbrx.math.Vec3.unit_y(),
+            },
+        ],
+        indices: [0u32, 1u32, 2u32],
+    })
+    let sess = EditorSession.new(doc)
+
+    let box_out = sess.execute(
+        "box",
+        .AddBox {
+            name: "crate",
+            min: cbrx.math.Vec3.new(0.0, 0.0, 0.0),
+            max: cbrx.math.Vec3.new(64.0, 64.0, 64.0),
+            wall_tex: "metal3.jpg",
+            floor_tex: "metalfloor.jpg",
+            ceil_tex: "metal_darker.jpg",
+        },
+    )?
+    let box_id = box_out.created_ids[0].clone()
+
+    let probe_out = sess.execute(
+        "probe",
+        .AddEntity {
+            name: "p1",
+            pos: cbrx.math.Vec3.new(0.0, 128.0, 0.0),
+            kind: .ReflectionProbe(cbrx.schema.ReflectionProbeData {
+                bounds: cbrx.math.Aabb.from_min_max(
+                    cbrx.math.Vec3.new(-100.0, 0.0, -100.0),
+                    cbrx.math.Vec3.new(100.0, 256.0, 100.0),
+                ),
+            }),
+        },
+    )?
+    let probe_id = probe_out.created_ids[0].clone()
+
+    // Translate brush, reflection probe, and raw surface.
+    let delta = cbrx.math.Vec3.new(32.0, 16.0, -48.0)
+    let _ = sess.execute("mv_box", .TranslateObject { id: box_id.clone(), delta })?
+    let _ = sess.execute("mv_probe", .TranslateObject { id: probe_id.clone(), delta })?
+    let _ = sess.execute("mv_raw", .TranslateObject { id: "raw_0", delta })?
+
+    let box_aabb = cbrx.csg.brush_aabb(sess.doc.brushes[0])
+    assert box_aabb.min.approx_eq(cbrx.math.Vec3.new(32.0, 16.0, -48.0), 0.01)
+    assert box_aabb.max.approx_eq(cbrx.math.Vec3.new(96.0, 80.0, 16.0), 0.01)
+    assert sess.doc.raw_surfaces[0].vertices[0].pos.approx_eq(cbrx.math.Vec3.new(32.0, 20.0, -48.0), 0.01)
+    if sess.doc.entities[0].kind is .ReflectionProbe(rp) {
+        assert rp.bounds.min.approx_eq(cbrx.math.Vec3.new(-68.0, 16.0, -148.0), 0.01)
+        assert rp.bounds.max.approx_eq(cbrx.math.Vec3.new(132.0, 272.0, 52.0), 0.01)
+    } else {
+        assert false
+    }
+
+    // ReplaceMaterial replaces across both brushes and raw_surfaces.
+    let rep = sess.execute(
+        "swap_all",
+        .ReplaceMaterial {
+            old_texture: "metal3.jpg",
+            new_texture: "dirtymetal.jpg",
+        },
+    )?
+    assert rep.modified_ids.len() == 2
+    assert sess.doc.raw_surfaces[0].texture == "dirtymetal.jpg"
+
+    // ApplyMaterial all faces with alpha = true.
+    let _ = sess.execute(
+        "make_glass",
+        .ApplyMaterial {
+            target_brush_id: box_id.clone(),
+            texture: "glass.png",
+            alpha: true,
+            face_index: -1,
+        },
+    )?
+    for f in sess.doc.brushes[0].faces {
+        assert f.material.texture == "glass.png"
+        assert f.material.alpha
+    }
+
+    // Delete brush, entity, and raw surface.
+    let _ = sess.execute("del_box", .DeleteObject { id: box_id })?
+    let _ = sess.execute("del_probe", .DeleteObject { id: probe_id })?
+    let _ = sess.execute("del_raw", .DeleteObject { id: "raw_0" })?
+    assert sess.doc.brushes.len() == 0
+    assert sess.doc.entities.len() == 0
+    assert sess.doc.raw_surfaces.len() == 0
+}
+
+test "all lighting presets pipe lengths wall trim strips and validation errors" {
+    let sess = EditorSession.new(cbrx.schema.RoomDocument.new("preset_matrix", .Lcz, .Cross))
+    let _ = sess.execute("shell", .BuildRoomShell {})?
+
+    let presets: Vec<str> = [
+        "lcz_sterile",
+        "hcz_emergency_red",
+        "ez_dim_office",
+        "breach_blackout",
+    ]
+    for p in presets {
+        let out = sess.execute("preset_${p}", .ApplyLightingPreset { preset: p.clone() })?
+        assert out.created_ids.len() >= 6
+        let sum = sess.summary()
+        assert sum.entity_counts.spotlights == 1
+        assert sum.entity_counts.lights >= 4
+        assert sum.entity_counts.reflection_probes == 1
+    }
+
+    // Unknown preset fails cleanly.
+    let bad_preset = try sess.execute("bad_preset", .ApplyLightingPreset { preset: "disco_neon" })
+    assert bad_preset is .Err(e) && e.code == "invalid_argument"
+
+    // Short, medium, and vertical pipes + single-wall trim strips all produce valid brushes.
+    let short_pipe = sess.execute(
+        "short_pipe",
+        .AddPipeRun {
+            name: "stub_pipe",
+            start: cbrx.math.Vec3.new(0.0, 200.0, 0.0),
+            end: cbrx.math.Vec3.new(0.0, 232.0, 0.0),
+            radius: 10.0,
+        },
+    )?
+    assert short_pipe.created_ids.len() == 1
+
+    let med_pipe = sess.execute(
+        "med_pipe",
+        .AddPipeRun {
+            name: "vert_riser",
+            start: cbrx.math.Vec3.new(128.0, 0.0, 128.0),
+            end: cbrx.math.Vec3.new(128.0, 200.0, 128.0),
+            radius: 12.0,
+        },
+    )?
+    assert med_pipe.created_ids.len() == 3
+
+    let strip_trim = sess.execute(
+        "strip_trim",
+        .AddWallTrim {
+            name: "single_rail",
+            min_x: -200.0,
+            max_x: 200.0,
+            min_z: -256.0,
+            max_z: -256.0,
+            y_bottom: 128.0,
+        },
+    )?
+    assert strip_trim.created_ids.len() == 1
+
+    for b in sess.doc.brushes {
+        assert cbrx.csg.is_brush_valid(b)
+    }
+
+    // Missing anchor fails with anchor_not_found.
+    let bad_anchor = try sess.execute(
+        "bad_anchor",
+        .PlaceEntityRelative {
+            anchor_name: "missing_landmark",
+            offset: cbrx.math.Vec3.zero(),
+            name: "x",
+            kind: .Waypoint,
+        },
+    )
+    assert bad_anchor is .Err(e) && e.code == "anchor_not_found"
+
+    // Invalid clip keep mode fails with invalid_argument.
+    let first_brush_id = sess.doc.brushes[0].id.clone()
+    let bad_keep = try sess.execute(
+        "bad_keep",
+        .ClipBrush {
+            target_brush_id: first_brush_id.clone(),
+            plane: cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x(), cbrx.math.Vec3.zero()),
+            keep: "sideways",
+        },
+    )
+    assert bad_keep is .Err(e) && e.code == "invalid_argument"
+
+    // Out-of-range face_index fails with invalid_argument.
+    let bad_face = try sess.execute(
+        "bad_face",
+        .ApplyMaterial {
+            target_brush_id: first_brush_id.clone(),
+            texture: "whitewall.png",
+            face_index: 99,
+        },
+    )
+    assert bad_face is .Err(e) && e.code == "invalid_argument"
+
+    // Locked brush rejects destructive edits.
+    sess.doc.brushes[0].locked = true
+    let locked_del = try sess.execute("locked_del", .DeleteObject { id: first_brush_id })
+    assert locked_del is .Err(e) && e.code == "locked"
+}
+

@@ -1,0 +1,425 @@
+namespace cbrx.acp
+
+priv fn make_test_policy() -> SafetyPolicy {
+    SafetyPolicy {
+        project_root: "E:\\04_Projects\\CustomRooms\\my_lcz_mod",
+        readonly_game_roots: [
+            "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2",
+            "C:\\CB2Server\\Server\\GFX",
+        ],
+        max_unprompted_deletes: 10,
+        auto_allow_session_edits: true,
+    }
+}
+
+test "full acp lifecycle initialize session_new prompt streaming updates and completion" {
+    let policy = make_test_policy()
+    let client = AcpClient.new("opencode acp", policy)
+    assert client.phase == .Disconnected
+    assert client.session_id.is_empty()
+    assert client.next_rpc_id == 1
+
+    // 1. Initialize handshake.
+    let init_frame = client.build_initialize_rpc()
+    assert client.phase == .Initializing
+    assert client.next_rpc_id == 2
+    let init_msg = jsonrpc.parse_message(init_frame)?
+    assert init_msg is .Request { request }
+        && request.method == "initialize"
+        && request.id.as_i64() == .Some(1)
+    if init_msg is .Request { request } {
+        let params = request.decode_params<InitializeParams>()?
+        assert params.protocol_version == ACP_PROTOCOL_VERSION
+        assert params.client_name == "CBRE-EX-BLOOD"
+        assert params.capabilities.fs_read
+        assert !params.capabilities.fs_write
+        assert !params.capabilities.terminal
+    }
+
+    let init_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#
+    let u0 = client.handle_inbound_line(init_resp)
+    assert u0.is_none()
+    assert client.phase == .Ready
+
+    // 2. session/new with automatic cbrx MCP server wiring.
+    let sess_frame = client.build_session_new_rpc(
+        "E:\\04_Projects\\CustomRooms\\my_lcz_mod",
+        "E:\\04_Projects\\Code\\CBRE-EX-BLOOD\\target\\cbrx.exe",
+        "E:\\04_Projects\\CustomRooms\\my_lcz_mod\\room2_custom.cbrx.json",
+    )
+    assert client.next_rpc_id == 3
+    let sess_msg = jsonrpc.parse_message(sess_frame)?
+    if sess_msg is .Request { request } {
+        assert request.method == "session/new"
+        assert request.id.as_i64() == .Some(2)
+        let params = request.decode_params<SessionNewParams>()?
+        assert params.cwd == "E:\\04_Projects\\CustomRooms\\my_lcz_mod"
+        assert params.mcp_servers.len() == 1
+        assert params.mcp_servers[0].name == "cbrx"
+        assert params.mcp_servers[0].command == "E:\\04_Projects\\Code\\CBRE-EX-BLOOD\\target\\cbrx.exe"
+        assert params.mcp_servers[0].args.len() == 4
+        assert params.mcp_servers[0].args[0] == "mcp"
+        assert params.mcp_servers[0].args[1] == "--stdio"
+        assert params.mcp_servers[0].args[2] == "--room"
+        assert params.mcp_servers[0].args[3] == "E:\\04_Projects\\CustomRooms\\my_lcz_mod\\room2_custom.cbrx.json"
+    } else {
+        assert false
+    }
+
+    let sess_resp = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_lcz_42"}}"#
+    let u1 = client.handle_inbound_line(sess_resp)
+    assert u1.is_none()
+    assert client.session_id == "sess_lcz_42"
+    assert client.phase == .Ready
+
+    // 3. Send prompt.
+    let prompt_frame = client.build_prompt_rpc("Add reinforced LCZ wall pillars and inspect lighting.")
+    assert client.phase == .Prompting
+    assert client.messages.len() == 1
+    assert client.messages[0].role == "user"
+    let prompt_msg = jsonrpc.parse_message(prompt_frame)?
+    if prompt_msg is .Request { request } {
+        assert request.method == "session/prompt"
+        assert request.id.as_i64() == .Some(3)
+        let params = request.decode_params<SessionPromptParams>()?
+        assert params.session_id == "sess_lcz_42"
+        assert params.prompt.len() == 1
+        assert params.prompt[0].kind == "text"
+        assert params.prompt[0].text.contains("reinforced LCZ wall pillars")
+    } else {
+        assert false
+    }
+
+    // 4. Streamed session/update notifications (thought, plan, tool call, message chunks, visual diff).
+    let thought_note = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_lcz_42","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking corridor clearances"}}}}"#
+    let ut = client.handle_inbound_line(thought_note)
+    assert ut is .Some(.AgentThoughtChunk { text }) && text == "Checking corridor clearances"
+    assert client.phase == .Prompting
+
+    let plan_note = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_lcz_42","update":{"sessionUpdate":"plan","entries":[{"content":"Add pillars"},{"content":"Run CB2 audit"}]}}}"#
+    let up = client.handle_inbound_line(plan_note)
+    assert up is .Some(.PlanUpdated { steps }) && steps.len() == 2 && steps[0] == "Add pillars"
+
+    let tool_start_note = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_lcz_42","update":{"sessionUpdate":"tool_call","toolCallId":"tc_1","title":"add_box","kind":"edit"}}}"#
+    let uts = client.handle_inbound_line(tool_start_note)
+    assert uts is .Some(.ToolCallStarted { call_id, title, kind })
+        && call_id == "tc_1"
+        && title == "add_box"
+        && kind == "edit"
+
+    let tool_done_note = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_lcz_42","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_1","status":"completed","summary":"Created brush_7"}}}"#
+    let utd = client.handle_inbound_line(tool_done_note)
+    assert utd is .Some(.ToolCallCompleted { call_id, status, summary })
+        && call_id == "tc_1"
+        && status == "completed"
+        && summary == "Created brush_7"
+
+    let chunk1 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_lcz_42","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Added two reinforced pillars "}}}}"#
+    let chunk2 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_lcz_42","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"along the LCZ corridor."}}}}"#
+    let uc1 = client.handle_inbound_line(chunk1)
+    let uc2 = client.handle_inbound_line(chunk2)
+    assert uc1 is .Some(.AgentMessageChunk { text }) && text == "Added two reinforced pillars "
+    assert uc2 is .Some(.AgentMessageChunk { text }) && text == "along the LCZ corridor."
+
+    let diff_note = r#"{"jsonrpc":"2.0","method":"session/update","params":{"session_id":"sess_lcz_42","update":{"session_update":"visual_diff_ready","label":"lcz_pillars_pass","changed_ratio":0.18,"object_ids":["brush_7","brush_8"]}}}"#
+    let ud = client.handle_inbound_line(diff_note)
+    assert ud is .Some(.VisualDiffReady { label, changed_ratio, object_ids })
+        && label == "lcz_pillars_pass"
+        && changed_ratio > 0.17
+        && object_ids.len() == 2
+
+    // Verify accumulated assistant message transcript.
+    assert client.messages.len() == 2
+    assert client.messages[1].role == "assistant"
+    assert client.messages[1].text == "Added two reinforced pillars along the LCZ corridor."
+    assert client.messages[1].tool_calls.len() == 1
+    assert client.messages[1].tool_calls[0] == "add_box"
+    assert client.messages[1].referenced_ids.len() == 2
+    assert client.messages[1].referenced_ids[0] == "brush_7"
+    assert client.messages[1].referenced_ids[1] == "brush_8"
+
+    // 5. Prompt turn finishes -> back to Ready.
+    let prompt_resp = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#
+    let u_done = client.handle_inbound_line(prompt_resp)
+    assert u_done.is_none()
+    assert client.phase == .Ready
+}
+
+test "safety policy blocks steam cb2 and server stock paths regardless of case or slashes" {
+    let policy = make_test_policy()
+
+    let steam_bs = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2\\GFX\\Map\\room2_lcz.rmesh"
+    let steam_fs_lower = "c:/program files (x86)/steam/steamapps/common/scp containment breach 2/gfx/map/room2_lcz.rmesh"
+    let steam_mixed_dotdot = "C:/Program Files (x86)/Steam/steamapps/common/SCP CONTAINMENT BREACH 2/GFX/Props/../Map/room2_lcz.rmesh"
+    let steam_verbatim = "\\\\?\\C:\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2\\GFX\\Map\\room2_lcz.rmesh"
+    let server_stock = "c:\\cb2server\\server\\gfx\\map\\room3_hcz.rmesh"
+    let sibling_unprotected = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2 Backup\\GFX\\Map\\room2_lcz.rmesh"
+    let project_export = "C:\\Projects\\CustomRooms\\my_lcz_mod\\export\\room2_lcz.rmesh"
+    let traversal_escape = "..\\..\\..\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2\\GFX\\Map\\room2_lcz.rmesh"
+
+    assert policy.is_protected_path(steam_bs)
+    assert policy.is_protected_path(steam_fs_lower)
+    assert policy.is_protected_path(steam_mixed_dotdot)
+    assert policy.is_protected_path(steam_verbatim)
+    assert policy.is_protected_path(server_stock)
+    assert policy.is_protected_path(traversal_escape)
+    assert !policy.is_protected_path(sibling_unprotected)
+    assert !policy.is_protected_path(project_export)
+
+    // Writes to protected Steam CB2 path -> ProtectedGamePath (always prompted & hard-denied).
+    let r_bs = policy.classify_tool("export_rmesh", steam_bs, 0)
+    let r_fs = policy.classify_tool("write_file", steam_fs_lower, 0)
+    assert r_bs == .ProtectedGamePath
+    assert r_fs == .ProtectedGamePath
+    assert policy.needs_user_prompt(r_bs)
+    assert policy.is_hard_denied(r_bs)
+
+    // Reading a stock CB2 room is still SafeRead.
+    let r_read = policy.classify_tool("read_rmesh", steam_bs, 0)
+    assert r_read == .SafeRead
+    assert !policy.needs_user_prompt(r_read)
+
+    // Writes to project folder -> ExportWrite (requires user prompt, not hard-denied).
+    let r_export = policy.classify_tool("export_rmesh", project_export, 0)
+    assert r_export == .ExportWrite
+    assert policy.needs_user_prompt(r_export)
+    assert !policy.is_hard_denied(r_export)
+
+    // >10 deletes triggers DestructiveEdit requiring user prompt; <=10 stays SessionEdit.
+    let r_del_11 = policy.classify_tool("delete_objects", "", 11)
+    let r_del_10 = policy.classify_tool("delete_objects", "", 10)
+    assert r_del_11 == .DestructiveEdit
+    assert policy.needs_user_prompt(r_del_11)
+    assert r_del_10 == .SessionEdit
+    assert !policy.needs_user_prompt(r_del_10)
+
+    // Normal add_box is SessionEdit (auto-allowed when policy.auto_allow_session_edits == true).
+    let r_box = policy.classify_tool("add_box", "", 0)
+    assert r_box == .SessionEdit
+    assert !policy.needs_user_prompt(r_box)
+
+    // When auto_allow_session_edits is false, even SessionEdit prompts the user.
+    let strict_policy = SafetyPolicy {
+        auto_allow_session_edits: false,
+        ..policy
+    }
+    assert strict_policy.needs_user_prompt(.SessionEdit)
+}
+
+test "permission request allow_once reject_once and hard-deny protected game path flow" {
+    let policy = make_test_policy()
+    let client = AcpClient.new("opencode acp", policy)
+    let _ = client.build_initialize_rpc()
+    let _ = client.handle_inbound_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    let _ = client.build_session_new_rpc("E:\\04_Projects\\CustomRooms\\my_lcz_mod", "cbrx.exe", "room.cbrx.json")
+    let _ = client.handle_inbound_line(r#"{"jsonrpc":"2.0","id":2,"result":{"session_id":"sess_perm_1"}}"#)
+    let _ = client.build_prompt_rpc("Clean up clutter and export.")
+    assert client.phase == .Prompting
+
+    // 1. Destructive delete (>10) -> AwaitingPermission -> AllowOnce -> JSON-RPC reply & resume Prompting.
+    let perm_del = r#"{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess_perm_1","toolCall":{"toolCallId":"tc_del","title":"Delete 14 old props","kind":"delete","rawInput":{"tool_name":"delete_objects","delete_count":14}}}}"#
+    let u_perm1 = client.handle_inbound_line(perm_del)
+    assert u_perm1.is_none()
+    assert client.phase == .AwaitingPermission
+    if client.pending_permission is .Some(req) {
+        assert req.request_id == "101"
+        assert req.session_id == "sess_perm_1"
+        assert req.tool_name == "delete_objects"
+        assert req.affected_count == 14
+        assert req.risk == .DestructiveEdit
+    } else {
+        assert false
+    }
+
+    let reply1_opt = client.resolve_permission(.AllowOnce)
+    assert client.phase == .Prompting
+    assert client.pending_permission.is_none()
+    let .Some(reply1) = reply1_opt else { assert false; return }
+    let parsed_reply1 = jsonrpc.parse_response(reply1)?
+    assert parsed_reply1.id.as_i64() == .Some(101)
+    let res1 = parsed_reply1.decode_result<PermissionReplyResult>()?
+    assert res1.allowed
+    assert !res1.hard_denied
+    assert res1.decision == .AllowOnce
+    assert res1.outcome.option_id == "allow_once"
+
+    // 2. ExportWrite -> RejectOnce -> JSON-RPC reply with allowed=false.
+    let perm_exp = r#"{"jsonrpc":"2.0","id":"perm-export-2","method":"session/request_permission","params":{"session_id":"sess_perm_1","tool_name":"export_rmesh","title":"Export room to project folder","target_path":"E:\\04_Projects\\CustomRooms\\my_lcz_mod\\out\\room.rmesh"}}"#
+    let _ = client.handle_inbound_line(perm_exp)
+    assert client.phase == .AwaitingPermission
+    if client.pending_permission is .Some(req) {
+        assert req.request_id == "perm-export-2"
+        assert req.risk == .ExportWrite
+    } else {
+        assert false
+    }
+
+    let .Some(reply2) = client.resolve_permission(.RejectOnce) else { assert false; return }
+    assert client.phase == .Prompting
+    let parsed_reply2 = jsonrpc.parse_response(reply2)?
+    assert parsed_reply2.id is .Str { value } && value == "perm-export-2"
+    let res2 = parsed_reply2.decode_result<PermissionReplyResult>()?
+    assert !res2.allowed
+    assert !res2.hard_denied
+    assert res2.decision == .RejectOnce
+    assert res2.outcome.option_id == "reject_once"
+
+    // 3. ProtectedGamePath -> even if caller passes AllowOnce, hard-deny forces RejectAlways!
+    let perm_steam = r#"{"jsonrpc":"2.0","id":103,"method":"session/request_permission","params":{"session_id":"sess_perm_1","tool_name":"export_rmesh","title":"Overwrite Steam stock room","risk":"SafeRead","target_path":"c:/program files (x86)/steam/steamapps/common/scp containment breach 2/gfx/map/room2_lcz.rmesh"}}"#
+    let _ = client.handle_inbound_line(perm_steam)
+    assert client.phase == .AwaitingPermission
+    if client.pending_permission is .Some(req) {
+        // Agent tried to self-report "SafeRead", but SafetyPolicy overrides to ProtectedGamePath!
+        assert req.risk == .ProtectedGamePath
+    } else {
+        assert false
+    }
+
+    let .Some(reply3) = client.resolve_permission(.AllowOnce) else { assert false; return }
+    let parsed_reply3 = jsonrpc.parse_response(reply3)?
+    assert parsed_reply3.id.as_i64() == .Some(103)
+    let res3 = parsed_reply3.decode_result<PermissionReplyResult>()?
+    assert !res3.allowed
+    assert res3.hard_denied
+    assert res3.decision == .RejectAlways
+    assert res3.outcome.outcome == "cancelled"
+
+    // Calling resolve_permission with no pending permission returns None.
+    assert client.resolve_permission(.AllowOnce).is_none()
+}
+
+test "ipc envelope ndjson round-trip for ghost preview highlight scene sync and ack" {
+    // GhostPreview with real cbrx.commands.Command payloads.
+    let ghost = IpcEnvelope.GhostPreview {
+        label: "add_lcz_alkove_preview",
+        commands: [
+            .AddBox {
+                name: "alcove_wall",
+                min: cbrx.math.Vec3.new(-256.0, 0.0, -32.0),
+                max: cbrx.math.Vec3.new(-224.0, 384.0, 32.0),
+                wall_tex: "whitewall.png",
+                floor_tex: "concretefloor.jpg",
+                ceil_tex: "ceiling.jpg",
+            },
+            .AddEntity {
+                name: "alcove_spot",
+                pos: cbrx.math.Vec3.new(-192.0, 360.0, 0.0),
+                kind: .Spotlight(cbrx.schema.SpotlightData { range: 800.0, intensity: 0.9 }),
+            },
+        ],
+    }
+    let ghost_line = encode_ipc_line(ghost)
+    assert !ghost_line.contains("\n")
+    let decoded_ghost = decode_ipc_line("${ghost_line}\r\n")?
+    if decoded_ghost is .GhostPreview { label, commands } {
+        assert label == "add_lcz_alkove_preview"
+        assert commands.len() == 2
+        assert commands[0] is .AddBox { name, .. } && name == "alcove_wall"
+        assert commands[1] is .AddEntity { name, .. } && name == "alcove_spot"
+    } else {
+        assert false
+    }
+
+    // HighlightObjects.
+    let hi = IpcEnvelope.HighlightObjects {
+        object_ids: ["brush_1", "light_4", "wp_2"],
+        reason: "Audit warning: dark corner near south doorway",
+    }
+    let hi_line = encode_ipc_line(hi)
+    assert !hi_line.contains("\n")
+    let decoded_hi = decode_ipc_line(hi_line)?
+    assert decoded_hi is .HighlightObjects { object_ids, reason }
+        && object_ids.len() == 3
+        && object_ids[1] == "light_4"
+        && reason.contains("south doorway")
+
+    // SceneSync (carrying embedded JSON strings with quotes/newlines safely escaped in one NDJSON line).
+    let sync = IpcEnvelope.SceneSync {
+        summary_json: "{\"room_name\":\"room2_lcz\",\"brush_count\":6}",
+        doc_json: "{\n  \"schema_version\": 1\n}",
+    }
+    let sync_line = encode_ipc_line(sync)
+    assert !sync_line.contains("\n")
+    let decoded_sync = decode_ipc_line(sync_line)?
+    assert decoded_sync is .SceneSync { summary_json, doc_json }
+        && summary_json.contains("room2_lcz")
+        && doc_json.contains("schema_version")
+
+    // Ack, Hello, CommitGhost, RejectGhost, AuditUpdated.
+    let ack = IpcEnvelope.Ack { ok: true, message: "Applied ghost preview" }
+    let decoded_ack = decode_ipc_line(encode_ipc_line(ack))?
+    assert decoded_ack is .Ack { ok, message } && ok && message == "Applied ghost preview"
+
+    let hello = IpcEnvelope.Hello { client: "cbrx-gui", protocol_version: ACP_PROTOCOL_VERSION }
+    assert decode_ipc_line(encode_ipc_line(hello))? is .Hello { client, protocol_version }
+        && client == "cbrx-gui"
+        && protocol_version == ACP_PROTOCOL_VERSION
+
+    let audit = IpcEnvelope.AuditUpdated { ready_for_cb2: true, beauty_score: 94, error_count: 0 }
+    assert decode_ipc_line(encode_ipc_line(audit))? is .AuditUpdated { ready_for_cb2, beauty_score, error_count }
+        && ready_for_cb2
+        && beauty_score == 94
+        && error_count == 0
+
+    let commit = IpcEnvelope.CommitGhost { label: "add_lcz_alkove_preview" }
+    assert decode_ipc_line(encode_ipc_line(commit))? is .CommitGhost { label }
+        && label == "add_lcz_alkove_preview"
+
+    let reject = IpcEnvelope.RejectGhost { label: "add_lcz_alkove_preview" }
+    assert decode_ipc_line(encode_ipc_line(reject))? is .RejectGhost { label }
+        && label == "add_lcz_alkove_preview"
+
+    // Malformed NDJSON fails with std.json.Bad.
+    let bad = try decode_ipc_line("{not valid json")
+    assert bad is .Err(_)
+}
+
+test "acp error recovery typed session update and namespaced tool classification" {
+    let policy = make_test_policy()
+    assert policy.classify_tool("mcp__cbrx__add_box", "", 0) == .SessionEdit
+    assert policy.classify_tool("cbrx.get_room_summary", "", 0) == .SafeRead
+    assert policy.classify_tool("cbrx.clear_room", "", 0) == .DestructiveEdit
+    assert policy.classify_tool("cbrx.export_rmesh", "E:\\04_Projects\\CustomRooms\\my_lcz_mod\\out.rmesh", 0) == .ExportWrite
+
+    let client = AcpClient.new("zed-acp", policy)
+
+    // Empty and malformed lines are safely ignored.
+    assert client.handle_inbound_line("   ").is_none()
+    assert client.handle_inbound_line("{bad json").is_none()
+    assert client.phase == .Disconnected
+
+    // Failed initialize returns to Disconnected.
+    let _ = client.build_initialize_rpc()
+    assert client.phase == .Initializing
+    let _ = client.handle_inbound_line(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"init failed"}}"#)
+    assert client.phase == .Disconnected
+
+    // Session new without room path wires `mcp --stdio`.
+    let no_room_req = client.build_session_new_rpc("E:\\04_Projects\\CustomRooms\\my_lcz_mod", "cbrx.exe", "")
+    let parsed_nr = jsonrpc.parse_message(no_room_req)?
+    if parsed_nr is .Request { request } {
+        let params = request.decode_params<SessionNewParams>()?
+        assert params.mcp_servers.len() == 1
+        assert params.mcp_servers[0].args.len() == 2
+        assert params.mcp_servers[0].args[0] == "mcp"
+        assert params.mcp_servers[0].args[1] == "--stdio"
+    } else {
+        assert false
+    }
+    let _ = client.handle_inbound_line(r#"{"jsonrpc":"2.0","id":2,"result":{"session_id":"sess_typed"}}"#)
+    assert client.phase == .Ready
+    assert client.session_id == "sess_typed"
+
+    // Blood-typed SessionUpdate JSON notification decodes seamlessly.
+    let _ = client.build_prompt_rpc("Inspect ceiling height")
+    let typed_upd = SessionUpdate.AgentMessageChunk { text: "Ceiling is 800 units (LCZ default)." }
+    let typed_note = jsonrpc.encode_notification(
+        jsonrpc.Notification.with_params(move "session/update", typed_upd)?,
+    )?
+    let got = client.handle_inbound_line(typed_note)
+    assert got is .Some(.AgentMessageChunk { text }) && text == "Ceiling is 800 units (LCZ default)."
+
+    // RPC error during Prompting safely returns phase to Ready.
+    let _ = client.handle_inbound_line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"cancelled"}}"#)
+    assert client.phase == .Ready
+}

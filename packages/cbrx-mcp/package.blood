@@ -1,0 +1,20 @@
+Package {
+    name: "cbrx.mcp"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "cbrx.math" }
+        Dep { name: "cbrx.schema" }
+        Dep { name: "cbrx.csg" }
+        Dep { name: "cbrx.formats" }
+        Dep { name: "cbrx.kb" }
+        Dep { name: "cbrx.spatial" }
+        Dep { name: "cbrx.commands" }
+        Dep { name: "cbrx.render" }
+        Dep { name: "cbrx.audit" }
+        Dep { name: "cbrx.acp" }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

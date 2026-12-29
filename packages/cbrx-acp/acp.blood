@@ -1,0 +1,986 @@
+namespace cbrx.acp
+
+/// Agent Client Protocol (ACP) protocol version supported by CBRE-EX-BLOOD.
+pub const ACP_PROTOCOL_VERSION: u32 = 1
+
+/// MCP server launch configuration passed to ACP agents in `session/new`.
+@derive(Show, std.Json)
+pub struct McpServerConfig {
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub env: Vec<cbrx.schema.KeyValue> = []
+}
+
+/// Client-side host capabilities advertised during ACP `initialize`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClientCapabilities {
+    pub fs_read: bool = true
+    pub fs_write: bool = false
+    pub terminal: bool = false
+}
+
+/// Parameters for JSON-RPC 2.0 `initialize`.
+@derive(Show, std.Json)
+pub struct InitializeParams {
+    pub protocol_version: u32 = ACP_PROTOCOL_VERSION
+    pub client_name: str = "CBRE-EX-BLOOD"
+    pub client_version: str = "0.1.0"
+    pub capabilities: ClientCapabilities = ClientCapabilities {}
+}
+
+/// Parameters for JSON-RPC 2.0 `session/new`.
+@derive(Show, std.Json)
+pub struct SessionNewParams {
+    pub cwd: str
+    pub mcp_servers: Vec<McpServerConfig> = []
+}
+
+/// Content block inside an ACP `session/prompt` request.
+@derive(Show, std.Json)
+pub struct PromptBlock {
+    pub kind: str = "text"
+    pub text: str = ""
+    pub mime_type: str = ""
+    pub data_base64: str = ""
+}
+
+/// Parameters for JSON-RPC 2.0 `session/prompt`.
+@derive(Show, std.Json)
+pub struct SessionPromptParams {
+    pub session_id: str
+    pub prompt: Vec<PromptBlock> = []
+}
+
+/// User decision for an agent permission prompt.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PermissionDecision {
+    AllowOnce
+    AllowAlways
+    RejectOnce
+    RejectAlways
+}
+
+/// Safety classification for an agent tool action.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActionRisk {
+    SafeRead
+    SessionEdit
+    DestructiveEdit
+    ExportWrite
+    ProtectedGamePath
+}
+
+/// Pending permission request emitted by an ACP agent (`session/request_permission`).
+@derive(Show, std.Json)
+pub struct PermissionRequest {
+    pub request_id: str
+    pub session_id: str
+    pub tool_name: str
+    pub title: str
+    pub risk: ActionRisk
+    pub affected_count: u64 = 0
+    pub target_path: str = ""
+}
+
+/// Structured outcome payload embedded in JSON-RPC permission replies.
+@derive(Show, std.Json)
+pub struct PermissionOutcomePayload {
+    pub outcome: str
+    pub option_id: str
+}
+
+/// JSON-RPC `result` body returned to `session/request_permission`.
+@derive(Show, std.Json)
+pub struct PermissionReplyResult {
+    pub outcome: PermissionOutcomePayload
+    pub decision: PermissionDecision
+    pub allowed: bool
+    pub hard_denied: bool
+    pub reason: str = ""
+}
+
+/// Streaming progress update emitted by an ACP agent via `session/update`.
+@derive(Show, std.Json)
+pub enum SessionUpdate {
+    AgentMessageChunk { text: str }
+    AgentThoughtChunk { text: str }
+    ToolCallStarted { call_id: str, title: str, kind: str }
+    ToolCallCompleted { call_id: str, status: str, summary: str }
+    PlanUpdated { steps: Vec<str> }
+    VisualDiffReady { label: str, changed_ratio: f64, object_ids: Vec<str> }
+}
+
+/// Path and action safety policy guarding stock game installations and destructive edits.
+@derive(Show, std.Json)
+pub struct SafetyPolicy {
+    pub project_root: str
+    pub readonly_game_roots: Vec<str> = []
+    pub max_unprompted_deletes: u64 = 10
+    pub auto_allow_session_edits: bool = true
+}
+
+/// Single chat transcript entry maintained by `AcpClient`.
+@derive(Show, std.Json)
+pub struct AcpChatMessage {
+    pub role: str
+    pub text: str
+    pub tool_calls: Vec<str> = []
+    pub referenced_ids: Vec<str> = []
+}
+
+/// Lifecycle phase of an ACP client session.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AcpPhase {
+    Disconnected
+    Initializing
+    Ready
+    Prompting
+    AwaitingPermission
+}
+
+/// Pure JSON-RPC 2.0 ACP client state machine (zero OS process/network capabilities).
+@derive(Show, std.Json)
+pub struct AcpClient {
+    pub phase: AcpPhase
+    pub session_id: str
+    pub agent_command: str
+    pub policy: SafetyPolicy
+    pub messages: Vec<AcpChatMessage>
+    pub pending_permission: Option<PermissionRequest>
+    pub next_rpc_id: i64
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization & safety classification helpers
+// ---------------------------------------------------------------------------
+
+priv fn has_drive_prefix(s: str) -> bool {
+    s.len() >= 2 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == 58u8
+}
+
+priv fn is_path_absolute_raw(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let b0 = trimmed.byte(0)
+    if b0 == 47u8 || b0 == 92u8 {
+        return true
+    }
+    has_drive_prefix(trimmed)
+}
+
+/// Normalize a Windows or POSIX path to lowercase forward-slash canonical form with `.` and `..` resolved.
+priv fn normalize_path_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lower = std.text.ascii_lower_str(std.text.replace(trimmed, "\\", "/"))
+
+    // Strip Windows verbatim / device prefixes (`\\?\`, `\\.\`, `\\?\UNC\`).
+    let clean = if lower.starts_with("//?/unc/") {
+        let rest: view str = lower[8..lower.len()]
+        "//${rest}"
+    } else if lower.starts_with("//?/") || lower.starts_with("//./") {
+        let rest: view str = lower[4..lower.len()]
+        rest.to_owned()
+    } else {
+        lower
+    }
+
+    let prefix = ""
+    let is_abs = false
+    let rest_start: u64 = 0
+
+    if has_drive_prefix(clean) {
+        let drive_slice: view str = clean[0..2]
+        prefix = drive_slice.to_owned()
+        if clean.len() >= 3 && clean.byte(2) == 47u8 {
+            is_abs = true
+            rest_start = 3
+        } else {
+            is_abs = false
+            rest_start = 2
+        }
+    } else if clean.starts_with("//") {
+        prefix = "//"
+        is_abs = true
+        rest_start = 2
+    } else if clean.starts_with("/") {
+        prefix = "/"
+        is_abs = true
+        rest_start = 1
+    }
+
+    let tail_view: view str = clean[rest_start..clean.len()]
+    let tail = tail_view.to_owned()
+    let parts = tail.split("/")
+    let stack: Vec<str> = []
+    for seg in move parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1] != ".." {
+                stack.truncate(stack.len() - 1)
+            } else if !is_abs {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(move seg)
+    }
+
+    let joined = std.text.join(stack, "/")
+    if prefix == "/" {
+        if joined.is_empty() {
+            return "/"
+        }
+        return "/${joined}"
+    }
+    if prefix == "//" {
+        return "//${joined}"
+    }
+    if !prefix.is_empty() {
+        if joined.is_empty() {
+            return prefix
+        }
+        if is_abs {
+            return "${prefix}/${joined}"
+        }
+        return "${prefix}${joined}"
+    }
+    joined
+}
+
+priv fn path_is_within(norm_candidate: str, norm_root: str) -> bool {
+    if norm_candidate.is_empty() || norm_root.is_empty() {
+        return false
+    }
+    if norm_root == "/" {
+        return norm_candidate.starts_with("/")
+    }
+    if norm_candidate == norm_root {
+        return true
+    }
+    let root_prefix = "${norm_root}/"
+    norm_candidate.starts_with(root_prefix)
+}
+
+priv fn strip_tool_namespace(tool_lower: str) -> str {
+    let prefixes: [str; 6] = [
+        "mcp__cbrx__",
+        "cbrx__",
+        "cbrx.",
+        "cbrx/",
+        "acp.",
+        "acp/",
+    ]
+    for pfx in prefixes {
+        if tool_lower.starts_with(pfx) {
+            let tail: view str = tool_lower[pfx.len()..tool_lower.len()]
+            return tail.to_owned()
+        }
+    }
+    tool_lower.clone()
+}
+
+priv fn is_export_or_disk_write_tool(name: str) -> bool {
+    name.contains("export")
+        || name.contains("write")
+        || name.contains("save")
+        || name.contains("package")
+        || name.contains("install")
+        || name.contains("deploy")
+        || name.contains("publish")
+        || name.contains("emit")
+        || name.contains("compile_rmesh")
+        || name.contains("create_file")
+        || name.contains("copy_file")
+        || name.contains("move_file")
+        || name.contains("rename_file")
+        || name.contains("delete_file")
+        || name.contains("remove_file")
+        || name.contains("patch_file")
+        || name.contains("edit_file")
+        || name.contains("terminal")
+        || name.contains("shell")
+        || name.contains("exec")
+        || name.contains("run_command")
+}
+
+priv fn is_destructive_tool_name(name: str) -> bool {
+    name.contains("clear_room")
+        || name.contains("clear_scene")
+        || name.contains("reset_room")
+        || name.contains("reset_scene")
+        || name.contains("wipe")
+        || name.contains("purge")
+        || name.contains("destroy")
+        || name.contains("truncate")
+        || name.contains("delete_all")
+        || name.contains("remove_all")
+        || name.contains("overwrite")
+        || name.contains("drop_")
+}
+
+priv fn is_read_only_tool(name: str) -> bool {
+    if is_export_or_disk_write_tool(name) || is_destructive_tool_name(name) {
+        return false
+    }
+    if name.contains("delete") || name.contains("remove") {
+        return false
+    }
+    name.starts_with("get_")
+        || name.starts_with("list_")
+        || name.starts_with("read_")
+        || name.starts_with("fs_read")
+        || name.starts_with("fs/read")
+        || name.starts_with("inspect_")
+        || name.starts_with("audit_")
+        || name.starts_with("validate_")
+        || name.starts_with("check_")
+        || name.starts_with("query_")
+        || name.starts_with("search_")
+        || name.starts_with("find_")
+        || name.starts_with("describe_")
+        || name.starts_with("show_")
+        || name.starts_with("stat_")
+        || name.starts_with("preview_")
+        || name.starts_with("render_")
+        || name.starts_with("kb_")
+        || name.starts_with("diff_")
+        || name == "room_summary"
+        || name == "scene_summary"
+        || name == "session_summary"
+        || name == "summary"
+        || name == "status"
+        || name == "ping"
+        || name == "help"
+        || name == "version"
+        || name == "capabilities"
+}
+
+priv fn risk_severity(risk: ActionRisk) -> u8 {
+    match risk {
+        .SafeRead => 0u8
+        .SessionEdit => 1u8
+        .DestructiveEdit => 2u8
+        .ExportWrite => 3u8
+        .ProtectedGamePath => 4u8
+    }
+}
+
+priv fn higher_risk(a: ActionRisk, b: ActionRisk) -> ActionRisk {
+    if risk_severity(a) >= risk_severity(b) { a } else { b }
+}
+
+/// Check whether `candidate` falls inside any configured read-only stock game folder.
+pub fn SafetyPolicy.is_protected_path(p: SafetyPolicy, candidate: str) -> bool {
+    let trimmed = candidate.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let resolved_candidate = if !is_path_absolute_raw(trimmed) && !p.project_root.trim().is_empty() {
+        "${p.project_root.trim()}/${trimmed}"
+    } else {
+        trimmed
+    }
+    let norm_cand = normalize_path_key(resolved_candidate)
+    if norm_cand.is_empty() {
+        return false
+    }
+    for root in p.readonly_game_roots {
+        let norm_root = normalize_path_key(root)
+        if path_is_within(norm_cand, norm_root) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classify an agent tool call into a safety tier based on tool kind, path, and delete count.
+pub fn SafetyPolicy.classify_tool(
+    p: SafetyPolicy,
+    tool_name: str,
+    target_path: str,
+    delete_count: u64,
+) -> ActionRisk {
+    let norm_tool = strip_tool_namespace(std.text.ascii_lower_str(tool_name.trim()))
+    if delete_count == 0 && is_read_only_tool(norm_tool) {
+        return .SafeRead
+    }
+    let trimmed_path = target_path.trim()
+    if !trimmed_path.is_empty() && p.is_protected_path(trimmed_path) {
+        return .ProtectedGamePath
+    }
+    if delete_count > p.max_unprompted_deletes || is_destructive_tool_name(norm_tool) {
+        return .DestructiveEdit
+    }
+    if is_export_or_disk_write_tool(norm_tool) || !trimmed_path.is_empty() {
+        return .ExportWrite
+    }
+    .SessionEdit
+}
+
+/// Returns `true` if the user must be prompted before proceeding (and `ProtectedGamePath` is hard-denied).
+pub fn SafetyPolicy.needs_user_prompt(p: SafetyPolicy, risk: ActionRisk) -> bool {
+    match risk {
+        .SafeRead => false
+        .SessionEdit => !p.auto_allow_session_edits
+        .DestructiveEdit => true
+        .ExportWrite => true
+        .ProtectedGamePath => true
+    }
+}
+
+/// Returns `true` if the risk tier is unconditionally blocked and can never be approved.
+pub fn SafetyPolicy.is_hard_denied(_p: SafetyPolicy, risk: ActionRisk) -> bool {
+    risk == .ProtectedGamePath
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 & ACP wire helpers
+// ---------------------------------------------------------------------------
+
+priv fn encode_rpc_request<P: std.Json>(id: i64, method: str, params: P) -> str {
+    let req_res = try jsonrpc.Request.with_params(move jsonrpc.Id.int(id), move method.clone(), params)
+    if req_res is .Ok(req) {
+        let encoded = try jsonrpc.encode_request(req)
+        if encoded is .Ok(text) {
+            return text
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_i64("id", id)
+    w.field_str("method", method)
+    w.field("params", params)
+    w.end_object()
+    w.finish()
+}
+
+priv fn rpc_id_to_string(id: jsonrpc.Id) -> str {
+    match id {
+        .Int { value } => "${value}"
+        .Str { value } => value.clone()
+        .Null => "null"
+    }
+}
+
+priv fn string_to_rpc_id(raw: str) -> jsonrpc.Id {
+    if raw == "null" {
+        return jsonrpc.Id.null()
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    if parsed is .Some(v) {
+        return jsonrpc.Id.int(v)
+    }
+    jsonrpc.Id.str(move raw.clone())
+}
+
+priv fn val_opt_str(v: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if v.get_view(k1) is .Some(f) {
+        if f.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    if !k2.is_empty() {
+        if v.get_view(k2) is .Some(f) {
+            if f.as_str() is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn val_opt_u64(v: std.json.Value, k1: str, k2: str) -> Option<u64> {
+    if v.get_view(k1) is .Some(f) {
+        if f.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    if !k2.is_empty() {
+        if v.get_view(k2) is .Some(f) {
+            if f.as_u64() is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn val_opt_f64(v: std.json.Value, k1: str, k2: str) -> Option<f64> {
+    if v.get_view(k1) is .Some(f) {
+        if f.as_f64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    if !k2.is_empty() {
+        if v.get_view(k2) is .Some(f) {
+            if f.as_f64() is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_str_array(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !v.is_array() {
+        return out
+    }
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(move s)
+            } else if item.is_object() {
+                if val_opt_str(item, "content", "text") is .Some(s) {
+                    out.push(move s)
+                } else if val_opt_str(item, "title", "step") is .Some(s) {
+                    out.push(move s)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_chunk_text(u: std.json.Value) -> str {
+    if u.get_view("content") is .Some(content) {
+        if content.is_str() {
+            return content.as_str() ?? ""
+        }
+        if content.is_object() {
+            if val_opt_str(content, "text", "value") is .Some(t) {
+                return t
+            }
+        }
+    }
+    val_opt_str(u, "text", "summary") ?? ""
+}
+
+priv fn parse_session_update_value(u: std.json.Value) -> Option<SessionUpdate> {
+    let direct = try std.json.decode<SessionUpdate>(u.encode())
+    if direct is .Ok(upd) {
+        return .Some(upd)
+    }
+
+    let kind = val_opt_str(u, "sessionUpdate", "session_update")
+        ?? (val_opt_str(u, "kind", "type") ?? "")
+    let kind_norm = std.text.ascii_lower_str(kind.trim())
+
+    if kind_norm == "agent_message_chunk" || kind_norm == "agentmessagechunk" {
+        return .Some(.AgentMessageChunk { text: extract_chunk_text(u) })
+    }
+    if kind_norm == "agent_thought_chunk" || kind_norm == "agentthoughtchunk" {
+        return .Some(.AgentThoughtChunk { text: extract_chunk_text(u) })
+    }
+    if kind_norm == "tool_call" || kind_norm == "tool_call_started" || kind_norm == "toolcallstarted" {
+        let call_id = val_opt_str(u, "toolCallId", "tool_call_id")
+            ?? (val_opt_str(u, "call_id", "id") ?? "")
+        let title = val_opt_str(u, "title", "name") ?? ""
+        let has_explicit_update_field = val_opt_str(u, "sessionUpdate", "session_update").is_some()
+            || val_opt_str(u, "type", "").is_some()
+        let tool_kind = val_opt_str(u, "tool_kind", "toolKind")
+            ?? (if has_explicit_update_field { val_opt_str(u, "kind", "") ?? "tool" } else { "tool" })
+        return .Some(.ToolCallStarted {
+            call_id,
+            title,
+            kind: tool_kind,
+        })
+    }
+    if kind_norm == "tool_call_update" || kind_norm == "tool_call_completed" || kind_norm == "toolcallcompleted" {
+        let call_id = val_opt_str(u, "toolCallId", "tool_call_id")
+            ?? (val_opt_str(u, "call_id", "id") ?? "")
+        let status = val_opt_str(u, "status", "") ?? "completed"
+        let summary = val_opt_str(u, "summary", "title") ?? extract_chunk_text(u)
+        return .Some(.ToolCallCompleted {
+            call_id,
+            status,
+            summary,
+        })
+    }
+    if kind_norm == "plan" || kind_norm == "plan_updated" || kind_norm == "planupdated" {
+        let steps: Vec<str> = if u.get_view("steps") is .Some(arr) {
+            extract_str_array(arr)
+        } else if u.get_view("entries") is .Some(arr) {
+            extract_str_array(arr)
+        } else {
+            []
+        }
+        return .Some(.PlanUpdated { steps })
+    }
+    if kind_norm == "visual_diff_ready" || kind_norm == "visual_diff" || kind_norm == "visualdiffready" {
+        let label = val_opt_str(u, "label", "title") ?? ""
+        let changed_ratio = val_opt_f64(u, "changed_ratio", "changedRatio") ?? 0.0
+        let object_ids: Vec<str> = if u.get_view("object_ids") is .Some(arr) {
+            extract_str_array(arr)
+        } else if u.get_view("objectIds") is .Some(arr) {
+            extract_str_array(arr)
+        } else {
+            []
+        }
+        return .Some(.VisualDiffReady {
+            label,
+            changed_ratio,
+            object_ids,
+        })
+    }
+    .None
+}
+
+priv fn parse_session_update_params(params_json: str) -> Option<SessionUpdate> {
+    let parsed = try std.json.Value.parse(params_json)
+    if parsed is .Err(_) {
+        return .None
+    }
+    let .Ok(root) = parsed else { return .None }
+    if root.get_view("update") is .Some(nested) {
+        if parse_session_update_value(nested) is .Some(upd) {
+            return .Some(upd)
+        }
+    }
+    parse_session_update_value(root)
+}
+
+priv fn parse_reported_risk(raw: str) -> Option<ActionRisk> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "saferead" || s == "safe_read" { return .Some(.SafeRead) }
+    if s == "sessionedit" || s == "session_edit" { return .Some(.SessionEdit) }
+    if s == "destructiveedit" || s == "destructive_edit" { return .Some(.DestructiveEdit) }
+    if s == "exportwrite" || s == "export_write" { return .Some(.ExportWrite) }
+    if s == "protectedgamepath" || s == "protected_game_path" { return .Some(.ProtectedGamePath) }
+    .None
+}
+
+priv fn parse_permission_request(
+    policy: SafetyPolicy,
+    default_session_id: str,
+    rpc_id: jsonrpc.Id,
+    params_json: str,
+) -> Option<PermissionRequest> {
+    let parsed = try std.json.Value.parse(params_json)
+    if parsed is .Err(_) {
+        return .None
+    }
+    let .Ok(root) = parsed else { return .None }
+
+    let request_id = val_opt_str(root, "request_id", "requestId") ?? rpc_id_to_string(rpc_id)
+    let session_id = val_opt_str(root, "session_id", "sessionId") ?? default_session_id.clone()
+
+    let tool_name = val_opt_str(root, "tool_name", "toolName") ?? ""
+    let title = val_opt_str(root, "title", "") ?? ""
+    let target_path = val_opt_str(root, "target_path", "targetPath")
+        ?? (val_opt_str(root, "path", "") ?? "")
+    let affected_count = val_opt_u64(root, "affected_count", "affectedCount")
+        ?? (val_opt_u64(root, "delete_count", "deleteCount") ?? 0)
+
+    if root.get_view("toolCall") is .Some(tc) {
+        if title.is_empty() {
+            title = val_opt_str(tc, "title", "name") ?? ""
+        }
+        if tool_name.is_empty() {
+            tool_name = val_opt_str(tc, "tool_name", "toolName")
+                ?? (val_opt_str(tc, "name", "") ?? "")
+        }
+        if tc.get_view("rawInput") is .Some(raw_in) {
+            if tool_name.is_empty() {
+                tool_name = val_opt_str(raw_in, "tool_name", "toolName")
+                    ?? (val_opt_str(raw_in, "name", "") ?? "")
+            }
+            if target_path.is_empty() {
+                target_path = val_opt_str(raw_in, "target_path", "targetPath")
+                    ?? (val_opt_str(raw_in, "path", "output_path") ?? "")
+            }
+            if affected_count == 0 {
+                affected_count = val_opt_u64(raw_in, "affected_count", "affectedCount")
+                    ?? (val_opt_u64(raw_in, "delete_count", "deleteCount") ?? 0)
+            }
+        }
+        if tool_name.is_empty() {
+            tool_name = val_opt_str(tc, "kind", "") ?? ""
+        }
+        if target_path.is_empty() {
+            if tc.get_view("locations") is .Some(locs) {
+                if locs.is_array() && locs.len() > 0 {
+                    if locs.at_view(0) is .Some(loc0) {
+                        target_path = val_opt_str(loc0, "path", "uri") ?? ""
+                    }
+                }
+            }
+        }
+    }
+
+    if tool_name.is_empty() {
+        tool_name = if !title.is_empty() { title.clone() } else { "unknown_tool" }
+    }
+    if title.is_empty() {
+        title = tool_name.clone()
+    }
+
+    let computed_risk = policy.classify_tool(tool_name, target_path, affected_count)
+    let risk = if val_opt_str(root, "risk", "") is .Some(raw_risk) {
+        if parse_reported_risk(raw_risk) is .Some(reported) {
+            higher_risk(computed_risk, reported)
+        } else {
+            computed_risk
+        }
+    } else {
+        computed_risk
+    }
+
+    .Some(PermissionRequest {
+        request_id,
+        session_id,
+        tool_name,
+        title,
+        risk,
+        affected_count,
+        target_path,
+    })
+}
+
+priv fn ensure_assistant_message(mut c: AcpClient) -> u64 {
+    if !c.messages.is_empty() {
+        let last_idx = c.messages.len() - 1
+        if c.messages[last_idx].role == "assistant" {
+            return last_idx
+        }
+    }
+    c.messages.push(AcpChatMessage {
+        role: "assistant",
+        text: "",
+    })
+    c.messages.len() - 1
+}
+
+priv fn apply_session_update(mut c: AcpClient, upd: SessionUpdate) {
+    match upd {
+        .AgentMessageChunk { text } => {
+            let idx = ensure_assistant_message(mut c)
+            c.messages[idx].text.push(text)
+        }
+        .AgentThoughtChunk { .. } => {}
+        .ToolCallStarted { call_id, title, .. } => {
+            let idx = ensure_assistant_message(mut c)
+            let label = if !title.is_empty() { title.clone() } else { call_id.clone() }
+            if !label.is_empty() && !c.messages[idx].tool_calls.contains(label) {
+                c.messages[idx].tool_calls.push(move label)
+            }
+        }
+        .ToolCallCompleted { call_id, .. } => {
+            let idx = ensure_assistant_message(mut c)
+            if c.messages[idx].tool_calls.is_empty() && !call_id.is_empty() {
+                c.messages[idx].tool_calls.push(call_id.clone())
+            }
+        }
+        .PlanUpdated { .. } => {}
+        .VisualDiffReady { object_ids, .. } => {
+            let idx = ensure_assistant_message(mut c)
+            for oid in object_ids {
+                if !oid.is_empty() && !c.messages[idx].referenced_ids.contains(oid) {
+                    c.messages[idx].referenced_ids.push(oid.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_response_message(mut c: AcpClient, resp: jsonrpc.Response) {
+    match resp.outcome {
+        .Error { .. } => {
+            c.pending_permission = .None
+            if c.phase == .Initializing {
+                c.phase = .Disconnected
+            } else if c.phase == .Prompting || c.phase == .AwaitingPermission {
+                c.phase = .Ready
+            }
+        }
+        .Result { raw } => {
+            let parsed = try std.json.Value.parse(raw)
+            if parsed is .Ok(val) {
+                if val_opt_str(val, "session_id", "sessionId") is .Some(sid) {
+                    if !sid.is_empty() {
+                        c.session_id = sid
+                        c.phase = .Ready
+                        return
+                    }
+                }
+            }
+            if c.phase == .Initializing || c.phase == .Prompting {
+                c.phase = .Ready
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AcpClient public state machine API
+// ---------------------------------------------------------------------------
+
+/// Create a disconnected ACP client bound to `agent_command` and `policy`.
+pub fn AcpClient.new(agent_command: str, policy: SafetyPolicy) -> AcpClient {
+    AcpClient {
+        phase: .Disconnected,
+        session_id: "",
+        agent_command: agent_command.clone(),
+        policy: policy.clone(),
+        messages: [],
+        pending_permission: .None,
+        next_rpc_id: 1,
+    }
+}
+
+/// Build a JSON-RPC 2.0 `initialize` request frame and transition to `Initializing`.
+pub fn AcpClient.build_initialize_rpc(mut c: AcpClient) -> str {
+    let id = c.next_rpc_id
+    c.next_rpc_id += 1
+    c.phase = .Initializing
+    let params = InitializeParams {}
+    encode_rpc_request(id, "initialize", params)
+}
+
+/// Build a JSON-RPC 2.0 `session/new` request automatically wiring the `cbrx` MCP stdio server.
+pub fn AcpClient.build_session_new_rpc(
+    mut c: AcpClient,
+    cwd: str,
+    cbrx_exe_path: str,
+    room_path: str,
+) -> str {
+    let id = c.next_rpc_id
+    c.next_rpc_id += 1
+    if c.phase == .Disconnected {
+        c.phase = .Initializing
+    }
+    let mcp_args: Vec<str> = if room_path.trim().is_empty() {
+        ["mcp", "--stdio"]
+    } else {
+        ["mcp", "--stdio", "--room", room_path.clone()]
+    }
+    let server = McpServerConfig {
+        name: "cbrx",
+        command: cbrx_exe_path.clone(),
+        args: mcp_args,
+        env: [],
+    }
+    let params = SessionNewParams {
+        cwd: cwd.clone(),
+        mcp_servers: [server],
+    }
+    encode_rpc_request(id, "session/new", params)
+}
+
+/// Build a JSON-RPC 2.0 `session/prompt` request, record the user prompt, and enter `Prompting`.
+pub fn AcpClient.build_prompt_rpc(mut c: AcpClient, text: str) -> str {
+    let id = c.next_rpc_id
+    c.next_rpc_id += 1
+    c.phase = .Prompting
+    c.messages.push(AcpChatMessage {
+        role: "user",
+        text: text.clone(),
+    })
+    let params = SessionPromptParams {
+        session_id: c.session_id.clone(),
+        prompt: [PromptBlock {
+            kind: "text",
+            text: text.clone(),
+        }],
+    }
+    encode_rpc_request(id, "session/prompt", params)
+}
+
+/// Process a single inbound JSON-RPC 2.0 NDJSON line from the ACP agent.
+pub fn AcpClient.handle_inbound_line(mut c: AcpClient, json_line: str) -> Option<SessionUpdate> {
+    let trimmed = json_line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let msg_res = try jsonrpc.parse_message(trimmed)
+    if msg_res is .Err(_) {
+        return .None
+    }
+    let .Ok(msg) = msg_res else { return .None }
+
+    match move msg {
+        .Response { response } => {
+            handle_response_message(mut c, response)
+            .None
+        }
+        .Notification { notification } => {
+            if notification.method == "session/update" || notification.method == "acp/session/update" {
+                if notification.params is .Some(raw_params) {
+                    if parse_session_update_params(raw_params) is .Some(upd) {
+                        apply_session_update(mut c, upd)
+                        return .Some(upd)
+                    }
+                }
+            }
+            .None
+        }
+        .Request { request } => {
+            if request.method == "session/request_permission"
+                || request.method == "acp/request_permission"
+            {
+                let raw_params = request.params ?? "{}"
+                if parse_permission_request(c.policy, c.session_id, request.id, raw_params) is .Some(req) {
+                    c.pending_permission = .Some(req)
+                    c.phase = .AwaitingPermission
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Resolve the active `pending_permission`, enforcing hard-deny on `ProtectedGamePath`, and return the JSON-RPC reply frame.
+pub fn AcpClient.resolve_permission(
+    mut c: AcpClient,
+    decision: PermissionDecision,
+) -> Option<str> {
+    let pending = std.mem.replace(mut c.pending_permission, .None)
+    let .Some(req) = pending else {
+        return .None
+    }
+
+    let hard_denied = c.policy.is_hard_denied(req.risk)
+    let effective: PermissionDecision = if hard_denied { .RejectAlways } else { decision }
+
+    let (outcome_kind, option_id, allowed, reason) = match effective {
+        .AllowOnce => ("selected", "allow_once", true, "")
+        .AllowAlways => ("selected", "allow_always", true, "")
+        .RejectOnce => ("selected", "reject_once", false, "User rejected tool action")
+        .RejectAlways => {
+            if hard_denied {
+                ("cancelled", "reject_always", false, "Hard-denied write to protected game path: ${req.target_path}")
+            } else {
+                ("selected", "reject_always", false, "User rejected tool action permanently")
+            }
+        }
+    }
+
+    c.phase = .Prompting
+
+    let payload = PermissionReplyResult {
+        outcome: PermissionOutcomePayload {
+            outcome: outcome_kind,
+            option_id,
+        },
+        decision: effective,
+        allowed,
+        hard_denied,
+        reason,
+    }
+    let rpc_id = string_to_rpc_id(req.request_id)
+    let resp = jsonrpc.Response.ok(move rpc_id, payload)
+    let encoded = try jsonrpc.encode_response(resp)
+    if encoded is .Ok(frame) {
+        return .Some(frame)
+    }
+    .None
+}

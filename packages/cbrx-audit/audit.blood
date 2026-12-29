@@ -1,0 +1,1346 @@
+namespace cbrx.audit
+
+/// Severity tier of an audit finding (`Error` blocks CB2 readiness).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Severity {
+    Error
+    Warning
+    Aesthetic
+}
+
+/// Functional category of an audit finding.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Category {
+    Geometry
+    Cb2Cell
+    Doorways
+    Waypoints
+    Lighting
+    Aesthetics
+    Materials
+    Export
+}
+
+/// Camera pose framing an audit issue for automated viewport inspection or AI review.
+@derive(Copy, Show, std.Json)
+pub struct InspectCamera {
+    pub pos: cbrx.math.Vec3
+    pub target: cbrx.math.Vec3
+}
+
+/// Single deterministic audit finding with world focus point, inspect camera, and actionable AI fix hint.
+@derive(Show, std.Json)
+pub struct AuditIssue {
+    pub code: str
+    pub severity: Severity
+    pub category: Category
+    pub message: str
+    pub object_ids: Vec<str>
+    pub world_pos: cbrx.math.Vec3
+    pub inspect_camera: InspectCamera
+    pub suggested_fix: str
+}
+
+/// Complete structural, CB2 gameplay, lighting, and horror-aesthetics audit report.
+@derive(Show, std.Json)
+pub struct AuditReport {
+    pub ready_for_cb2: bool
+    pub error_count: u64
+    pub warning_count: u64
+    pub aesthetic_count: u64
+    pub beauty_score: u64
+    pub geometry_score: u64
+    pub lighting_score: u64
+    pub detail_score: u64
+    pub bounds: cbrx.math.Aabb
+    pub lighting: cbrx.spatial.LightingStats
+    pub issues: Vec<AuditIssue>
+    pub summary: str
+}
+
+priv const CELL_TOLERANCE: f64 = 0.5
+priv const FLOOR_Y_TOLERANCE: f64 = 8.0
+priv const CENTER_WAYPOINT_MAX_DIST: f64 = 256.0
+priv const DARK_RATIO_LIMIT: f64 = 0.35
+priv const BRIGHT_RATIO_LIMIT: f64 = 0.25
+priv const MIN_CONTRAST_RATIO: f64 = 1.35
+priv const MIN_UV_SCALE: f64 = 0.25
+priv const MAX_UV_SCALE: f64 = 4.0
+priv const MAX_UV_ASPECT_RATIO: f64 = 2.5
+priv const PALETTE_WALL_RATIO_LIMIT: f64 = 0.35
+priv const PALETTE_ALL_RATIO_LIMIT: f64 = 0.45
+
+priv struct MaterialPaletteStats {
+    distinct_textures: u64
+    total_wall_area: f64
+    total_vis_area: f64
+    lcz_wall_area: f64
+    lcz_all_area: f64
+    hcz_wall_area: f64
+    hcz_all_area: f64
+    ez_wall_area: f64
+    ez_all_area: f64
+    lcz_ids: Vec<str>
+    hcz_ids: Vec<str>
+    ez_ids: Vec<str>
+}
+
+@derive(Copy)
+priv struct RichnessStats {
+    detail_brush_count: u64
+    prop_count: u64
+    valid_sound_count: u64
+    unknown_sound_count: u64
+    stretched_uv_brushes: u64
+}
+
+priv fn is_non_visual_role(role: str) -> bool {
+    role == "remove_face" || role == "invisible_collision" || role == "block_light"
+}
+
+priv fn pct_u64(ratio: f64) -> u64 {
+    let p = std.f64.round(ratio * 100.0).to_i64()
+    std.num.clamp(p, 0i64, 100i64).to_u64()
+}
+
+priv fn clamp_score(score: i64) -> u64 {
+    std.num.clamp(score, 0i64, 100i64).to_u64()
+}
+
+priv fn fmt_f2(val: f64) -> str {
+    let neg = val < 0.0
+    let scaled = std.f64.round(std.f64.abs(val) * 100.0).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if frac < 10 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+priv fn default_room_focus(bounds: cbrx.math.Aabb) -> cbrx.math.Vec3 {
+    if bounds.is_empty() {
+        return cbrx.math.Vec3.new(0.0, 128.0, 0.0)
+    }
+    let c = bounds.center()
+    let y = std.f64.clamp(c.y, 96.0, 224.0)
+    cbrx.math.Vec3.new(c.x, y, c.z)
+}
+
+priv fn overview_camera(bounds: cbrx.math.Aabb) -> InspectCamera {
+    let target = default_room_focus(bounds)
+    if bounds.is_empty() {
+        return InspectCamera {
+            pos: cbrx.math.Vec3.new(320.0, 280.0, -420.0),
+            target,
+        }
+    }
+    let size = bounds.size()
+    let dx = std.f64.clamp(size.x * 0.25, 160.0, 384.0)
+    let dy = std.f64.clamp(size.y * 0.35, 96.0, 220.0)
+    let dz = std.f64.clamp(size.z * 0.3, 180.0, 440.0)
+    InspectCamera {
+        pos: cbrx.math.Vec3.new(target.x + dx, target.y + dy, target.z - dz),
+        target,
+    }
+}
+
+priv fn point_camera(target: cbrx.math.Vec3, bounds: cbrx.math.Aabb) -> InspectCamera {
+    let room_c = default_room_focus(bounds)
+    let to_center = cbrx.math.Vec3.new(room_c.x - target.x, 0.0, room_c.z - target.z)
+    let horiz = to_center.len()
+    let offset = if horiz > 32.0 {
+        to_center.scale(280.0 / horiz).add(cbrx.math.Vec3.new(0.0, 96.0, 0.0))
+    } else {
+        cbrx.math.Vec3.new(220.0, 128.0, -240.0)
+    }
+    InspectCamera {
+        pos: target.add(offset),
+        target,
+    }
+}
+
+priv fn doorway_camera(side: cbrx.schema.Side) -> InspectCamera {
+    let target = side.exit_center().add(cbrx.math.Vec3.new(0.0, 140.0, 0.0))
+    let pos = target
+        .add(side.inward_normal().scale(320.0))
+        .add(cbrx.math.Vec3.new(0.0, 40.0, 0.0))
+    InspectCamera { pos, target }
+}
+
+priv fn is_valid_section_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 95u8 || b == 45u8 || b == 46u8
+        if !is_lower && !is_upper && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
+priv fn basename_lower(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1
+        }
+    }
+    if start >= n {
+        return std.text.lower(path.trim())
+    }
+    let tail: view str = path[start..n]
+    std.text.lower(tail.trim())
+}
+
+priv fn is_lcz_texture(tex: str) -> bool {
+    tex.contains("whitewall") || tex.contains("lcz") || tex.contains("cleanwall")
+}
+
+priv fn is_hcz_texture(tex: str) -> bool {
+    tex.contains("metal3")
+        || tex.contains("metalfloor")
+        || tex.contains("metal_darker")
+        || tex.contains("metalwall")
+        || tex.contains("hcz")
+        || tex.contains("heavywall")
+        || tex.contains("rust")
+}
+
+priv fn is_ez_texture(tex: str) -> bool {
+    tex.contains("officewall")
+        || tex.contains("tilefloor")
+        || tex.contains("carpet")
+        || tex.contains("ez_")
+        || tex.contains("entrancewall")
+}
+
+priv fn push_unique_id(mut ids: Vec<str>, id: str) {
+    for existing in ids {
+        if existing == id {
+            return
+        }
+    }
+    ids.push(id.clone())
+}
+
+priv fn polygon_area(verts: Vec<cbrx.math.Vec3>, normal: cbrx.math.Vec3) -> f64 {
+    let n = verts.len()
+    if n < 3 {
+        return 0.0
+    }
+    let v0 = verts[0]
+    let area2: f64 = 0.0
+    for k in 1u64..(n - 1) {
+        let e1 = verts[k].sub(v0)
+        let e2 = verts[k + 1].sub(v0)
+        area2 += e1.cross(e2).dot(normal)
+    }
+    std.f64.abs(0.5 * area2)
+}
+
+priv fn has_tag(tags: Vec<str>, needle: str) -> bool {
+    for t in tags {
+        if t == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_detail_brush(brush: cbrx.schema.Brush, doc_has_shell_tags: bool, room_bounds: cbrx.math.Aabb) -> bool {
+    if doc_has_shell_tags {
+        return !has_tag(brush.tags, "shell")
+    }
+    if brush.group != "architecture" {
+        return true
+    }
+    if has_tag(brush.tags, "trim")
+        || has_tag(brush.tags, "pipe")
+        || has_tag(brush.tags, "detail")
+        || has_tag(brush.tags, "pillar")
+        || has_tag(brush.tags, "beam")
+        || has_tag(brush.tags, "prop")
+    {
+        return true
+    }
+    let ba = cbrx.csg.brush_aabb(brush)
+    if ba.is_empty() || room_bounds.is_empty() {
+        return false
+    }
+    let bsz = ba.size()
+    let rsz = room_bounds.size()
+    bsz.x < rsz.x * 0.5 && bsz.z < rsz.z * 0.5
+}
+
+priv fn zone_label(z: cbrx.schema.Zone) -> str {
+    match z {
+        .Lcz => "LCZ"
+        .Hcz => "HCZ"
+        .Ez => "EZ"
+        .Other => "Other"
+    }
+}
+
+priv fn collect_material_palette(doc: cbrx.schema.RoomDocument) -> MaterialPaletteStats {
+    let textures: Set<str> = Set.new()
+    let total_wall_area: f64 = 0.0
+    let total_vis_area: f64 = 0.0
+    let lcz_wall_area: f64 = 0.0
+    let lcz_all_area: f64 = 0.0
+    let hcz_wall_area: f64 = 0.0
+    let hcz_all_area: f64 = 0.0
+    let ez_wall_area: f64 = 0.0
+    let ez_all_area: f64 = 0.0
+    let lcz_ids: Vec<str> = []
+    let hcz_ids: Vec<str> = []
+    let ez_ids: Vec<str> = []
+
+    for b in doc.brushes {
+        if !b.visible {
+            continue
+        }
+        let polys = cbrx.csg.build_brush_polygons(b)
+        for poly in polys {
+            let face = b.faces[poly.face_index]
+            if is_non_visual_role(face.material.tool_role) {
+                continue
+            }
+            let area = polygon_area(poly.vertices, poly.normal)
+            if area <= 0.001 {
+                continue
+            }
+            let tex = basename_lower(face.material.texture)
+            if !tex.is_empty() {
+                let _ = textures.insert(tex.clone())
+            }
+            let is_wall = std.f64.abs(poly.normal.y) < 0.7
+            total_vis_area += area
+            if is_wall {
+                total_wall_area += area
+            }
+            if is_lcz_texture(tex) {
+                lcz_all_area += area
+                if is_wall {
+                    lcz_wall_area += area
+                }
+                push_unique_id(mut lcz_ids, b.id)
+            }
+            if is_hcz_texture(tex) {
+                hcz_all_area += area
+                if is_wall {
+                    hcz_wall_area += area
+                }
+                push_unique_id(mut hcz_ids, b.id)
+            }
+            if is_ez_texture(tex) {
+                ez_all_area += area
+                if is_wall {
+                    ez_wall_area += area
+                }
+                push_unique_id(mut ez_ids, b.id)
+            }
+        }
+    }
+
+    for s in doc.raw_surfaces {
+        let tex = basename_lower(s.texture)
+        if !tex.is_empty() {
+            let _ = textures.insert(tex.clone())
+        }
+        let vlen = s.vertices.len()
+        let tri_count = s.indices.len() / 3
+        for t in 0u64..tri_count {
+            let i0 = s.indices[t * 3].to_u64()
+            let i1 = s.indices[t * 3 + 1].to_u64()
+            let i2 = s.indices[t * 3 + 2].to_u64()
+            if i0 >= vlen || i1 >= vlen || i2 >= vlen {
+                continue
+            }
+            let v0 = s.vertices[i0].pos
+            let v1 = s.vertices[i1].pos
+            let v2 = s.vertices[i2].pos
+            let cross = v1.sub(v0).cross(v2.sub(v0))
+            let clen = cross.len()
+            if clen <= 0.0001 {
+                continue
+            }
+            let area = 0.5 * clen
+            let ny = cross.y / clen
+            let is_wall = std.f64.abs(ny) < 0.7
+            total_vis_area += area
+            if is_wall {
+                total_wall_area += area
+            }
+            if is_lcz_texture(tex) {
+                lcz_all_area += area
+                if is_wall {
+                    lcz_wall_area += area
+                }
+                push_unique_id(mut lcz_ids, s.id)
+            }
+            if is_hcz_texture(tex) {
+                hcz_all_area += area
+                if is_wall {
+                    hcz_wall_area += area
+                }
+                push_unique_id(mut hcz_ids, s.id)
+            }
+            if is_ez_texture(tex) {
+                ez_all_area += area
+                if is_wall {
+                    ez_wall_area += area
+                }
+                push_unique_id(mut ez_ids, s.id)
+            }
+        }
+    }
+
+    MaterialPaletteStats {
+        distinct_textures: textures.len(),
+        total_wall_area,
+        total_vis_area,
+        lcz_wall_area,
+        lcz_all_area,
+        hcz_wall_area,
+        hcz_all_area,
+        ez_wall_area,
+        ez_all_area,
+        lcz_ids,
+        hcz_ids,
+        ez_ids,
+    }
+}
+
+priv fn check_geometry(
+    doc: cbrx.schema.RoomDocument,
+    bounds: cbrx.math.Aabb,
+    mut issues: Vec<AuditIssue>,
+) -> (u64, u64, u64) {
+    let invalid_count: u64 = 0
+    for b in doc.brushes {
+        if !cbrx.csg.is_brush_valid(b) {
+            invalid_count += 1
+            let ba = cbrx.csg.brush_aabb(b)
+            let pt = if ba.is_empty() { default_room_focus(bounds) } else { ba.center() }
+            let reason = if b.faces.len() < 4 {
+                "has only ${b.faces.len()} faces (minimum 4 required)"
+            } else {
+                "has degenerate or zero-volume half-space geometry"
+            }
+            issues.push(AuditIssue {
+                code: "INVALID_BRUSH",
+                severity: .Error,
+                category: .Geometry,
+                message: "Brush '${b.id}' ${reason}.",
+                object_ids: [b.id.clone()],
+                world_pos: pt,
+                inspect_camera: point_camera(pt, bounds),
+                suggested_fix: "Run DeleteObject('${b.id}') or recreate '${b.id}' as a closed convex solid via AddBox/AddWedge/AddCylinder.",
+            })
+        }
+    }
+
+    let zfight_count: u64 = 0
+    let overlap_count: u64 = 0
+    let overlaps = cbrx.spatial.detect_brush_overlaps(doc)
+    for ov in overlaps {
+        let pt = if ov.overlap_bounds.is_empty() {
+            default_room_focus(bounds)
+        } else {
+            ov.overlap_bounds.center()
+        }
+        if ov.is_coplanar {
+            zfight_count += 1
+            issues.push(AuditIssue {
+                code: "Z_FIGHTING",
+                severity: .Error,
+                category: .Geometry,
+                message: "Coplanar visible faces overlap between brushes '${ov.a_id}' and '${ov.b_id}', causing z-fighting flicker.",
+                object_ids: [ov.a_id.clone(), ov.b_id.clone()],
+                world_pos: pt,
+                inspect_camera: point_camera(pt, bounds),
+                suggested_fix: "Clip or offset '${ov.b_id}' by >= 1 unit with ClipBrush/TranslateObject, or mark hidden abutting faces with tool_role='remove_face'.",
+            })
+        } else {
+            overlap_count += 1
+            issues.push(AuditIssue {
+                code: "BRUSH_OVERLAP",
+                severity: .Warning,
+                category: .Geometry,
+                message: "Brushes '${ov.a_id}' and '${ov.b_id}' overlap volumetrically.",
+                object_ids: [ov.a_id.clone(), ov.b_id.clone()],
+                world_pos: pt,
+                inspect_camera: point_camera(pt, bounds),
+                suggested_fix: "Carve or split '${ov.b_id}' cleanly against '${ov.a_id}' with CarveOpening/ClipBrush, or reposition with TranslateObject.",
+            })
+        }
+    }
+
+    (invalid_count, zfight_count, overlap_count)
+}
+
+priv fn check_cb2_cell_and_compat(
+    doc: cbrx.schema.RoomDocument,
+    idx: cbrx.spatial.SpatialIndex,
+    is_empty: bool,
+    mut issues: Vec<AuditIssue>,
+) -> (bool, bool, bool, u64, u64) {
+    let bounds = idx.bounds
+    let has_cell_overflow = false
+    let has_bad_section = false
+    let has_floor_misaligned = false
+
+    // 1. Canonical [-1024..+1024] X/Z cell boundary check.
+    if !is_empty && !bounds.fits_cb2_cell(CELL_TOLERANCE) {
+        has_cell_overflow = true
+        let overflow_ids: Vec<str> = []
+        let worst_pt = bounds.center()
+        let worst_excess: f64 = 0.0
+        for bb in idx.brush_bounds {
+            if !bb.bounds.fits_cb2_cell(CELL_TOLERANCE) {
+                overflow_ids.push(bb.id.clone())
+                let ex_x = std.f64.max(
+                    std.f64.max(0.0, bb.bounds.max.x - cbrx.math.CELL_HALF),
+                    std.f64.max(0.0, -cbrx.math.CELL_HALF - bb.bounds.min.x),
+                )
+                let ex_z = std.f64.max(
+                    std.f64.max(0.0, bb.bounds.max.z - cbrx.math.CELL_HALF),
+                    std.f64.max(0.0, -cbrx.math.CELL_HALF - bb.bounds.min.z),
+                )
+                let ex = std.f64.max(ex_x, ex_z)
+                if ex > worst_excess {
+                    worst_excess = ex
+                    worst_pt = bb.bounds.center()
+                }
+            }
+        }
+        let sev = if !doc.meta.disable_overlap_check {
+            Severity.Error
+        } else {
+            Severity.Warning
+        }
+        let min_x = std.f64.round(bounds.min.x).to_i64()
+        let max_x = std.f64.round(bounds.max.x).to_i64()
+        let min_z = std.f64.round(bounds.min.z).to_i64()
+        let max_z = std.f64.round(bounds.max.z).to_i64()
+        issues.push(AuditIssue {
+            code: "CELL_OVERFLOW",
+            severity: sev,
+            category: .Cb2Cell,
+            message: "Room geometry bounds X=[${min_x}..${max_x}], Z=[${min_z}..${max_z}] exceed canonical CB2 cell [-1024..+1024].",
+            object_ids: overflow_ids,
+            world_pos: worst_pt,
+            inspect_camera: point_camera(worst_pt, bounds),
+            suggested_fix: "Move or clip overflowing brushes inside [-1024, +1024] X/Z via TranslateObject/ClipBrush, or enable meta.disable_overlap_check via SetRoomMeta for unique multi-cell rooms.",
+        })
+    }
+
+    // 2. rooms.ini [section_name] validation.
+    if !is_valid_section_name(doc.meta.section_name) {
+        has_bad_section = true
+        let focus = default_room_focus(bounds)
+        issues.push(AuditIssue {
+            code: "BAD_SECTION_NAME",
+            severity: .Error,
+            category: .Cb2Cell,
+            message: "Invalid rooms.ini section_name '${doc.meta.section_name}'; must be 1..64 chars using [A-Za-z0-9_.-] without spaces or brackets.",
+            object_ids: [],
+            world_pos: focus,
+            inspect_camera: overview_camera(bounds),
+            suggested_fix: "Run SetRoomMeta with a clean rooms.ini section_name such as 'custom_lcz_hall' (lowercase letters, digits, underscores).",
+        })
+    }
+
+    // 3. Floor contact check near CB2 seam height Y = 0.0.
+    if !is_empty {
+        let exits = doc.meta.shape.exit_sides()
+        if !exits.is_empty() {
+            let bad_side_name = ""
+            let bad_pos = cbrx.math.Vec3.zero()
+            let found_y: Option<f64> = .None
+            for side in exits {
+                let probe_xy = side.exit_center().add(side.inward_normal().scale(64.0))
+                let probe = cbrx.math.Vec3.new(probe_xy.x, 160.0, probe_xy.z)
+                match cbrx.spatial.floor_height_below(idx, probe, 320.0) {
+                    .Some(fy) => {
+                        if std.f64.abs(fy) > FLOOR_Y_TOLERANCE {
+                            has_floor_misaligned = true
+                            bad_side_name = side.name()
+                            bad_pos = cbrx.math.Vec3.new(probe_xy.x, fy, probe_xy.z)
+                            found_y = .Some(fy)
+                            break
+                        }
+                    }
+                    .None => {
+                        has_floor_misaligned = true
+                        bad_side_name = side.name()
+                        bad_pos = cbrx.math.Vec3.new(probe_xy.x, 0.0, probe_xy.z)
+                        found_y = .None
+                        break
+                    }
+                }
+            }
+            if has_floor_misaligned {
+                let detail = if found_y is .Some(fy) {
+                    "floor height near ${bad_side_name} threshold is Y=${fmt_f2(fy)} (expected 0.0)"
+                } else {
+                    "no solid floor detected near ${bad_side_name} doorway threshold at Y=0.0"
+                }
+                issues.push(AuditIssue {
+                    code: "FLOOR_MISALIGNED",
+                    severity: .Warning,
+                    category: .Cb2Cell,
+                    message: "CB2 seam floor misalignment: ${detail}.",
+                    object_ids: [],
+                    world_pos: bad_pos,
+                    inspect_camera: point_camera(bad_pos, bounds),
+                    suggested_fix: "Align the walkable floor top surface to Y = 0.0 at doorway thresholds via TranslateObject or AddBox so neighboring CB2 rooms join seamlessly.",
+                })
+            }
+        } else {
+            let c = bounds.center()
+            let offsets: Vec<cbrx.math.Vec2> = [
+                cbrx.math.Vec2.new(0.0, 0.0),
+                cbrx.math.Vec2.new(128.0, 0.0),
+                cbrx.math.Vec2.new(-128.0, 0.0),
+                cbrx.math.Vec2.new(0.0, 128.0),
+                cbrx.math.Vec2.new(0.0, -128.0),
+            ]
+            let found_aligned = false
+            let nearest_y: Option<f64> = .None
+            for off in offsets {
+                let probe = cbrx.math.Vec3.new(c.x + off.x, 160.0, c.z + off.y)
+                if cbrx.spatial.floor_height_below(idx, probe, 320.0) is .Some(fy) {
+                    if std.f64.abs(fy) <= FLOOR_Y_TOLERANCE {
+                        found_aligned = true
+                        break
+                    }
+                    if nearest_y.is_none() {
+                        nearest_y = .Some(fy)
+                    }
+                }
+            }
+            if !found_aligned {
+                has_floor_misaligned = true
+                let pt = cbrx.math.Vec3.new(c.x, nearest_y ?? 0.0, c.z)
+                let detail = if nearest_y is .Some(fy) {
+                    "sampled floor sits at Y=${fmt_f2(fy)} instead of canonical Y=0.0"
+                } else {
+                    "no solid walkable floor found near Y=0.0"
+                }
+                issues.push(AuditIssue {
+                    code: "FLOOR_MISALIGNED",
+                    severity: .Warning,
+                    category: .Cb2Cell,
+                    message: "CB2 seam floor misalignment: ${detail}.",
+                    object_ids: [],
+                    world_pos: pt,
+                    inspect_camera: point_camera(pt, bounds),
+                    suggested_fix: "Align the main walkable floor top surface to Y = 0.0 via TranslateObject or AddBox.",
+                })
+            }
+        }
+    }
+
+    // 4. ItemSpawn companion AngelScript export reminder & SoundEmitter ID check against CB2 0..11 table.
+    let item_spawn_ids: Vec<str> = []
+    let first_item_pos = default_room_focus(bounds)
+    let valid_sound_count: u64 = 0
+    let unknown_sound_count: u64 = 0
+
+    for ent in doc.entities {
+        match ent.kind {
+            .ItemSpawn(_) => {
+                if item_spawn_ids.is_empty() {
+                    first_item_pos = ent.pos
+                }
+                item_spawn_ids.push(ent.id.clone())
+            }
+            .SoundEmitter(se) => {
+                if cbrx.kb.lookup_ambience(se.sound_id).is_some() {
+                    valid_sound_count += 1
+                } else {
+                    unknown_sound_count += 1
+                    issues.push(AuditIssue {
+                        code: "UNKNOWN_SOUND_ID",
+                        severity: .Warning,
+                        category: .Cb2Cell,
+                        message: "SoundEmitter '${ent.id}' uses sound_id=${se.sound_id}, outside CB2's [room ambience] table (0..11).",
+                        object_ids: [ent.id.clone()],
+                        world_pos: ent.pos,
+                        inspect_camera: point_camera(ent.pos, bounds),
+                        suggested_fix: "Set sound_id on '${ent.id}' to a valid CB2 ambience index 0..11 (e.g. 0=rumble, 1=lowdrone, 3=ventilation, 9=servers1; see docs://cb2/entities-and-doors).",
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !item_spawn_ids.is_empty() {
+        let count = item_spawn_ids.len()
+        issues.push(AuditIssue {
+            code: "COMPANION_AS_NEEDED",
+            severity: .Warning,
+            category: .Export,
+            message: "Room defines ${count} ItemSpawn entity(s); CB2 .rmesh never stores items, so export a companion AngelScript (.as) module.",
+            object_ids: item_spawn_ids,
+            world_pos: first_item_pos,
+            inspect_camera: point_camera(first_item_pos, bounds),
+            suggested_fix: "Export the companion AngelScript (.as) spawner (world.CreateItem after WorldLoaded_c + 2500ms CreateTimerEx) and hook it in breach.as (see docs://cb2/delivery-and-scripting).",
+        })
+    }
+
+    (has_cell_overflow, has_bad_section, has_floor_misaligned, valid_sound_count, unknown_sound_count)
+}
+
+priv fn check_doorways_and_waypoints(
+    doc: cbrx.schema.RoomDocument,
+    idx: cbrx.spatial.SpatialIndex,
+    mut issues: Vec<AuditIssue>,
+) -> (u64, u64, bool, bool) {
+    let bounds = idx.bounds
+    let blocked_doors: u64 = 0
+    let missing_exit_wps: u64 = 0
+
+    let checks = cbrx.spatial.check_doorway_sockets(doc, idx)
+    for dc in checks {
+        let sname = dc.side.name()
+        let door_cam = doorway_camera(dc.side)
+        if !dc.open_clearance {
+            blocked_doors += 1
+            let blocker_ids: Vec<str> = if !dc.blocked_by.is_empty() {
+                [dc.blocked_by.clone()]
+            } else {
+                []
+            }
+            let fix = if !dc.blocked_by.is_empty() {
+                "CarveOpening on '${dc.blocked_by}' for the 192x320 ${sname} doorway at +-1024, or remove/move '${dc.blocked_by}' via DeleteObject/TranslateObject."
+            } else {
+                "Clear all solid collision geometry inside the 192x320 ${sname} doorway vestibule at +-1024."
+            }
+            issues.push(AuditIssue {
+                code: "DOORWAY_BLOCKED",
+                severity: .Error,
+                category: .Doorways,
+                message: "Canonical 192x320 ${sname} doorway is obstructed by solid geometry '${dc.blocked_by}'.",
+                object_ids: blocker_ids,
+                world_pos: door_cam.target,
+                inspect_camera: door_cam,
+                suggested_fix: fix,
+            })
+        }
+        if !dc.has_exit_waypoint {
+            missing_exit_wps += 1
+            let wp_pos = dc.side.waypoint_pos()
+            let wx = std.f64.round(wp_pos.x).to_i64()
+            let wy = std.f64.round(wp_pos.y).to_i64()
+            let wz = std.f64.round(wp_pos.z).to_i64()
+            issues.push(AuditIssue {
+                code: "MISSING_EXIT_WAYPOINT",
+                severity: .Error,
+                category: .Waypoints,
+                message: "No navigation Waypoint within 256 units of the ${sname} exit (${wx}, ${wy}, ${wz}).",
+                object_ids: [],
+                world_pos: wp_pos,
+                inspect_camera: point_camera(wp_pos, bounds),
+                suggested_fix: "Run AddEntity { name: 'waypoint_${sname}', group: 'navigation', pos: (${wx}, ${wy}, ${wz}), kind: Waypoint }.",
+            })
+        }
+    }
+
+    let wp_ids: Vec<str> = []
+    let has_center_wp = false
+    let center_target = cbrx.math.Vec3.new(0.0, cbrx.math.WAYPOINT_Y, 0.0)
+    for ent in doc.entities {
+        if ent.kind is .Waypoint {
+            wp_ids.push(ent.id.clone())
+            if ent.pos.dist(center_target) <= CENTER_WAYPOINT_MAX_DIST {
+                has_center_wp = true
+            }
+        }
+    }
+
+    let disconnected = false
+    if !cbrx.spatial.check_waypoint_connectivity(doc, idx) {
+        disconnected = true
+        let msg = if wp_ids.is_empty() {
+            "Room has zero navigation Waypoint entities; SCP and MTF pathfinding cannot traverse it."
+        } else {
+            "Room Waypoint graph (${wp_ids.len()} nodes) is disconnected; line-of-sight is blocked between navigation nodes."
+        }
+        let fix = if wp_ids.is_empty() {
+            "Add a center Waypoint at (0, 32, 0) and exit Waypoints at +-640 along each doorway axis via AddEntity."
+        } else {
+            "Add intermediate Waypoint nodes via AddEntity around corners/partitions or open a >= 128-unit clear lane between waypoints at Y = 32..160."
+        }
+        issues.push(AuditIssue {
+            code: "WAYPOINTS_DISCONNECTED",
+            severity: .Error,
+            category: .Waypoints,
+            message: msg,
+            object_ids: wp_ids,
+            world_pos: center_target,
+            inspect_camera: overview_camera(bounds),
+            suggested_fix: fix,
+        })
+    }
+
+    let missing_center_wp = !has_center_wp
+    if missing_center_wp {
+        issues.push(AuditIssue {
+            code: "MISSING_CENTER_WAYPOINT",
+            severity: .Warning,
+            category: .Waypoints,
+            message: "No central navigation Waypoint found within 256 units of (0, 32, 0).",
+            object_ids: [],
+            world_pos: center_target,
+            inspect_camera: point_camera(center_target, bounds),
+            suggested_fix: "Run AddEntity { name: 'waypoint_center', group: 'navigation', pos: (0, 32, 0), kind: Waypoint }.",
+        })
+    }
+
+    (blocked_doors, missing_exit_wps, disconnected, missing_center_wp)
+}
+
+priv fn check_lighting(
+    doc: cbrx.schema.RoomDocument,
+    bounds: cbrx.math.Aabb,
+    lighting: cbrx.spatial.LightingStats,
+    mut issues: Vec<AuditIssue>,
+) -> (bool, bool, bool, bool, bool) {
+    let total_lights = lighting.light_count + lighting.spotlight_count
+    let no_lights = total_lights == 0
+    let missing_probe = doc.target == .RoomMesh21 && lighting.probe_count == 0
+    let dark_corners = false
+    let overexposed = false
+    let flat_lighting = false
+
+    let focus = default_room_focus(bounds)
+    let cam = overview_camera(bounds)
+
+    if no_lights {
+        issues.push(AuditIssue {
+            code: "NO_LIGHTS",
+            severity: .Error,
+            category: .Lighting,
+            message: "Room contains zero Light or Spotlight entities; CB2 Deferred PBR will render the room pitch black.",
+            object_ids: [],
+            world_pos: focus,
+            inspect_camera: cam,
+            suggested_fix: "Add downward ceiling Spotlight entities (pitch=-90, range=900, intensity=0.85, outer_cone_angle=140, casts_shadows=true) or PBR Tube/Point Light entities via AddEntity.",
+        })
+    }
+
+    if missing_probe {
+        issues.push(AuditIssue {
+            code: "MISSING_REFLECTION_PROBE",
+            severity: .Warning,
+            category: .Lighting,
+            message: "RoomMesh2.1 target has no ReflectionProbe; CB2 Deferred PBR metallic and wet surfaces lack box-projected IBL reflections.",
+            object_ids: [],
+            world_pos: focus,
+            inspect_camera: cam,
+            suggested_fix: "Run AddEntity with EntityKind.ReflectionProbe spanning the interior room bounds (see docs://cb2/lighting-pbr).",
+        })
+    }
+
+    if !no_lights && lighting.sample_count > 0 {
+        if lighting.dark_ratio > DARK_RATIO_LIMIT {
+            dark_corners = true
+            let dark_pct = pct_u64(lighting.dark_ratio)
+            issues.push(AuditIssue {
+                code: "DARK_CORNERS",
+                severity: .Aesthetic,
+                category: .Lighting,
+                message: "${dark_pct}% of walkable interior samples fall into dark shadow (< 0.05 luminance; threshold 35%).",
+                object_ids: [],
+                world_pos: focus,
+                inspect_camera: cam,
+                suggested_fix: "Add low-intensity fill Light entities (intensity 0.25-0.4, range 550-750) or extra downward ceiling spotlights spaced 512-640 units apart near vestibules via AddEntity.",
+            })
+        }
+
+        if lighting.bright_ratio > BRIGHT_RATIO_LIMIT {
+            overexposed = true
+            let bright_pct = pct_u64(lighting.bright_ratio)
+            issues.push(AuditIssue {
+                code: "OVEREXPOSED",
+                severity: .Aesthetic,
+                category: .Lighting,
+                message: "${bright_pct}% of walkable interior samples exceed 0.95 luminance (threshold 25%), causing blown-out highlights.",
+                object_ids: [],
+                world_pos: focus,
+                inspect_camera: cam,
+                suggested_fix: "Lower overlapping light intensities to <= 0.85, trim excessive light ranges, or space ceiling fixtures >= 512 units apart.",
+            })
+        }
+
+        if lighting.contrast_ratio < MIN_CONTRAST_RATIO && lighting.mean_luminance > 0.001 {
+            flat_lighting = true
+            issues.push(AuditIssue {
+                code: "FLAT_LIGHTING",
+                severity: .Aesthetic,
+                category: .Lighting,
+                message: "Lighting contrast ratio is ${fmt_f2(lighting.contrast_ratio)} (< 1.35), leaving the room visually flat instead of moody CB2 horror lighting.",
+                object_ids: [],
+                world_pos: focus,
+                inspect_camera: cam,
+                suggested_fix: "Use directional downward Spotlight pools (outer_cone_angle 110-140, casts_shadows=true) over doorways and props with dimmer shadow pockets between fixtures.",
+            })
+        }
+    }
+
+    (no_lights, missing_probe, dark_corners, overexposed, flat_lighting)
+}
+
+priv fn check_zone_palette(
+    doc: cbrx.schema.RoomDocument,
+    bounds: cbrx.math.Aabb,
+    palette: MaterialPaletteStats,
+    mut issues: Vec<AuditIssue>,
+) -> bool {
+    if palette.total_vis_area <= 0.01 || doc.meta.zone == .Other {
+        return false
+    }
+    let wall_denom = if palette.total_wall_area > 0.01 { palette.total_wall_area } else { palette.total_vis_area }
+    let all_denom = palette.total_vis_area
+
+    let lcz_wall_r = palette.lcz_wall_area / wall_denom
+    let lcz_all_r = palette.lcz_all_area / all_denom
+    let hcz_wall_r = palette.hcz_wall_area / wall_denom
+    let hcz_all_r = palette.hcz_all_area / all_denom
+    let ez_wall_r = palette.ez_wall_area / wall_denom
+    let ez_all_r = palette.ez_all_area / all_denom
+
+    let foreign_zone = ""
+    let foreign_pct: u64 = 0
+    let offending_ids: Vec<str> = []
+
+    match doc.meta.zone {
+        .Lcz => {
+            if hcz_wall_r > PALETTE_WALL_RATIO_LIMIT || hcz_all_r > PALETTE_ALL_RATIO_LIMIT {
+                foreign_zone = "HCZ dark metal"
+                foreign_pct = pct_u64(std.f64.max(hcz_wall_r, hcz_all_r))
+                offending_ids = palette.hcz_ids.clone()
+            } else if ez_wall_r > PALETTE_WALL_RATIO_LIMIT || ez_all_r > PALETTE_ALL_RATIO_LIMIT {
+                foreign_zone = "EZ office"
+                foreign_pct = pct_u64(std.f64.max(ez_wall_r, ez_all_r))
+                offending_ids = palette.ez_ids.clone()
+            }
+        }
+        .Hcz => {
+            if lcz_wall_r > PALETTE_WALL_RATIO_LIMIT || lcz_all_r > PALETTE_WALL_RATIO_LIMIT {
+                foreign_zone = "LCZ white concrete"
+                foreign_pct = pct_u64(std.f64.max(lcz_wall_r, lcz_all_r))
+                offending_ids = palette.lcz_ids.clone()
+            } else if ez_wall_r > PALETTE_WALL_RATIO_LIMIT || ez_all_r > PALETTE_ALL_RATIO_LIMIT {
+                foreign_zone = "EZ office"
+                foreign_pct = pct_u64(std.f64.max(ez_wall_r, ez_all_r))
+                offending_ids = palette.ez_ids.clone()
+            }
+        }
+        .Ez => {
+            if lcz_wall_r > PALETTE_WALL_RATIO_LIMIT || lcz_all_r > PALETTE_ALL_RATIO_LIMIT {
+                foreign_zone = "LCZ white concrete"
+                foreign_pct = pct_u64(std.f64.max(lcz_wall_r, lcz_all_r))
+                offending_ids = palette.lcz_ids.clone()
+            } else if hcz_wall_r > PALETTE_WALL_RATIO_LIMIT || hcz_all_r > PALETTE_ALL_RATIO_LIMIT {
+                foreign_zone = "HCZ dark metal"
+                foreign_pct = pct_u64(std.f64.max(hcz_wall_r, hcz_all_r))
+                offending_ids = palette.hcz_ids.clone()
+            }
+        }
+        .Other => {}
+    }
+
+    if foreign_zone.is_empty() {
+        return false
+    }
+
+    let zname = zone_label(doc.meta.zone)
+    let def_wall = doc.meta.zone.default_wall_tex()
+    let def_floor = doc.meta.zone.default_floor_tex()
+    let def_ceil = doc.meta.zone.default_ceiling_tex()
+    let focus = default_room_focus(bounds)
+
+    issues.push(AuditIssue {
+        code: "ZONE_PALETTE_MISMATCH",
+        severity: .Warning,
+        category: .Materials,
+        message: "${zname} room predominantly uses ${foreign_zone} textures (~${foreign_pct}% surface share), breaking CB2 zone visual identity.",
+        object_ids: offending_ids,
+        world_pos: focus,
+        inspect_camera: overview_camera(bounds),
+        suggested_fix: "Run ReplaceMaterial/ApplyMaterial to use ${zname} palette textures (wall='${def_wall}', floor='${def_floor}', ceiling='${def_ceil}'; see docs://cb2/aesthetics-guide).",
+    })
+    true
+}
+
+priv fn check_aesthetics_and_uvs(
+    doc: cbrx.schema.RoomDocument,
+    bounds: cbrx.math.Aabb,
+    is_empty: bool,
+    palette: MaterialPaletteStats,
+    valid_sound_count: u64,
+    unknown_sound_count: u64,
+    mut issues: Vec<AuditIssue>,
+) -> RichnessStats {
+    let doc_has_shell_tags = for b in doc.brushes {
+        if has_tag(b.tags, "shell") {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let detail_brush_count: u64 = 0
+    let stretched_uv_brushes: u64 = 0
+
+    for b in doc.brushes {
+        if is_detail_brush(b, doc_has_shell_tags, bounds) {
+            detail_brush_count += 1
+        }
+        if !b.visible {
+            continue
+        }
+        let has_stretch = false
+        let worst_u: f64 = 1.0
+        let worst_v: f64 = 1.0
+        let worst_score: f64 = 0.0
+        for f in b.faces {
+            if is_non_visual_role(f.material.tool_role) {
+                continue
+            }
+            let au = std.f64.abs(f.material.u_scale)
+            let av = std.f64.abs(f.material.v_scale)
+            let out_of_range = au < MIN_UV_SCALE || au > MAX_UV_SCALE || av < MIN_UV_SCALE || av > MAX_UV_SCALE
+            let aspect = if au > 0.000001 && av > 0.000001 {
+                std.f64.max(au / av, av / au)
+            } else {
+                999.0
+            }
+            if out_of_range || aspect > MAX_UV_ASPECT_RATIO {
+                has_stretch = true
+                let sc = if out_of_range { aspect + 10.0 } else { aspect }
+                if sc > worst_score {
+                    worst_score = sc
+                    worst_u = f.material.u_scale
+                    worst_v = f.material.v_scale
+                }
+            }
+        }
+        if has_stretch {
+            stretched_uv_brushes += 1
+            let ba = cbrx.csg.brush_aabb(b)
+            let pt = if ba.is_empty() { default_room_focus(bounds) } else { ba.center() }
+            issues.push(AuditIssue {
+                code: "STRETCHED_UV",
+                severity: .Aesthetic,
+                category: .Materials,
+                message: "Brush '${b.id}' has extreme or non-uniform UV scale (u_scale=${fmt_f2(worst_u)}, v_scale=${fmt_f2(worst_v)}), distorting texel density.",
+                object_ids: [b.id.clone()],
+                world_pos: pt,
+                inspect_camera: point_camera(pt, bounds),
+                suggested_fix: "Normalize u_scale and v_scale on brush '${b.id}' toward 1.0 (within [0.25..4.0] and aspect ratio <= 2.5) for crisp CB2 texel density.",
+            })
+        }
+    }
+
+    let prop_count: u64 = 0
+    for ent in doc.entities {
+        match ent.kind {
+            .PropMesh(_) => {
+                prop_count += 1
+            }
+            .SaveScreen(_) => {
+                prop_count += 1
+            }
+            .Door(_) => {
+                prop_count += 1
+            }
+            _ => {}
+        }
+    }
+
+    let total_details = detail_brush_count + prop_count
+    if !is_empty && (palette.distinct_textures < 2 || total_details < 2) {
+        let focus = default_room_focus(bounds)
+        let msg = if palette.distinct_textures < 2 && total_details < 2 {
+            "Bare, monotonous room (${palette.distinct_textures} material(s), ${detail_brush_count} detail brushes, ${prop_count} props) reads like an empty box."
+        } else if palette.distinct_textures < 2 {
+            "Room uses only ${palette.distinct_textures} distinct visible material(s); walls, floor, ceiling, and trim lack contrast."
+        } else {
+            "Room shell has minimal structural/prop breakup (${detail_brush_count} detail brushes, ${prop_count} props)."
+        }
+        issues.push(AuditIssue {
+            code: "LOW_VISUAL_DETAIL",
+            severity: .Aesthetic,
+            category: .Aesthetics,
+            message: msg,
+            object_ids: [],
+            world_pos: focus,
+            inspect_camera: overview_camera(bounds),
+            suggested_fix: "Add architectural breakup (AddWallTrim, AddPipeRun, pillars/soffits), ceiling lamp props ('lamp_c'/'lamp_g'), office/facility props, SaveScreen terminals, and decals via AddEntity.",
+        })
+    }
+
+    RichnessStats {
+        detail_brush_count,
+        prop_count,
+        valid_sound_count,
+        unknown_sound_count,
+        stretched_uv_brushes,
+    }
+}
+
+priv fn compute_summary(
+    doc: cbrx.schema.RoomDocument,
+    ready_for_cb2: bool,
+    error_count: u64,
+    warning_count: u64,
+    aesthetic_count: u64,
+    beauty_score: u64,
+    geometry_score: u64,
+    lighting_score: u64,
+    detail_score: u64,
+    issues: Vec<AuditIssue>,
+) -> str {
+    let status = if ready_for_cb2 { "READY FOR CB2" } else { "NOT READY FOR CB2" }
+    let line1 = "${status} [${doc.meta.section_name}]: ${error_count} errors, ${warning_count} warnings, ${aesthetic_count} aesthetic hints | scores: beauty=${beauty_score} (geo=${geometry_score}, light=${lighting_score}, detail=${detail_score})"
+
+    let top_idx: Option<u64> = .None
+    let best_rank: u64 = 99
+    for i in 0u64..issues.len() {
+        let rank: u64 = match issues[i].severity {
+            .Error => 0
+            .Warning => 1
+            .Aesthetic => 2
+        }
+        if rank < best_rank {
+            best_rank = rank
+            top_idx = .Some(i)
+            if rank == 0 {
+                break
+            }
+        }
+    }
+
+    let line2 = if top_idx is .Some(ti) {
+        let label = match issues[ti].severity {
+            .Error => "Top blocker"
+            .Warning => "Top warning"
+            .Aesthetic => "Top aesthetic hint"
+        }
+        "${label}: [${issues[ti].code}] ${issues[ti].message}"
+    } else {
+        "All CB2 structural, gameplay, lighting, and horror-aesthetics checks passed."
+    }
+
+    "${line1}\n${line2}"
+}
+
+/// Run the full deterministic structural, CB2 gameplay, lighting, and horror-aesthetics audit on `doc`.
+pub fn run_audit(doc: cbrx.schema.RoomDocument) -> AuditReport {
+    let idx = cbrx.spatial.build_index(doc)
+    let bounds = idx.bounds
+    let lighting = cbrx.spatial.estimate_lighting_stats(doc, idx)
+    let issues: Vec<AuditIssue> = []
+
+    let is_empty = doc.brushes.is_empty() && doc.raw_surfaces.is_empty()
+    if is_empty {
+        let focus = default_room_focus(bounds)
+        issues.push(AuditIssue {
+            code: "EMPTY_ROOM",
+            severity: .Error,
+            category: .Geometry,
+            message: "Room document contains zero brushes and zero raw surfaces.",
+            object_ids: [],
+            world_pos: focus,
+            inspect_camera: overview_camera(bounds),
+            suggested_fix: "Run BuildRoomShell to generate a canonical 2048x2048 CB2 room shell, or add solid brushes via AddBox.",
+        })
+    }
+
+    // 1. Geometry & CSG checks.
+    let (invalid_brushes, zfight_count, overlap_count) = check_geometry(doc, bounds, mut issues)
+
+    // 2. CB2 cell, metadata, floor seam, ItemSpawn export, and soundemitter ID checks.
+    let (
+        has_cell_overflow,
+        has_bad_section,
+        has_floor_misaligned,
+        valid_sound_count,
+        unknown_sound_count,
+    ) = check_cb2_cell_and_compat(doc, idx, is_empty, mut issues)
+
+    // 3. Doorways & NPC waypoint graph checks.
+    let (blocked_doors, missing_exit_wps, waypoints_disconnected, missing_center_wp) =
+        check_doorways_and_waypoints(doc, idx, mut issues)
+
+    // 4. Lighting & CB2 Deferred PBR checks.
+    let (no_lights, missing_probe, dark_corners, overexposed, flat_lighting) =
+        check_lighting(doc, bounds, lighting, mut issues)
+
+    // 5. Materials, zone palette consistency, UV texel density, and visual richness checks.
+    let palette = collect_material_palette(doc)
+    let palette_mismatch = check_zone_palette(doc, bounds, palette, mut issues)
+    let richness = check_aesthetics_and_uvs(
+        doc,
+        bounds,
+        is_empty,
+        palette,
+        valid_sound_count,
+        unknown_sound_count,
+        mut issues,
+    )
+
+    // Tally issue severities.
+    let error_count: u64 = 0
+    let warning_count: u64 = 0
+    let aesthetic_count: u64 = 0
+    for iss in issues {
+        match iss.severity {
+            .Error => {
+                error_count += 1
+            }
+            .Warning => {
+                warning_count += 1
+            }
+            .Aesthetic => {
+                aesthetic_count += 1
+            }
+        }
+    }
+
+    // Compute clean 0..100 geometry score.
+    let geo_raw: i64 = if is_empty {
+        0
+    } else {
+        let s: i64 = 100
+        s -= invalid_brushes.to_i64() * 25
+        s -= zfight_count.to_i64() * 20
+        s -= overlap_count.to_i64() * 8
+        if has_cell_overflow {
+            s -= if !doc.meta.disable_overlap_check { 25 } else { 10 }
+        }
+        if has_bad_section {
+            s -= 15
+        }
+        if has_floor_misaligned {
+            s -= 10
+        }
+        s -= blocked_doors.to_i64() * 25
+        s -= missing_exit_wps.to_i64() * 15
+        if waypoints_disconnected {
+            s -= 20
+        }
+        if missing_center_wp {
+            s -= 5
+        }
+        s
+    }
+    let geometry_score = clamp_score(geo_raw)
+
+    // Compute clean 0..100 lighting score.
+    let light_raw: i64 = if no_lights {
+        0
+    } else {
+        let s: i64 = 100
+        if missing_probe {
+            s -= 20
+        }
+        if dark_corners {
+            let excess = std.f64.max(0.0, lighting.dark_ratio - DARK_RATIO_LIMIT)
+            let pen = std.num.clamp(15i64 + std.f64.round(excess * 40.0).to_i64(), 15i64, 35i64)
+            s -= pen
+        }
+        if overexposed {
+            let excess = std.f64.max(0.0, lighting.bright_ratio - BRIGHT_RATIO_LIMIT)
+            let pen = std.num.clamp(15i64 + std.f64.round(excess * 35.0).to_i64(), 15i64, 35i64)
+            s -= pen
+        }
+        if flat_lighting {
+            s -= 15
+        }
+        s
+    }
+    let lighting_score = clamp_score(light_raw)
+
+    // Compute clean 0..100 detail & visual richness score.
+    let detail_raw: i64 = if is_empty {
+        0
+    } else {
+        let mat_pts: i64 = if palette.distinct_textures >= 4 {
+            25
+        } else if palette.distinct_textures == 3 {
+            21
+        } else if palette.distinct_textures == 2 {
+            16
+        } else if palette.distinct_textures == 1 {
+            8
+        } else {
+            0
+        }
+        let struct_pts = std.num.min(richness.detail_brush_count, 5u64).to_i64() * 7
+        let prop_pts = std.num.min(richness.prop_count * 10, 30u64).to_i64()
+        let sound_pts: i64 = if richness.valid_sound_count > 0 { 10 } else { 0 }
+        let s = mat_pts + struct_pts + prop_pts + sound_pts
+        if palette_mismatch {
+            s -= 25
+        }
+        s -= std.num.min(richness.stretched_uv_brushes * 10, 30u64).to_i64()
+        s -= std.num.min(richness.unknown_sound_count * 5, 10u64).to_i64()
+        s
+    }
+    let detail_score = clamp_score(detail_raw)
+
+    // Weighted overall beauty score (capped at 60 while blocking errors remain).
+    let raw_beauty = (geometry_score * 35 + lighting_score * 35 + detail_score * 30) / 100
+    let beauty_score = if error_count > 0 && raw_beauty > 60 {
+        60
+    } else {
+        raw_beauty
+    }
+
+    let ready_for_cb2 = error_count == 0
+    let summary = compute_summary(
+        doc,
+        ready_for_cb2,
+        error_count,
+        warning_count,
+        aesthetic_count,
+        beauty_score,
+        geometry_score,
+        lighting_score,
+        detail_score,
+        issues,
+    )
+
+    AuditReport {
+        ready_for_cb2,
+        error_count,
+        warning_count,
+        aesthetic_count,
+        beauty_score,
+        geometry_score,
+        lighting_score,
+        detail_score,
+        bounds,
+        lighting,
+        issues,
+        summary,
+    }
+}

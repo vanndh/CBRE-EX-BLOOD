@@ -1,0 +1,259 @@
+namespace cbrx.csg
+
+/// Build an axis-aligned rectangular solid brush with distinct wall, floor (+Y), and ceiling (-Y) textures.
+pub fn make_box(
+    id: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    wall_tex: str,
+    floor_tex: str,
+    ceil_tex: str,
+) -> cbrx.schema.Brush {
+    let lo = min.min_comp(max)
+    let hi = min.max_comp(max)
+
+    let faces: Vec<cbrx.schema.BrushFace> = [
+        make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x(), hi), wall_tex),
+        make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x().neg(), lo), wall_tex),
+        make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y(), hi), floor_tex),
+        make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y().neg(), lo), ceil_tex),
+        make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z(), hi), wall_tex),
+        make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z().neg(), lo), wall_tex),
+    ]
+
+    cbrx.schema.Brush {
+        id: id.clone(),
+        faces,
+    }
+}
+
+/// Build an axis-aligned rectangular solid brush using one uniform texture on all 6 faces.
+pub fn make_uniform_box(
+    id: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    tex: str,
+) -> cbrx.schema.Brush {
+    make_box(id, min, max, tex, tex, tex)
+}
+
+/// Build a 5-face convex ramp/wedge brush rising along `slope_axis` ("+x", "-x", "+z", "-z", or cardinal aliases).
+pub fn make_wedge(
+    id: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    slope_axis: str,
+    tex: str,
+) -> cbrx.schema.Brush {
+    let lo = min.min_comp(max)
+    let hi = min.max_comp(max)
+    let dx = hi.x - lo.x
+    let dy = hi.y - lo.y
+    let dz = hi.z - lo.z
+
+    let faces: Vec<cbrx.schema.BrushFace> = if slope_axis == "-x" || slope_axis == "west" {
+        let slope_n = cbrx.math.Vec3.new(dy, dx, 0.0).normalize()
+        let slope_pt = cbrx.math.Vec3.new(lo.x, hi.y, lo.z)
+        [
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z(), hi), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(slope_n, slope_pt), tex),
+        ]
+    } else if slope_axis == "+z" || slope_axis == "z" || slope_axis == "north" {
+        let slope_n = cbrx.math.Vec3.new(0.0, dz, -dy).normalize()
+        [
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z(), hi), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x(), hi), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(slope_n, lo), tex),
+        ]
+    } else if slope_axis == "-z" || slope_axis == "south" {
+        let slope_n = cbrx.math.Vec3.new(0.0, dz, dy).normalize()
+        let slope_pt = cbrx.math.Vec3.new(lo.x, hi.y, lo.z)
+        [
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x(), hi), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(slope_n, slope_pt), tex),
+        ]
+    } else {
+        // Default: "+x" / "x" / "east"
+        let slope_n = cbrx.math.Vec3.new(-dy, dx, 0.0).normalize()
+        [
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_x(), hi), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z(), hi), tex),
+            make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_z().neg(), lo), tex),
+            make_face(cbrx.math.Plane.from_normal_point(slope_n, lo), tex),
+        ]
+    }
+
+    cbrx.schema.Brush {
+        id: id.clone(),
+        faces,
+    }
+}
+
+/// Build an N-sided vertical convex cylinder (Y-axis aligned, inscribed on circle of `radius`).
+pub fn make_cylinder(
+    id: str,
+    center: cbrx.math.Vec3,
+    radius: f64,
+    height: f64,
+    sides: u64,
+    tex: str,
+) -> cbrx.schema.Brush {
+    let n_sides = if sides < 3 { 3u64 } else { sides }
+    let half_h = 0.5 * std.f64.abs(height)
+    let r = std.f64.abs(radius)
+
+    let top_pt = cbrx.math.Vec3.new(center.x, center.y + half_h, center.z)
+    let bot_pt = cbrx.math.Vec3.new(center.x, center.y - half_h, center.z)
+
+    let faces: Vec<cbrx.schema.BrushFace> = Vec.with_capacity(n_sides + 2)
+    faces.push(make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y(), top_pt), tex))
+    faces.push(make_face(cbrx.math.Plane.from_normal_point(cbrx.math.Vec3.unit_y().neg(), bot_pt), tex))
+
+    let step = std.f64.TAU / n_sides.to_f64()
+    for i in 0u64..n_sides {
+        let a0 = i.to_f64() * step
+        let am = (i.to_f64() + 0.5) * step
+        let edge_pt = cbrx.math.Vec3.new(
+            center.x + r * std.f64.cos(a0),
+            center.y,
+            center.z + r * std.f64.sin(a0),
+        )
+        let normal = cbrx.math.Vec3.new(std.f64.cos(am), 0.0, std.f64.sin(am))
+        faces.push(make_face(cbrx.math.Plane.from_normal_point(normal, edge_pt), tex))
+    }
+
+    cbrx.schema.Brush {
+        id: id.clone(),
+        faces,
+    }
+}
+
+/// Build a staircase of solid convex step brushes ascending along `dir` ("+x", "-x", "+z", "-z").
+pub fn make_stairs(
+    base_id: str,
+    min: cbrx.math.Vec3,
+    max: cbrx.math.Vec3,
+    steps: u64,
+    dir: str,
+    tex: str,
+) -> Vec<cbrx.schema.Brush> {
+    let lo = min.min_comp(max)
+    let hi = min.max_comp(max)
+    let n_steps = if steps < 1 { 1u64 } else { steps }
+    let nf = n_steps.to_f64()
+    let dx = (hi.x - lo.x) / nf
+    let dy = (hi.y - lo.y) / nf
+    let dz = (hi.z - lo.z) / nf
+
+    let out: Vec<cbrx.schema.Brush> = Vec.with_capacity(n_steps)
+    for i in 0u64..n_steps {
+        let fi = i.to_f64()
+        let top_y = lo.y + (fi + 1.0) * dy
+        let (smin, smax) = if dir == "-x" || dir == "west" {
+            (
+                cbrx.math.Vec3.new(hi.x - (fi + 1.0) * dx, lo.y, lo.z),
+                cbrx.math.Vec3.new(hi.x - fi * dx, top_y, hi.z),
+            )
+        } else if dir == "+z" || dir == "z" || dir == "north" {
+            (
+                cbrx.math.Vec3.new(lo.x, lo.y, lo.z + fi * dz),
+                cbrx.math.Vec3.new(hi.x, top_y, lo.z + (fi + 1.0) * dz),
+            )
+        } else if dir == "-z" || dir == "south" {
+            (
+                cbrx.math.Vec3.new(lo.x, lo.y, hi.z - (fi + 1.0) * dz),
+                cbrx.math.Vec3.new(hi.x, top_y, hi.z - fi * dz),
+            )
+        } else {
+            (
+                cbrx.math.Vec3.new(lo.x + fi * dx, lo.y, lo.z),
+                cbrx.math.Vec3.new(lo.x + (fi + 1.0) * dx, top_y, hi.z),
+            )
+        }
+        out.push(make_uniform_box("${base_id}_step_${i}", smin, smax, tex))
+    }
+    out
+}
+
+/// Build a semicircular arch in the XY plane extruded along Z by `depth` as `segments` convex voussoir brushes.
+pub fn make_arch(
+    base_id: str,
+    center: cbrx.math.Vec3,
+    outer_r: f64,
+    inner_r: f64,
+    depth: f64,
+    segments: u64,
+    tex: str,
+) -> Vec<cbrx.schema.Brush> {
+    let r_in = std.f64.min(std.f64.abs(inner_r), std.f64.abs(outer_r))
+    let r_out = std.f64.max(std.f64.abs(inner_r), std.f64.abs(outer_r))
+    let d = std.f64.abs(depth)
+    if r_out - r_in < 0.01 || d < 0.01 {
+        return []
+    }
+
+    let segs = if segments < 2 { 2u64 } else { segments }
+    let half_d = 0.5 * d
+    let step = std.f64.PI / segs.to_f64()
+
+    let front_pl = cbrx.math.Plane.from_normal_point(
+        cbrx.math.Vec3.unit_z(),
+        cbrx.math.Vec3.new(center.x, center.y, center.z + half_d),
+    )
+    let back_pl = cbrx.math.Plane.from_normal_point(
+        cbrx.math.Vec3.unit_z().neg(),
+        cbrx.math.Vec3.new(center.x, center.y, center.z - half_d),
+    )
+
+    let out: Vec<cbrx.schema.Brush> = Vec.with_capacity(segs)
+    for i in 0u64..segs {
+        let a0 = i.to_f64() * step
+        let a1 = (i + 1).to_f64() * step
+        let am = 0.5 * (a0 + a1)
+
+        let p_in0 = cbrx.math.Vec3.new(
+            center.x + r_in * std.f64.cos(a0),
+            center.y + r_in * std.f64.sin(a0),
+            center.z,
+        )
+        let p_out0 = cbrx.math.Vec3.new(
+            center.x + r_out * std.f64.cos(a0),
+            center.y + r_out * std.f64.sin(a0),
+            center.z,
+        )
+        let p_in1 = cbrx.math.Vec3.new(
+            center.x + r_in * std.f64.cos(a1),
+            center.y + r_in * std.f64.sin(a1),
+            center.z,
+        )
+
+        let start_n = cbrx.math.Vec3.new(std.f64.sin(a0), -std.f64.cos(a0), 0.0)
+        let end_n = cbrx.math.Vec3.new(-std.f64.sin(a1), std.f64.cos(a1), 0.0)
+        let outer_n = cbrx.math.Vec3.new(std.f64.cos(am), std.f64.sin(am), 0.0)
+        let inner_n = outer_n.neg()
+
+        let faces: Vec<cbrx.schema.BrushFace> = [
+            make_face(front_pl, tex),
+            make_face(back_pl, tex),
+            make_face(cbrx.math.Plane.from_normal_point(start_n, p_in0), tex),
+            make_face(cbrx.math.Plane.from_normal_point(end_n, p_in1), tex),
+            make_face(cbrx.math.Plane.from_normal_point(outer_n, p_out0), tex),
+            make_face(cbrx.math.Plane.from_normal_point(inner_n, p_in0), tex),
+        ]
+
+        out.push(cbrx.schema.Brush {
+            id: "${base_id}_seg_${i}",
+            faces,
+        })
+    }
+    out
+}

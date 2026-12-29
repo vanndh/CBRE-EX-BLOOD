@@ -1,0 +1,453 @@
+namespace cbrx.kb
+
+/// Curated MCP Knowledge Base article for SCP: Containment Breach 2 (v2.1.5).
+@derive(Show, std.Json)
+pub struct DocArticle {
+    pub uri: str
+    pub title: str
+    pub summary: str
+    pub content: str
+    pub tags: Vec<str>
+}
+
+/// Entry in `[room ambience]` from CB2 `Data\rooms.ini` (`Ambience0` .. `Ambience11`).
+@derive(Show, std.Json)
+pub struct AmbienceEntry {
+    pub id: i32
+    pub name: str
+    pub path: str
+}
+
+/// Entry in CB2 `enum DoorKeycards` from `Breach\include\uerm.as` (`Door.GetKeycard()` / `SetKeycard()`).
+@derive(Show, std.Json)
+pub struct KeycardEntry {
+    pub code: i32
+    pub label: str
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    std.text.join(lines, "\n")
+}
+
+priv fn article_architecture() -> DocArticle {
+    DocArticle {
+        uri: "docs://cb2/architecture",
+        title: "CB2 Room Architecture, Grid, Doorways, and Waypoints",
+        summary: "Canonical 2048x2048 cell metrics, ROOM_SCALE, LHS axes, doorway dimensions, Shape exits, zone ceilings, and waypoints.",
+        content: join_lines([
+            "# CB2 Room Architecture (v2.1.5 Verified)",
+            "",
+            "## Grid, Scale, and Coordinate System",
+            "- Coordinate system: Blitz3D / Direct3D Left-Handed (+X right, +Y up, +Z forward).",
+            "- Cell footprint: 2048 x 2048 room units (X in [-1024, +1024], Z in [-1024, +1024]).",
+            "- ROOM_SCALE = 8.0 / 2048.0 = 0.00390625 (1 cell = 8.0 x 8.0 world units, ~12.8 m).",
+            "- Vertex normal storage in RoomMesh2 / RoomMesh2.1: Y and Z swapped as (nx, nz, ny) without sign inversion; floor normal (0, 1, 0) is stored as (0, 0, 1).",
+            "- Engine limits (uerm.as): MAX_ROOMS = 256, MAX_DOORS = 1000, MAX_ROOM_DOORS = 8, MAX_PLAYERS = 240, mapsize 6..28 (default 21, ~130-150 rooms).",
+            "",
+            "## Floor, Doorways, and Shape Exit Axes",
+            "- Seam floor height: Y = 0.0 at every cell boundary (interior grates in HCZ may micro-step to Y = 4.0).",
+            "- Standard boundary doorway at +-1024: width = 192 ([-96, +96] perpendicular), height = 320 (Y in [0, 320]).",
+            "- Rare wide doorway exception: 238 ([-119, +119]) on room2_3_hcz and room4_gw.",
+            "- Shape = 1 (DeadEnd): 1 exit at -Z.",
+            "- Shape = 2 (Hallway): 2 exits at +Z, -Z.",
+            "- Shape = 2C (Corner): 2 exits at +X, -Z.",
+            "- Shape = 3 (TJunction): 3 exits at +X, -X, -Z.",
+            "- Shape = 4 (Cross): 4 exits at +X, -X, +Z, -Z.",
+            "",
+            "## Typical Zone Ceiling Heights (Commonness > 0)",
+            "- Zone 1 (LCZ): 800 default (also 384, 540-544, 632, 704); tall light concrete halls.",
+            "- Zone 2 (HCZ): 384 default (also 448, 544, 704-727; maintenance shafts up to 1056 or down to -960).",
+            "- Zone 3 (EZ): 417 default (office drop ceiling; also 384, 505, 704-714, 794-840).",
+            "",
+            "## Waypoints and Overlap Rules",
+            "- Standard NPC waypoints sit at Y = 32.0: center (0, 32, 0) plus one per exit at +-640 (or +-512) along each exit axis.",
+            "- Keep regular rooms within [-1024, +1024] X/Z to prevent neighbor overlap; DisableOverlapCheck = 1 is reserved for large unique rooms.",
+            "- Standard RoomMesh2.1 builds emit coll_count = 1 (merged visible walls + invisible clip brushes).",
+        ]),
+        tags: [
+            "architecture",
+            "grid",
+            "2048",
+            "room_scale",
+            "doorway",
+            "shape",
+            "ceiling",
+            "waypoint",
+            "lcz",
+            "hcz",
+            "ez",
+        ],
+    }
+}
+
+priv fn article_lighting_pbr() -> DocArticle {
+    DocArticle {
+        uri: "docs://cb2/lighting-pbr",
+        title: "CB2 Deferred PBR Pipeline, Materials, and Lighting",
+        summary: "100% Deferred PBR (zero *_lm* lightmaps), materials.ini ORM vs RM .g quirk, Tube Lights, downward ceiling spotlights, and reflectionprobe IBL.",
+        content: join_lines([
+            "# CB2 Deferred PBR & Lighting (v2.1.5 Verified)",
+            "",
+            "## Zero Lightmaps: 100% Deferred PBR",
+            "- CB2 v2.1.5 uses a dynamic Deferred PBR pipeline (D3D11 + D3D9 fallback, Reversed-Z, GGX, Smith Joint, Schlick Fresnel, box-projected IBL).",
+            "- ZERO *_lm* lightmap files exist on disk in stock Server or Steam builds, and Input.fx does not read TEXCOORD1.",
+            "- Opaque visible meshes still write legacy header slots (slot0_flag=1 '<room>_lm.png', slot1_flag=1) with sentinel uv2 = (-500, -500) (or -1000 on giant rooms).",
+            "- Alpha/glass/grate meshes write (slot0_flag=0 omitted, slot1_flag=3) with uv2 = (0, 0). Vertex colors are always (255, 255, 255).",
+            "",
+            "## Data\\materials.ini Keys & Channel Packing",
+            "- Section name is [texture_filename.ext]. Confirmed 16 keys in LoadMaterials():",
+            "  normal, roughmetalmap, ormmap, emissive, heightmap, roughness, metallic, type, stepsound, reactblackout, emissivecolor, animated, envmap, envmapadd, transparent, masked.",
+            "- ormmap (preferred modern standard, #ifdef ORM): R = Ambient Occlusion, G = Roughness, B = Metalness (Input.fx swizzles .gbra).",
+            "- roughmetalmap (legacy RM QUIRK!): HLSL comment claims B = Metalness, but Input.fx actually reads R = Roughness and G = Metalness (.g channel!).",
+            "- roughness and metallic scalar keys act as additive offsets clamped to [0.02..1.0] and [0.0..1.0].",
+            "- normal = tangent-space normal map (bump.xy *= 1.8); heightmap = Parallax Occlusion Mapping (Heightmap\\).",
+            "- emissive = glow map (Emission\\); emissivecolor = 1 multiplies by RoomMesh2.1 mesh EntityColor RGB; reactblackout = 1 disables glow during blackouts.",
+            "- envmap = GFX\\EnvMaps\\ reflection fallback; transparent = 1 forward alpha; masked = 1 alpha-test clip(a - 0.5).",
+            "- type: 0 concrete/default, 2 metal, 3 glass. stepsound: 0 Normal, 1 Metal, 2 PD, 3 Cloth, 4 Forest, 5 Fluid.",
+            "",
+            "## PBR Tube Lights, Spotlights, and Reflection Probes",
+            "- PBR Tube Light (light entity in RoomMesh2.1, #ifdef TUBE in PBR.fx): set tube_length > 0 (typical 0.25..0.5; 0.0 = point light), tube_pitch, tube_yaw, scattering (0..1).",
+            "- Ceiling spotlights: pair a ceiling lamp prop (lamp_c, lamp_g, lamp_i) with a downward spotlight at pitch = -90 (legacy 450), outer_cone_angle = 140, range = 900, intensity = 0.85, casts_shadows = 1, has_sprite = 1, scattering = 1.0.",
+            "- reflectionprobe (RoomMesh2.1 only): 24-vertex / 12-triangle axis-aligned box (440 bytes) driving ReflectionProbe.fx BoxProject IBL (fadeDistance 0.12, 0.1, 0.12). Place one per major room volume.",
+            "",
+            "## Horror Contrast Composition",
+            "- Build rhythmic pools of downward light at doorways and focal props, letting upper walls and corners fall into moody shadow without hitting pure unreadable black.",
+            "- Tint subtly by zone: cool clinical (230 242 255) in LCZ, industrial amber (255 205 155) or emergency red (255 55 55) in HCZ, warm fluorescent (255 240 215) in EZ.",
+        ]),
+        tags: [
+            "lighting",
+            "pbr",
+            "materials",
+            "ormmap",
+            "roughmetalmap",
+            "lightmap",
+            "tube",
+            "spotlight",
+            "reflectionprobe",
+            "emissive",
+            "reactblackout",
+            "normal",
+            "heightmap",
+        ],
+    }
+}
+
+priv fn article_entities_and_doors() -> DocArticle {
+    DocArticle {
+        uri: "docs://cb2/entities-and-doors",
+        title: "CB2 LoadRMesh Entities, Door Format, Keycard Codes, and Safe IDs",
+        summary: "All 11 LoadRMesh() entity classes, 37B door binary payload, ambience 0..11, DoorKeycards value table, and safe addons.jsonc ID ranges.",
+        content: join_lines([
+            "# CB2 Entities, Doors, and Safe ID Ranges (v2.1.5 Verified)",
+            "",
+            "## All 11 LoadRMesh() Entity Classes (uerm.exe)",
+            "1. light: pos(vec3f), range(f32), color('R G B'), intensity(f32) + 134B tail (has_sprite, sprite_scale, casts_shadows, scattering, tube_length, tube_pitch, tube_yaw, 28 zero dwords).",
+            "2. light_fix: identical binary layout to light.",
+            "3. spotlight: pos, range, color, intensity + 146B tail (has_sprite, sprite_scale, casts_shadows, pitch, yaw, outer_cone_angle, scattering, 31 zero dwords).",
+            "4. mesh: static prop in GFX\\Map\\Props\\<model>.b3d (pos, model_name, rot, scale, has_collision, fx, texture_name, + vec3f color_rgb ONLY in RoomMesh2.1). Common props: lamp_g, lamp_c, boxfile, keyboard, officeseat_b, lamp_i, mouse, table_a, monitor.",
+            "5. save_screen: terminal/monitor (pos, 'save_screen.b3d', rot, scale, texture from GFX\\Map\\Screens\\).",
+            "6. waypoint: NPC graph node (pos; standard Y = 32.0, center + exits +-640).",
+            "7. soundemitter: pos(vec3f), sound_id(i32), range(f32 in world units 1.0..10.0). Maps to [room ambience] Ambience0..11.",
+            "8. reflectionprobe: RoomMesh2.1 IBL box (24 verts, 12 tris = 440B).",
+            "9. door: embedded addon door (exactly 37B: pos 12B, rot 12B, start_open 1B, door_type 4B, keycard 4B, keypad_code 4B). DoorType: 0 DEFAULT, 1 ELEVATOR, 2 HEAVY, 3 BIG, 4 OFFICE, 5 WOODEN, 6 FENCE, 7 ONE_SIDED, 8 SCP_914.",
+            "10. screen: deprecated legacy class (triggers runerr/screen.support; use save_screen).",
+            "11. model: deprecated legacy class (triggers runerr/model.support; use mesh).",
+            "",
+            "## DoorKeycards Value Table (uerm.as - NOT Card Level!)",
+            "- 0 = No keycard (KEY_MISC)",
+            "- 2 = Level 0, 3 = Level 1, 4 = Level 2, 5 = Level 3, 6 = Level 4, 7 = Level 5, 1 = Level 6",
+            "- 8 = Key Card Omni, 9 = SCP-005",
+            "- -1 = White Severed Hand, -2 = Black Severed Hand, -3 = Yellow Severed Hand",
+            "- -4 = SCP-860 Key, -5 = Key, -6 = Key 2, -66 = Lost Key",
+            "- Progression checkpoints: LCZ->HCZ uses 5 (Level 3); HCZ->EZ uses 6 (Level 4); SCP-914 uses 4 (Level 2).",
+            "",
+            "## Items and Safe Custom Addon ID Ranges",
+            "- Game items are NEVER stored inside .rmesh; spawn them via companion AngelScript (world.CreateItem).",
+            "- Safe non-colliding IDs in addons.jsonc:",
+            "  playermodels: 40+ (engine limit 1..63)",
+            "  items: 500+ (limit >= 1)",
+            "  objects: 900+ (limit 1..999)",
+            "  playertextures / playerweapontextures: limit 1..127; attaches: 1..511; weapons: 1..255; textures: 1..999; fonts: 16..23.",
+        ]),
+        tags: [
+            "entities",
+            "doors",
+            "keycard",
+            "doorkeycards",
+            "soundemitter",
+            "ambience",
+            "mesh",
+            "save_screen",
+            "reflectionprobe",
+            "waypoint",
+            "ids",
+            "loadrmesh",
+        ],
+    }
+}
+
+priv fn article_delivery_and_scripting() -> DocArticle {
+    DocArticle {
+        uri: "docs://cb2/delivery-and-scripting",
+        title: "CB2 Addon Delivery, rooms.ini, .cbpak, and AngelScript Bridge",
+        summary: "rooms.ini full-stock-merge rule, stock Commonness sums, .cbpak magic 26534/MD5/limits, addons.jsonc markers, and AngelScript hooks.",
+        content: join_lines([
+            "# CB2 Addon Delivery & Companion AngelScript (v2.1.5 Verified)",
+            "",
+            "## rooms.ini Full-Stock-Merge Rule",
+            "- Setting 'roomtemplates' in addons.jsonc COMPLETELY REPLACES Data\\rooms.ini.",
+            "- Always start from a full copy of stock Server\\Data\\rooms.ini and append/edit your sections, otherwise all stock rooms vanish!",
+            "- Mesh Path is relative to GFX\\Map\\ (e.g. ..\\..\\addons\\MyAddon\\rooms\\myroom.rmesh).",
+            "- Custom room textures in .rmesh are relative to GFX\\Map\\Textures\\ (e.g. ..\\..\\..\\addons\\MyAddon\\textures\\tex.png).",
+            "",
+            "## Stock Commonness Sums per (Zone, Shape)",
+            "- Zone 1 (LCZ): Shape 1 = 100, Shape 2 = 320, Shape 2C = 100, Shape 3 = 150, Shape 4 = 140.",
+            "- Zone 2 (HCZ): Shape 1 = 100, Shape 2 = 300, Shape 2C = 120, Shape 3 = 150, Shape 4 = 150.",
+            "- Zone 3 (EZ):  Shape 1 = 100, Shape 2 = 205, Shape 2C = 100, Shape 3 = 145, Shape 4 = 135.",
+            "- Expected spawn share for weight W: W / (S_stock + sum(W_custom)). Measure real counts across 10-20 seeds with probe_map.as.",
+            "",
+            "## .cbpak Binary Archive Format & Delivery",
+            "- Header: int32 magic 26534 (0x000067A6, LE A6 67 00 00).",
+            "- Entries: int32 1, '<relpath>:::<md5_hex>\\r\\n' (UTF-8, lowercase forward slashes, 32-char lowercase MD5), int32 size, raw uncompressed bytes.",
+            "- Terminator: int32 0.",
+            "- Limits: max single file < 256 MiB (268,435,456 B); max volume ~1.33 GiB (1,431,655,765 B, splits to <name>2.cbpak).",
+            "- Blocked: addons.jsonc, *.cbpak, and 40 executable/script/office extensions (exe, dll, bat, cmd, ps1, js, jar, vbs, reg, lnk, pdf, doc*, xls*, ppt*).",
+            "- Update the full-pack MD5 in BOTH Server/addons.jsonc and the HTTP contenturl addons.jsonc, then restart the server.",
+            "- Wrap feature edits in addons.jsonc with marker comments: // [feature] begin ... // [feature] end.",
+            "",
+            "## Companion AngelScript Modules & Verification",
+            "- Isolate room logic in its own .as module with a dedicated namespace (e.g. namespace Room_<section>) and one-line hook in breach.as.",
+            "- Callbacks: WorldLoaded_c = 16, ServerRestart_c = 31 (RegisterEventCallback(16, 'Fn') works without including uerm.as).",
+            "- Map items populate shortly after WorldLoaded: start a 2000-3000 ms one-shot timer (CreateTimerEx) before inspecting or spawning items.",
+            "- Addon rooms have no custom numeric Room.GetIdentifier(); match by rooms.ini section via world.GetRoomByIndex(i) and r.GetName().",
+            "- Change server.mapseed ONLY inside a ServerRestart_c (31) handler. Identical seed + rooms.ini produces an identical map.",
+            "- Compile-check every script with ascompiler.exe (32-bit Win32 PE; requires xvfb-run -a under Wine on Linux due to D3D9 init; emits templog.txt and .asc).",
+            "- Use probe_map.as on a live headless stand to measure room spawn counts, item placement, and door keycards across seeds.",
+        ]),
+        tags: [
+            "delivery",
+            "rooms.ini",
+            "commonness",
+            "cbpak",
+            "md5",
+            "addons.jsonc",
+            "angelscript",
+            "worldloaded",
+            "serverrestart",
+            "ascompiler",
+            "probe_map",
+            "scripting",
+        ],
+    }
+}
+
+priv fn article_aesthetics_guide() -> DocArticle {
+    DocArticle {
+        uri: "docs://cb2/aesthetics-guide",
+        title: "CB2 Horror Level Design and Room Aesthetics Guide",
+        summary: "Zone visual identity (LCZ/HCZ/EZ), doorway sightlines, wall detail breakups, lighting/exposure discipline, and texel density rules.",
+        content: join_lines([
+            "# CB2 Horror Level Design & Aesthetics Guide",
+            "",
+            "## Zone Visual Identity (Never Cross-Contaminate)",
+            "- LCZ (Zone 1): sterile white/off-white concrete (whitewall.png, concretefloor.jpg, ceiling.jpg), tall 544-800 ceilings, cool clinical lighting, clean horizontal trim bands, glass observation panes.",
+            "- HCZ (Zone 2): oppressive dark industrial metal (metal3.jpg, metalfloor.jpg, metal_darker.jpg), tighter 384-544 ceilings or deep maintenance shafts, structural ribs/bulkheads, alpha grates (0,3), heavy pipes, amber/red hazard accents.",
+            "- EZ (Zone 3): abandoned bureaucratic office (officewall.jpg, tilefloor.jpg, ceiling.jpg), 384-417 drop ceilings, warm-dim fluorescent pools, office props (table_a, monitor, keyboard, officeseat_b, boxfile).",
+            "",
+            "## Doorway Sightline Framing",
+            "- Keep a clear >= 256-unit vestibule clearance inside every 192x320 exit at +-1024 so doors and players never snag.",
+            "- Frame each doorway with recessed jambs/headers (16-32 units deep) and a soft overhead pool of light so exits read instantly from across the room.",
+            "- Orient focal props, warning signage, or glass windows along the primary sightline entering from -Z / +Z.",
+            "",
+            "## Wall Detail Breakups (Anti-Boxiness)",
+            "- Break any bare wall run longer than 384 units with pilasters/pillars (32-64 wide, 16-32 relief), baseboards (Y 0..16), dado rails (Y 128..144), ceiling beams/soffits, cable trays, pipes, or recessed alcoves.",
+            "- Use props purposefully: solid collision (has_collision=true) on desks, cabinets, crates; non-colliding (false) on ceiling lamps and high vents.",
+            "- Keep navigable lanes >= 128 units wide connecting all waypoints so NPCs (SCP-173, SCP-049, MTF) never wedge.",
+            "",
+            "## Lighting, Exposure, and Texel Density",
+            "- Avoid pitch-black dead corners: add a subtle low-intensity fill or bounce (intensity 0.25-0.4) so silhouettes and hazards remain legible.",
+            "- Avoid blown-out overexposure: keep overlapping spotlights <= 0.85 intensity, space ceiling fixtures >= 512 units apart, and match lamp mesh color_rgb to its light color (or 0,0,0 for dead fixtures).",
+            "- Maintain consistent texel density (standard UV scale 1.0, world-aligned across adjacent brushes) so trim lines and concrete joints stay continuous.",
+            "- Finish every room with a bounding reflectionprobe box for realistic PBR metal reflections and 1-2 low-range soundemitter nodes (range 2.0-3.5).",
+        ]),
+        tags: [
+            "aesthetics",
+            "horror",
+            "design",
+            "lcz",
+            "hcz",
+            "ez",
+            "sightline",
+            "lighting",
+            "exposure",
+            "texel",
+            "trim",
+            "props",
+            "beauty",
+        ],
+    }
+}
+
+/// Returns all curated CB2 Knowledge Base articles (`docs://cb2/*`).
+pub fn list_articles() -> Vec<DocArticle> {
+    [
+        article_architecture(),
+        article_lighting_pbr(),
+        article_entities_and_doors(),
+        article_delivery_and_scripting(),
+        article_aesthetics_guide(),
+    ]
+}
+
+/// Look up a single Knowledge Base article by exact URI (e.g. `"docs://cb2/architecture"`).
+pub fn get_article(uri: str) -> Option<DocArticle> {
+    let target = uri.trim()
+    let articles = list_articles()
+    for i in 0..articles.len() {
+        let .Some(art) = articles.get_cloned(i) else { continue }
+        if art.uri == target {
+            return .Some(art)
+        }
+    }
+    .None
+}
+
+priv fn article_matches_lower(art: DocArticle, needle_lower: str) -> bool {
+    if std.text.lower(art.title).contains(needle_lower) { return true }
+    if std.text.lower(art.summary).contains(needle_lower) { return true }
+    if std.text.lower(art.content).contains(needle_lower) { return true }
+    if std.text.lower(art.uri).contains(needle_lower) { return true }
+    for i in 0..art.tags.len() {
+        let .Some(tag) = art.tags.get_view(i) else { continue }
+        if std.text.lower(tag).contains(needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+/// Case-insensitive substring search across article title, summary, tags, URI, and content.
+pub fn search_articles(query: str) -> Vec<DocArticle> {
+    let needle = std.text.lower(query.trim())
+    let articles = list_articles()
+    if needle.is_empty() {
+        return articles
+    }
+    let out: Vec<DocArticle> = []
+    for i in 0..articles.len() {
+        let .Some(art) = articles.get_cloned(i) else { continue }
+        if article_matches_lower(art, needle) {
+            out.push(move art)
+        }
+    }
+    out
+}
+
+/// Exact `[room ambience]` table (`Ambience0` .. `Ambience11`) from CB2 v2.1.5 `Data\rooms.ini`.
+pub fn room_ambience_table() -> Vec<AmbienceEntry> {
+    [
+        AmbienceEntry { id: 0, name: "rumble", path: "SFX\\Ambient\\Room ambience\\rumble.ogg" },
+        AmbienceEntry { id: 1, name: "lowdrone", path: "SFX\\Ambient\\Room ambience\\lowdrone.ogg" },
+        AmbienceEntry { id: 2, name: "pulsing", path: "SFX\\Ambient\\Room ambience\\pulsing.ogg" },
+        AmbienceEntry { id: 3, name: "ventilation", path: "SFX\\Ambient\\Room ambience\\ventilation.ogg" },
+        AmbienceEntry { id: 4, name: "drip", path: "SFX\\Ambient\\Room ambience\\drip.ogg" },
+        AmbienceEntry { id: 5, name: "alarm", path: "SFX\\Alarm\\Alarm0.ogg" },
+        AmbienceEntry { id: 6, name: "scp895", path: "SFX\\Ambient\\Room ambience\\895.ogg" },
+        AmbienceEntry { id: 7, name: "fuelpump", path: "SFX\\Ambient\\Room ambience\\fuelpump.ogg" },
+        AmbienceEntry { id: 8, name: "fan", path: "SFX\\Ambient\\Room ambience\\Fan.ogg" },
+        AmbienceEntry { id: 9, name: "servers1", path: "SFX\\Ambient\\Room ambience\\servers1.ogg" },
+        AmbienceEntry { id: 10, name: "scp173_chamber", path: "SFX\\Ambient\\Room ambience\\173chamber.ogg" },
+        AmbienceEntry { id: 11, name: "scp372_cell", path: "SFX\\Ambient\\Room ambience\\372Cell.ogg" },
+    ]
+}
+
+/// Look up an ambience sound entry by index (`0..11`).
+pub fn lookup_ambience(id: i32) -> Option<AmbienceEntry> {
+    let entries = room_ambience_table()
+    for i in 0..entries.len() {
+        let .Some(e) = entries.get_cloned(i) else { continue }
+        if e.id == id {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Exact `DoorKeycards` code table from CB2 v2.1.5 `Breach\include\uerm.as` (`Door.GetKeycard`/`SetKeycard`).
+pub fn keycard_table() -> Vec<KeycardEntry> {
+    [
+        KeycardEntry { code: 0, label: "No Keycard (KEY_MISC)" },
+        KeycardEntry { code: 2, label: "Level 0 Key Card" },
+        KeycardEntry { code: 3, label: "Level 1 Key Card" },
+        KeycardEntry { code: 4, label: "Level 2 Key Card" },
+        KeycardEntry { code: 5, label: "Level 3 Key Card" },
+        KeycardEntry { code: 6, label: "Level 4 Key Card" },
+        KeycardEntry { code: 7, label: "Level 5 Key Card" },
+        KeycardEntry { code: 1, label: "Level 6 Key Card" },
+        KeycardEntry { code: 8, label: "Key Card Omni" },
+        KeycardEntry { code: 9, label: "SCP-005" },
+        KeycardEntry { code: -1, label: "White Severed Hand" },
+        KeycardEntry { code: -2, label: "Black Severed Hand" },
+        KeycardEntry { code: -3, label: "Yellow Severed Hand" },
+        KeycardEntry { code: -4, label: "SCP-860 Key" },
+        KeycardEntry { code: -5, label: "Key" },
+        KeycardEntry { code: -6, label: "Key 2" },
+        KeycardEntry { code: -66, label: "Lost Key" },
+    ]
+}
+
+/// Look up a human-readable keycard label by CB2 `DoorKeycards` integer code.
+pub fn lookup_keycard(code: i32) -> Option<KeycardEntry> {
+    let entries = keycard_table()
+    for i in 0..entries.len() {
+        let .Some(e) = entries.get_cloned(i) else { continue }
+        if e.code == code {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Exact stock CB2 v2.1.5 `Commonness` sums per `(Zone, RoomShape)` from `Data\rooms.ini`.
+pub fn stock_commonness_sum(zone: cbrx.schema.Zone, shape: cbrx.schema.RoomShape) -> i32 {
+    match zone {
+        .Lcz => match shape {
+            .DeadEnd => 100
+            .Hallway => 320
+            .Corner => 100
+            .TJunction => 150
+            .Cross => 140
+            .Custom => 0
+        }
+        .Hcz => match shape {
+            .DeadEnd => 100
+            .Hallway => 300
+            .Corner => 120
+            .TJunction => 150
+            .Cross => 150
+            .Custom => 0
+        }
+        .Ez => match shape {
+            .DeadEnd => 100
+            .Hallway => 205
+            .Corner => 100
+            .TJunction => 145
+            .Cross => 135
+            .Custom => 0
+        }
+        .Other => 0
+    }
+}
+
+/// Estimate the spawn share `weight / (stock_sum + weight)` for a single custom room added to stock `rooms.ini`.
+pub fn estimate_spawn_share(zone: cbrx.schema.Zone, shape: cbrx.schema.RoomShape, weight: i32) -> f64 {
+    if weight <= 0 {
+        return 0.0
+    }
+    let stock = stock_commonness_sum(zone, shape)
+    let denom = stock + weight
+    if denom <= 0 {
+        return 0.0
+    }
+    weight.to_f64() / denom.to_f64()
+}

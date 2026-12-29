@@ -1,0 +1,24 @@
+namespace cbrx.acp
+
+/// Live NDJSON IPC envelope exchanged between the GUI editor and headless/MCP/ACP workers.
+@derive(Show, std.Json)
+pub enum IpcEnvelope {
+    Hello { client: str, protocol_version: u32 }
+    SceneSync { summary_json: str, doc_json: str }
+    GhostPreview { label: str, commands: Vec<cbrx.commands.Command> }
+    HighlightObjects { object_ids: Vec<str>, reason: str }
+    CommitGhost { label: str }
+    RejectGhost { label: str }
+    AuditUpdated { ready_for_cb2: bool, beauty_score: u64, error_count: u64 }
+    Ack { ok: bool, message: str }
+}
+
+/// Encode an `IpcEnvelope` into a single compact NDJSON line (no embedded newlines).
+pub fn encode_ipc_line(msg: IpcEnvelope) -> str {
+    std.json.encode(msg)
+}
+
+/// Decode a single NDJSON line (tolerating surrounding whitespace or trailing `\r\n`) into an `IpcEnvelope`.
+pub fn decode_ipc_line(line: str) -> IpcEnvelope fails { std.json.Bad } {
+    std.json.decode<IpcEnvelope>(line.trim())?
+}

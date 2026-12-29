@@ -1,0 +1,94 @@
+namespace cbrx.cli
+
+test "cli new audit render export convert and cbpak end to end" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let work = "/cli_e2e"
+        std.sys.Fs.make_dir_all(work)?
+
+        let room_json = std.path.join(work, "hcz_corner.cbrx.json")
+        let rc_new = run_cli([
+            "new",
+            room_json.clone(),
+            "--name",
+            "cli_hcz_corner",
+            "--zone",
+            "hcz",
+            "--shape",
+            "2C",
+        ])
+        assert rc_new == 0
+        assert std.sys.Fs.exists(room_json)?
+
+        let rc_audit = run_cli(["audit", room_json.clone(), "--json", "--strict"])
+        assert rc_audit == 0
+
+        let png_out = std.path.join(work, "sheet.png")
+        let rc_render = run_cli([
+            "render",
+            room_json.clone(),
+            "--out",
+            png_out.clone(),
+            "--pass",
+            "lit",
+            "--tile-w",
+            "64",
+            "--tile-h",
+            "48",
+        ])
+        assert rc_render == 0
+        let png_bytes = std.sys.Fs.read(png_out)?
+        assert png_bytes.len() > 64
+        assert png_bytes[0] == 137u8 && png_bytes[1] == 80u8 && png_bytes[2] == 78u8 && png_bytes[3] == 71u8
+
+        let rmesh_out = std.path.join(work, "addon_src/rooms/cli_hcz_corner/cli_hcz_corner.rmesh")
+        let obj_out = std.path.join(work, "cli_hcz_corner.obj")
+        let as_out = std.path.join(work, "room_cli_hcz_corner.as")
+        let rc_export = run_cli([
+            "export",
+            room_json.clone(),
+            "--rmesh",
+            rmesh_out.clone(),
+            "--obj",
+            obj_out.clone(),
+            "--as",
+            as_out.clone(),
+        ])
+        assert rc_export == 0
+        assert std.sys.Fs.exists(rmesh_out)?
+        assert std.sys.Fs.exists(obj_out)?
+        assert std.sys.Fs.exists(as_out)?
+
+        let conv_json = std.path.join(work, "reimported.cbrx.json")
+        let rc_conv = run_cli(["convert", rmesh_out.clone(), conv_json.clone()])
+        assert rc_conv == 0
+        assert std.sys.Fs.exists(conv_json)?
+
+        let pak_dir = std.path.join(work, "addon_src")
+        let pak_out = std.path.join(work, "test_addon.cbpak")
+        let rc_pack = run_cli(["cbpak", "pack", pak_dir, pak_out.clone()])
+        assert rc_pack == 0
+        assert std.sys.Fs.exists(pak_out)?
+
+        let rc_list = run_cli(["cbpak", "list", pak_out.clone()])
+        assert rc_list == 0
+
+        let unpack_dir = std.path.join(work, "unpacked")
+        let rc_unpack = run_cli(["cbpak", "unpack", pak_out, unpack_dir.clone()])
+        assert rc_unpack == 0
+        assert std.sys.Fs.exists(std.path.join(unpack_dir, "rooms/cli_hcz_corner/cli_hcz_corner.rmesh"))?
+    }
+}
+
+test "cli kb and safety guard on protected stock game path" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["version"]) == 0
+        assert run_cli(["kb", "list"]) == 0
+        assert run_cli(["kb", "search", "RoomMesh2.1"]) == 0
+        assert run_cli(["kb", "show", "docs://cb2/architecture"]) == 0
+
+        let fake_game = "/stock_cb2"
+        std.sys.Fs.make_dir_all("/stock_cb2/GFX/Map")?
+        let policy = default_safety_policy("/work", [fake_game])
+        assert policy.is_protected_path("/stock_cb2/GFX/Map/evil.cbrx.json")
+    }
+}

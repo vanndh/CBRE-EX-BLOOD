@@ -1,0 +1,378 @@
+namespace cbrx.ui
+
+/// Active UI localization language (defaults to Russian).
+@derive(Copy, Eq, Show)
+pub enum Lang {
+    Ru
+    En
+}
+
+/// Return Russian or English text according to `lang`.
+pub fn tr(lang: Lang, ru: str, en: str) -> str {
+    match lang {
+        .Ru => ru.clone()
+        .En => en.clone()
+    }
+}
+
+pub fn lang_badge(lang: Lang) -> str {
+    match lang {
+        .Ru => "RU"
+        .En => "EN"
+    }
+}
+
+pub fn mode_label(lang: Lang, mode: UiMode) -> str {
+    match mode {
+        .Beginner => tr(lang, "Новичок", "Beginner")
+        .Pro => tr(lang, "Про", "Pro")
+    }
+}
+
+pub fn zone_short(zone: cbrx.schema.Zone) -> str {
+    match zone {
+        .Lcz => "LCZ"
+        .Hcz => "HCZ"
+        .Ez => "EZ"
+        .Other => "Other"
+    }
+}
+
+pub fn zone_label(lang: Lang, zone: cbrx.schema.Zone) -> str {
+    match zone {
+        .Lcz => tr(lang, "Лёгкая (LCZ)", "Light (LCZ)")
+        .Hcz => tr(lang, "Тяжёлая (HCZ)", "Heavy (HCZ)")
+        .Ez => tr(lang, "Офисная (EZ)", "Entrance (EZ)")
+        .Other => tr(lang, "Особая", "Custom")
+    }
+}
+
+pub fn shape_label(lang: Lang, shape: cbrx.schema.RoomShape) -> str {
+    match shape {
+        .DeadEnd => tr(lang, "Тупик (1)", "Dead End (1)")
+        .Hallway => tr(lang, "Коридор (2)", "Hallway (2)")
+        .Corner => tr(lang, "Угол (2C)", "Corner (2C)")
+        .TJunction => tr(lang, "Т-узел (3)", "T-Junction (3)")
+        .Cross => tr(lang, "Крест (4)", "Cross (4)")
+        .Custom => tr(lang, "Особая", "Custom")
+    }
+}
+
+pub fn layout_label(lang: Lang, layout: ViewLayout) -> str {
+    match layout {
+        .Perspective3D => tr(lang, "3D Вид", "3D View")
+        .TopDown2D => tr(lang, "План 2D", "2D Plan")
+        .QuadView => tr(lang, "4 Окна", "Quad View")
+    }
+}
+
+pub fn shade_label(lang: Lang, shade: ViewShade) -> str {
+    match shade {
+        .Lit => tr(lang, "Свет", "Lit")
+        .Normals => tr(lang, "Нормали", "Normals")
+        .Wireframe => tr(lang, "Сетка", "Wireframe")
+        .Collision => tr(lang, "Коллизия", "Collision")
+    }
+}
+
+pub fn right_tab_label(lang: Lang, tab: RightTab) -> str {
+    match tab {
+        .Audit => tr(lang, "Аудит", "Audit")
+        .AcpDock => tr(lang, "ИИ (ACP)", "AI (ACP)")
+        .Export => tr(lang, "Экспорт", "Export")
+    }
+}
+
+pub fn camera_preset_label(lang: Lang, preset: CameraPreset) -> str {
+    match preset {
+        .Doorway => tr(lang, "Проём", "Doorway")
+        .Center => tr(lang, "Центр", "Center")
+        .Overview => tr(lang, "Обзор 3/4", "Overview 3/4")
+        .TopDown => tr(lang, "Сверху", "Top-Down")
+    }
+}
+
+pub fn quick_element_label(lang: Lang, elem: QuickElement) -> str {
+    match elem {
+        .Box => tr(lang, "Блок", "Console")
+        .Pillar => tr(lang, "Колонна", "Pillar")
+        .Pipe => tr(lang, "Трубы", "Pipe Run")
+        .Trim => tr(lang, "Плинтус", "Wall Trim")
+        .Spotlight => tr(lang, "Лампа-спот", "Spotlight")
+        .TubeLight => tr(lang, "Трубка света", "Tube Light")
+        .Probe => tr(lang, "Отражения", "Refl. Probe")
+        .Prop => tr(lang, "Проп", "Prop")
+    }
+}
+
+pub fn quick_element_hint(lang: Lang, elem: QuickElement) -> str {
+    match elem {
+        .Box => tr(lang, "Технический блок вдоль стены без перекрытия прохода", "Side equipment block clear of doorway paths")
+        .Pillar => tr(lang, "Несущая опора с ритмом для объёма коридора", "Structural support column adding corridor rhythm")
+        .Pipe => tr(lang, "Промышленная труба с фланцами под потолком", "Overhead flanged industrial pipe run")
+        .Trim => tr(lang, "Архитектурный пояс вдоль стены (+детализация)", "Architectural wall trim strip (+detail score)")
+        .Spotlight => tr(lang, "Потолочный прожектор CB2 с тенью", "Ceiling CB2 spotlight casting soft shadows")
+        .TubeLight => tr(lang, "Люминесцентная PBR-трубка RoomMesh2.1", "RoomMesh2.1 fluorescent PBR tube light")
+        .Probe => tr(lang, "Объём IBL-отражений для Deferred PBR", "IBL reflection volume for Deferred PBR")
+        .Prop => tr(lang, "Модель из GFX/Map/Props (шкаф, лампа, ящик)", "Model from GFX/Map/Props (cabinet, lamp, crate)")
+    }
+}
+
+pub fn lighting_preset_label(lang: Lang, preset: str) -> str {
+    if preset == "lcz_sterile" {
+        return tr(lang, "LCZ Стерильный", "LCZ Sterile")
+    }
+    if preset == "hcz_emergency_red" {
+        return tr(lang, "HCZ Тревога", "HCZ Red Alert")
+    }
+    if preset == "ez_dim_office" {
+        return tr(lang, "EZ Офис", "EZ Dim Office")
+    }
+    tr(lang, "Блэкаут", "Breach Blackout")
+}
+
+pub fn acp_preset_label(preset: AcpPreset) -> str {
+    match preset {
+        .OpenCode => "OpenCode"
+        .ClaudeCode => "Claude Code"
+        .GeminiCli => "Gemini CLI"
+    }
+}
+
+pub fn acp_preset_command(preset: AcpPreset) -> str {
+    match preset {
+        .OpenCode => "opencode acp"
+        .ClaudeCode => "claude-agent-acp"
+        .GeminiCli => "gemini --experimental-acp"
+    }
+}
+
+pub fn acp_phase_label(lang: Lang, phase: cbrx.acp.AcpPhase) -> str {
+    match phase {
+        .Disconnected => tr(lang, "Отключён", "Disconnected")
+        .Initializing => tr(lang, "Подключение...", "Connecting...")
+        .Ready => tr(lang, "Готов", "Ready")
+        .Prompting => tr(lang, "Выполняет...", "Running...")
+        .AwaitingPermission => tr(lang, "Ждёт подтверждения", "Awaiting Approval")
+    }
+}
+
+pub fn quick_prompt_label(lang: Lang, idx: u64) -> str {
+    if idx == 0 {
+        return tr(lang, "Добавить трубы и молдинг", "Add pipes & wall trim")
+    }
+    if idx == 1 {
+        return tr(lang, "Настроить хоррор-свет", "Tune horror lighting")
+    }
+    tr(lang, "Проверить проёмы и вейпоинты", "Audit doorways & waypoints")
+}
+
+pub fn quick_prompt_body(lang: Lang, idx: u64) -> str {
+    if idx == 0 {
+        return tr(
+            lang,
+            "Добавь промышленные трубы под потолок и архитектурный молдинг вдоль стен, не перекрывая 192x320 проёмы.",
+            "Add overhead industrial pipes and wall trim along side walls without obstructing 192x320 doorways.",
+        )
+    }
+    if idx == 1 {
+        return tr(
+            lang,
+            "Сделай атмосферное освещение SCP: CB2 с контрастом, тенями и рабочим reflectionprobe.",
+            "Tune moody SCP: CB2 lighting with clear contrast, shadows, and a valid reflectionprobe.",
+        )
+    }
+    tr(
+        lang,
+        "Проверь все 192x320 проёмы, границы ячейки 2048x2048 и связность вейпоинтов NPC.",
+        "Audit all 192x320 doorways, 2048x2048 cell boundaries, and NPC waypoint connectivity.",
+    )
+}
+
+pub fn target_label(target: cbrx.schema.RmeshTarget) -> str {
+    match target {
+        .RoomMesh21 => "RoomMesh2.1 (CB2 PBR)"
+        .RoomMesh2 => "RoomMesh2 (UER)"
+        .LegacyRoomMesh => "RoomMesh (Legacy)"
+    }
+}
+
+pub fn export_kind_label(lang: Lang, kind: ExportKind) -> str {
+    match kind {
+        .CbrxJson => tr(lang, "Проект .cbrx.json", "Project .cbrx.json")
+        .Rmesh => tr(lang, "Собрать .rmesh (CB2)", "Export .rmesh (CB2)")
+        .Obj => tr(lang, "Экспорт .obj", "Export .obj")
+        .AngelScript => tr(lang, "Скрипт спавна .as", "Companion .as Script")
+        .ContactSheetPng => tr(lang, "Превью 3x2 .png", "3x2 Contact Sheet .png")
+    }
+}
+
+pub fn severity_label(lang: Lang, sev: cbrx.audit.Severity) -> str {
+    match sev {
+        .Error => tr(lang, "ОШИБКА", "ERROR")
+        .Warning => tr(lang, "ПРЕДУПР.", "WARN")
+        .Aesthetic => tr(lang, "СОВЕТ", "STYLE")
+    }
+}
+
+pub fn checklist_step_title(lang: Lang, step: u64) -> str {
+    if step == 0 {
+        return tr(lang, "1. Геометрия в ячейке 2048x2048", "1. Geometry fits 2048x2048 cell")
+    }
+    if step == 1 {
+        return tr(lang, "2. Проёмы 192x320 и вейпоинты", "2. 192x320 doorways & waypoints")
+    }
+    if step == 2 {
+        return tr(lang, "3. Свет CB2 и ReflectionProbe", "3. CB2 lighting & ReflectionProbe")
+    }
+    if step == 3 {
+        return tr(lang, "4. Нет блокирующих ошибок", "4. Zero blocking audit errors")
+    }
+    tr(lang, "5. Безопасная папка экспорта", "5. Safe non-game export folder")
+}
+
+/// Returns true when an audit issue code has a one-click undoable Auto-Fix action.
+pub fn is_auto_fixable_issue(code: str) -> bool {
+    code == "MISSING_REFLECTION_PROBE"
+        || code == "NO_LIGHTS"
+        || code == "DARK_CORNERS"
+        || code == "OVEREXPOSED"
+        || code == "FLAT_LIGHTING"
+        || code == "LOW_VISUAL_DETAIL"
+        || code == "MISSING_CENTER_WAYPOINT"
+        || code == "EMPTY_ROOM"
+        || code == "UNKNOWN_SOUND_ID"
+        || code == "BAD_SECTION_NAME"
+}
+
+/// Return beginner-friendly localized `(message, fix_hint)` for an audit issue.
+pub fn audit_issue_text(lang: Lang, iss: cbrx.audit.AuditIssue) -> (str, str) {
+    let c = iss.code
+    if c == "EMPTY_ROOM" {
+        return (
+            tr(lang, "Комната пуста: нет стен, пола и потолка.", "Room is empty: no walls, floor, or ceiling."),
+            tr(lang, "Нажмите «Исправить» или создайте комнату в Мастере.", "Click Auto-Fix or create a room in the Room Wizard."),
+        )
+    }
+    if c == "INVALID_BRUSH" {
+        return (
+            tr(lang, "Найден повреждённый блок геометрии (незамкнутый объём).", "Found a degenerate brush with invalid geometry."),
+            tr(lang, "Удалите проблемный блок или откатите действие через Undo.", "Delete the selected brush or undo the last edit."),
+        )
+    }
+    if c == "Z_FIGHTING" {
+        return (
+            tr(lang, "Две поверхности совпадают в одной плоскости (мерцание текстур).", "Two surfaces overlap in the same plane (texture flickering)."),
+            tr(lang, "Сдвиньте один из блоков на пару юнитов в режиме Про.", "Nudge one of the overlapping brushes by a few units in Pro mode."),
+        )
+    }
+    if c == "BRUSH_OVERLAP" {
+        return (
+            tr(lang, "Два твёрдых блока пересекаются друг с другом.", "Two solid brushes intersect each other."),
+            tr(lang, "Сместите или удалите лишний блок, чтобы избежать застревания.", "Move or delete one brush to keep collision clean."),
+        )
+    }
+    if c == "CELL_OVERFLOW" {
+        return (
+            tr(lang, "Комната выходит за пределы ячейки CB2 (2048x2048).", "Room extends outside the canonical 2048x2048 CB2 cell."),
+            tr(lang, "Сдвиньте выступающие блоки внутрь жёлтой рамки.", "Move protruding brushes back inside the amber cell boundary."),
+        )
+    }
+    if c == "BAD_SECTION_NAME" {
+        return (
+            tr(lang, "Недопустимые символы в имени комнаты для rooms.ini.", "Room section name contains characters invalid for rooms.ini."),
+            tr(lang, "Нажмите «Исправить», чтобы очистить имя секции.", "Click Auto-Fix to sanitize the room section name."),
+        )
+    }
+    if c == "FLOOR_MISALIGNED" {
+        return (
+            tr(lang, "Пол комнаты смещён относительно стандартного уровня Y = 0.", "Room floor is misaligned from the standard Y = 0 seam."),
+            tr(lang, "Выровняйте пол по Y = 0, чтобы стыки коридоров CB2 совпадали.", "Align floor height to Y = 0 so CB2 corridors connect cleanly."),
+        )
+    }
+    if c == "UNKNOWN_SOUND_ID" {
+        return (
+            tr(lang, "Указан неизвестный индекс эмбиент-звука (вне 0..11).", "Sound emitter uses an unknown ambience ID (outside 0..11)."),
+            tr(lang, "Нажмите «Исправить», чтобы добавить корректный звук зоны.", "Click Auto-Fix to add a valid CB2 ambient sound emitter."),
+        )
+    }
+    if c == "COMPANION_AS_NEEDED" {
+        return (
+            tr(lang, "В комнате есть предметы спавна — для CB2 нужен скрипт .as.", "Room has item spawns that require a companion .as script."),
+            tr(lang, "Во вкладке «Экспорт» сохраните «Скрипт спавна .as».", "Export the companion .as script from the Export tab."),
+        )
+    }
+    if c == "DOORWAY_BLOCKED" {
+        return (
+            tr(lang, "Дверной проём 192x320 перекрыт геометрией — игрок не пройдёт.", "A 192x320 doorway is blocked by geometry."),
+            tr(lang, "Нажмите «Камера», выберите мешающий блок и удалите или сдвиньте его.", "Click Focus, select the blocking brush, and move or delete it."),
+        )
+    }
+    if c == "MISSING_EXIT_WAYPOINT" {
+        return (
+            tr(lang, "У одного из выходов отсутствует вейпоинт для NPC.", "An exit doorway is missing an NPC navigation waypoint."),
+            tr(lang, "Пересоздайте каркас в Мастере комнаты, чтобы расставить точки.", "Rebuild the room shell in the Wizard to restore exit waypoints."),
+        )
+    }
+    if c == "WAYPOINTS_DISCONNECTED" {
+        return (
+            tr(lang, "Вейпоинты NPC не связаны между собой — боты застрянут.", "NPC waypoints are disconnected — bots cannot path through."),
+            tr(lang, "Освободите проход между точками или добавьте центральный вейпоинт.", "Clear obstacles between exits or add a central waypoint."),
+        )
+    }
+    if c == "MISSING_CENTER_WAYPOINT" {
+        return (
+            tr(lang, "В центре комнаты нет навигационного вейпоинта для NPC.", "No central NPC navigation waypoint near the room center."),
+            tr(lang, "Нажмите «Исправить», чтобы поставить вейпоинт в центре.", "Click Auto-Fix to place a center navigation waypoint."),
+        )
+    }
+    if c == "NO_LIGHTS" {
+        return (
+            tr(lang, "В комнате нет источников света — в CB2 будет полная темнота.", "Room has no lights — CB2 Deferred PBR will render pitch black."),
+            tr(lang, "Нажмите «Исправить» или выберите пресет освещения слева.", "Click Auto-Fix or pick an atmosphere preset on the left."),
+        )
+    }
+    if c == "MISSING_REFLECTION_PROBE" {
+        return (
+            tr(lang, "Нет зонда отражений (ReflectionProbe) для PBR-материалов CB2.", "Missing ReflectionProbe for RoomMesh2.1 PBR reflections."),
+            tr(lang, "Нажмите «Исправить», чтобы добавить объём отражений по комнате.", "Click Auto-Fix to add a room-spanning ReflectionProbe."),
+        )
+    }
+    if c == "DARK_CORNERS" {
+        return (
+            tr(lang, "Слишком много тёмных углов (>35% площади в глубокой тени).", "Too many dark corners (>35% of walkable area in deep shadow)."),
+            tr(lang, "Нажмите «Исправить», чтобы добавить мягкую подсветку.", "Click Auto-Fix to add balanced fill lighting."),
+        )
+    }
+    if c == "OVEREXPOSED" {
+        return (
+            tr(lang, "Комната пересвечена — яркость ламп теряет атмосферу хоррора.", "Room is overexposed — bright highlights wash out horror mood."),
+            tr(lang, "Нажмите «Исправить», чтобы применить сбалансированный пресет света.", "Click Auto-Fix to apply a balanced zone lighting preset."),
+        )
+    }
+    if c == "FLAT_LIGHTING" {
+        return (
+            tr(lang, "Освещение слишком ровное — не хватает светотеневого контраста.", "Lighting is too flat — lacks moody horror contrast."),
+            tr(lang, "Нажмите «Исправить», чтобы добавить направленный спот с тенью.", "Click Auto-Fix to add a directional shadow-casting spotlight."),
+        )
+    }
+    if c == "ZONE_PALETTE_MISMATCH" {
+        return (
+            tr(lang, "Текстуры не соответствуют выбранной зоне (LCZ / HCZ / EZ).", "Room textures do not match the selected CB2 zone palette."),
+            tr(lang, "Используйте текстуры своей зоны или переключите зону в Мастере.", "Use textures matching the zone or recreate in the Wizard."),
+        )
+    }
+    if c == "STRETCHED_UV" {
+        return (
+            tr(lang, "На одном из блоков растянуты текстуры (UV-масштаб).", "A brush has stretched or non-uniform texture UV scale."),
+            tr(lang, "Нажмите «Камера», чтобы осмотреть проблемный блок.", "Click Focus to inspect the brush with stretched UVs."),
+        )
+    }
+    if c == "LOW_VISUAL_DETAIL" {
+        return (
+            tr(lang, "Комната выглядит пустоватой — мало архитектурных деталей и пропов.", "Room looks bare — add architectural detail and props."),
+            tr(lang, "Нажмите «Исправить», чтобы добавить трубы, плинтус и проп.", "Click Auto-Fix to add overhead pipes, wall trim, and a prop."),
+        )
+    }
+    (iss.message.clone(), iss.suggested_fix.clone())
+}

@@ -1,0 +1,452 @@
+namespace cbrx.schema
+
+/// Schema version for `.cbrx.json` source room documents.
+pub const SCHEMA_VERSION: u32 = 1
+
+/// SCP: Containment Breach 2 room connection shape (`rooms.ini` `Shape`).
+@derive(Copy, Eq, Show, std.Json)
+pub enum RoomShape {
+    /// 1 exit: -Z
+    DeadEnd
+    /// 2 exits: +Z, -Z
+    Hallway
+    /// 2 exits: +X, -Z
+    Corner
+    /// 3 exits: +X, -X, -Z
+    TJunction
+    /// 4 exits: +X, -X, +Z, -Z
+    Cross
+    /// Special / unique room (e.g. SCP chamber, gate, intro)
+    Custom
+}
+
+/// SCP: Containment Breach 2 facility zone (`rooms.ini` `Zone1`).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Zone {
+    /// Zone 1: Light Containment Zone (white concrete, typical ceiling 800)
+    Lcz
+    /// Zone 2: Heavy Containment Zone (dark metal, typical ceiling 384)
+    Hcz
+    /// Zone 3: Entrance Zone (offices, typical ceiling 417)
+    Ez
+    /// Surface / Pocket Dimension / Custom
+    Other
+}
+
+/// Cardinal side of a 2048x2048 CB2 room cell.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Side {
+    /// +Z boundary (z = +1024)
+    North
+    /// -Z boundary (z = -1024)
+    South
+    /// +X boundary (x = +1024)
+    East
+    /// -X boundary (x = -1024)
+    West
+}
+
+/// Export target flavor for `.rmesh`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RmeshTarget {
+    /// CB2 v2.1.5 Deferred PBR (header "RoomMesh2.1", mesh color_rgb, reflectionprobe, tube light)
+    RoomMesh21
+    /// CB2 / UER v2 (header "RoomMesh2", without mesh color_rgb or reflectionprobe)
+    RoomMesh2
+    /// Legacy SCP: CB 1.3.11 ("RoomMesh")
+    LegacyRoomMesh
+}
+
+/// Texture UV projection & material properties for a brush face.
+@derive(Show, std.Json)
+pub struct FaceMaterial {
+    /// Texture filename (e.g. "whitewall.png", "concretefloor.jpg", or addon relative path)
+    pub texture: str = "whitewall.png"
+    /// Texture flags: false = opaque (slots 1,1), true = alpha/glass/grate (slots 0,3)
+    pub alpha: bool = false
+    /// Tool texture role: "", "remove_face", "invisible_collision", "block_light"
+    pub tool_role: str = ""
+    /// Planar UV U-axis (world space)
+    pub u_axis: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    /// Planar UV V-axis (world space)
+    pub v_axis: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub u_shift: f64 = 0.0
+    pub v_shift: f64 = 0.0
+    pub u_scale: f64 = 1.0
+    pub v_scale: f64 = 1.0
+    pub rotation: f64 = 0.0
+}
+
+/// One convex half-space face of a CSG brush.
+@derive(Show, std.Json)
+pub struct BrushFace {
+    pub plane: cbrx.math.Plane
+    pub material: FaceMaterial = FaceMaterial {}
+}
+
+/// Convex CSG solid (stored as half-spaces so CSG ops remain exact and lossless).
+@derive(Show, std.Json)
+pub struct Brush {
+    pub id: str
+    pub name: str = ""
+    pub group: str = "architecture"
+    pub tags: Vec<str> = []
+    pub visible: bool = true
+    pub locked: bool = false
+    pub solid_collision: bool = true
+    pub faces: Vec<BrushFace> = []
+}
+
+/// Raw triangle mesh surface (for imported `.rmesh` / `.b3d` / `.x` geometry preserved verbatim).
+@derive(Copy, Show, std.Json)
+pub struct RawVertex {
+    pub pos: cbrx.math.Vec3
+    pub uv: cbrx.math.Vec2
+    pub normal: cbrx.math.Vec3
+}
+
+@derive(Show, std.Json)
+pub struct RawSurface {
+    pub id: str
+    pub name: str = ""
+    pub texture: str = "whitewall.png"
+    pub alpha: bool = false
+    pub collision: bool = true
+    pub vertices: Vec<RawVertex> = []
+    /// Triangle index triples: length is 3 * triangle_count.
+    pub indices: Vec<u32> = []
+}
+
+/// Point or Tube light (`light` / `light_fix` in RoomMesh2 / RoomMesh2.1).
+@derive(Show, std.Json)
+pub struct PointLightData {
+    pub range: f64 = 600.0
+    pub color: cbrx.math.ColorRgb = cbrx.math.ColorRgb { r: 255.0, g: 255.0, b: 255.0 }
+    pub intensity: f64 = 0.75
+    pub has_sprite: bool = false
+    pub sprite_scale: f64 = 1.0
+    pub casts_shadows: bool = false
+    pub scattering: f64 = 0.5
+    /// Non-zero activates PBR Tube Light in CB2 RoomMesh2.1 (`#ifdef TUBE` in PBR.fx).
+    pub tube_length: f64 = 0.0
+    pub tube_pitch: f64 = 0.0
+    pub tube_yaw: f64 = 0.0
+    pub is_fix: bool = false
+}
+
+/// Spotlight (`spotlight` in RoomMesh2 / RoomMesh2.1; ceiling lamps point downward with pitch=-90).
+@derive(Show, std.Json)
+pub struct SpotlightData {
+    pub range: f64 = 900.0
+    pub color: cbrx.math.ColorRgb = cbrx.math.ColorRgb { r: 255.0, g: 255.0, b: 255.0 }
+    pub intensity: f64 = 0.85
+    pub has_sprite: bool = true
+    pub sprite_scale: f64 = 1.0
+    pub casts_shadows: bool = true
+    pub pitch: f64 = -90.0
+    pub yaw: f64 = 0.0
+    pub outer_cone_angle: f64 = 140.0
+    pub scattering: f64 = 1.0
+}
+
+/// Static prop model (`mesh` in RoomMesh2 / RoomMesh2.1).
+@derive(Show, std.Json)
+pub struct PropMeshData {
+    /// Model stem in `GFX/Map/Props` (e.g. "lamp_c", "cabinet_a", "crate1").
+    pub model_name: str
+    pub rotation: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub scale: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub has_collision: bool = true
+    pub fx: i32 = 0
+    /// Optional override texture path (e.g. "GFX\\Map\\Textures\\label005.png").
+    pub texture_name: str = ""
+    /// EntityColor RGB (0..255) written in RoomMesh2.1 (`emissivecolor = 1`).
+    pub color: cbrx.math.ColorRgb = cbrx.math.ColorRgb { r: 255.0, g: 255.0, b: 255.0 }
+}
+
+/// Terminal / monitor screen (`save_screen` in RoomMesh2 / RoomMesh2.1).
+@derive(Show, std.Json)
+pub struct SaveScreenData {
+    pub model_name: str
+    pub rotation: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub scale: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub texture_name: str = ""
+}
+
+/// Positional ambient sound emitter (`soundemitter` in RoomMesh2 / RoomMesh2.1).
+@derive(Copy, Show, std.Json)
+pub struct SoundEmitterData {
+    /// Ambience index from `[room ambience]` in `rooms.ini` (0..11).
+    pub sound_id: i32 = 0
+    pub range: f64 = 512.0
+}
+
+/// IBL Reflection Probe box (`reflectionprobe` in RoomMesh2.1: 24 verts / 12 tris).
+@derive(Copy, Show, std.Json)
+pub struct ReflectionProbeData {
+    /// Axis-aligned volume box bounds in room space.
+    pub bounds: cbrx.math.Aabb
+}
+
+/// Embedded door entity (`door` in RoomMesh2 / RoomMesh2.1 addons: 37B).
+@derive(Copy, Show, std.Json)
+pub struct DoorData {
+    pub rotation: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub start_open: bool = false
+    /// `DoorType` enum value (0 = normal, 1 = big, 2 = heavy, 3 = elevator, etc.).
+    pub door_type: i32 = 0
+    /// `DoorKeycards` value from `uerm.as` (0=none, 2=L0, 3=L1, 4=L2, 5=L3, 6=L4, 7=L5, 8=Omni).
+    pub keycard: i32 = 0
+    /// 0 for no keypad, or 4-digit code (e.g. 1234).
+    pub keypad_code: i32 = 0
+}
+
+/// Item spawner (exported via companion AngelScript module, never inside `.rmesh`).
+@derive(Show, std.Json)
+pub struct ItemSpawnData {
+    /// Engine template name (e.g. "Level 1 Key Card", "First Aid Kit", "Battery").
+    pub item_template: str
+    pub rotation: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub spawn_chance: f64 = 1.0
+}
+
+/// Custom user-defined entity (CBRE-EX JSON entity compatibility + AI metadata).
+@derive(Show, std.Json)
+pub struct CustomEntityData {
+    pub classname: str
+    pub properties: Vec<KeyValue> = []
+}
+
+@derive(Show, std.Json)
+pub struct KeyValue {
+    pub key: str
+    pub value: str
+}
+
+/// Unified entity payload enum covering all verified CB2 entity types + editor helpers.
+@derive(Show, std.Json)
+pub enum EntityKind {
+    Light(PointLightData)
+    Spotlight(SpotlightData)
+    PropMesh(PropMeshData)
+    SaveScreen(SaveScreenData)
+    Waypoint
+    SoundEmitter(SoundEmitterData)
+    ReflectionProbe(ReflectionProbeData)
+    Door(DoorData)
+    ItemSpawn(ItemSpawnData)
+    Custom(CustomEntityData)
+}
+
+@derive(Show, std.Json)
+pub struct Entity {
+    pub id: str
+    pub name: str = ""
+    pub group: str = "entities"
+    pub tags: Vec<str> = []
+    pub pos: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub kind: EntityKind
+}
+
+/// Named semantic anchor (e.g. "doorway_south", "center_floor", "alcove_east")
+/// so AI agents can place objects relative to room landmarks without raw math.
+@derive(Show, std.Json)
+pub struct Anchor {
+    pub name: str
+    pub pos: cbrx.math.Vec3
+    pub forward: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    pub up: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub tags: Vec<str> = []
+}
+
+/// `rooms.ini` metadata embedded right in the room source document.
+@derive(Show, std.Json)
+pub struct RoomIniMeta {
+    pub section_name: str = "custom_room_lcz"
+    pub descr: str = "Custom CB2 room created with CBRE-EX-BLOOD."
+    pub shape: RoomShape = .Hallway
+    pub zone: Zone = .Lcz
+    pub commonness: i32 = 30
+    pub disable_decals: i32 = 0
+    pub disable_overlap_check: bool = false
+    pub special_clip: bool = false
+    /// Addon folder name under `Server/addons/<addon_name>/`
+    pub addon_name: str = "CustomAddon"
+}
+
+/// Root `.cbrx.json` source document (single source of truth for GUI, CLI, MCP, and ACP).
+@derive(Show, std.Json)
+pub struct RoomDocument {
+    pub schema_version: u32 = SCHEMA_VERSION
+    pub meta: RoomIniMeta = RoomIniMeta {}
+    pub target: RmeshTarget = .RoomMesh21
+    pub ceiling_height: f64 = cbrx.math.CEILING_LCZ_DEFAULT
+    pub brushes: Vec<Brush> = []
+    pub raw_surfaces: Vec<RawSurface> = []
+    pub entities: Vec<Entity> = []
+    pub anchors: Vec<Anchor> = []
+    pub next_id: u64 = 1
+}
+
+pub fn RoomShape.to_ini_str(s: RoomShape) -> str {
+    match s {
+        .DeadEnd => "1"
+        .Hallway => "2"
+        .Corner => "2C"
+        .TJunction => "3"
+        .Cross => "4"
+        .Custom => "1"
+    }
+}
+
+pub fn RoomShape.from_ini_str(s: str) -> RoomShape {
+    let t = s.trim()
+    if t == "1" { return .DeadEnd }
+    if t == "2" { return .Hallway }
+    if t == "2C" || t == "2c" { return .Corner }
+    if t == "3" { return .TJunction }
+    if t == "4" { return .Cross }
+    .Custom
+}
+
+/// Canonical CB2 doorway exit sides for each `RoomShape`.
+pub fn RoomShape.exit_sides(s: RoomShape) -> Vec<Side> {
+    match s {
+        .DeadEnd => [.South]
+        .Hallway => [.North, .South]
+        .Corner => [.East, .South]
+        .TJunction => [.East, .West, .South]
+        .Cross => [.East, .West, .North, .South]
+        .Custom => []
+    }
+}
+
+pub fn Side.exit_center(s: Side) -> cbrx.math.Vec3 {
+    match s {
+        .North => cbrx.math.Vec3.new(0.0, 0.0, cbrx.math.CELL_HALF)
+        .South => cbrx.math.Vec3.new(0.0, 0.0, -cbrx.math.CELL_HALF)
+        .East => cbrx.math.Vec3.new(cbrx.math.CELL_HALF, 0.0, 0.0)
+        .West => cbrx.math.Vec3.new(-cbrx.math.CELL_HALF, 0.0, 0.0)
+    }
+}
+
+pub fn Side.waypoint_pos(s: Side) -> cbrx.math.Vec3 {
+    let d = cbrx.math.WAYPOINT_EXIT_DIST
+    let y = cbrx.math.WAYPOINT_Y
+    match s {
+        .North => cbrx.math.Vec3.new(0.0, y, d)
+        .South => cbrx.math.Vec3.new(0.0, y, -d)
+        .East => cbrx.math.Vec3.new(d, y, 0.0)
+        .West => cbrx.math.Vec3.new(-d, y, 0.0)
+    }
+}
+
+pub fn Side.inward_normal(s: Side) -> cbrx.math.Vec3 {
+    match s {
+        .North => cbrx.math.Vec3.new(0.0, 0.0, -1.0)
+        .South => cbrx.math.Vec3.new(0.0, 0.0, 1.0)
+        .East => cbrx.math.Vec3.new(-1.0, 0.0, 0.0)
+        .West => cbrx.math.Vec3.new(1.0, 0.0, 0.0)
+    }
+}
+
+pub fn Side.name(s: Side) -> str {
+    match s {
+        .North => "north"
+        .South => "south"
+        .East => "east"
+        .West => "west"
+    }
+}
+
+pub fn Zone.to_ini_int(z: Zone) -> i32 {
+    match z {
+        .Lcz => 1
+        .Hcz => 2
+        .Ez => 3
+        .Other => 0
+    }
+}
+
+pub fn Zone.default_ceiling(z: Zone) -> f64 {
+    match z {
+        .Lcz => cbrx.math.CEILING_LCZ_DEFAULT
+        .Hcz => cbrx.math.CEILING_HCZ_DEFAULT
+        .Ez => cbrx.math.CEILING_EZ_DEFAULT
+        .Other => 384.0
+    }
+}
+
+pub fn Zone.default_wall_tex(z: Zone) -> str {
+    match z {
+        .Lcz => "whitewall.png"
+        .Hcz => "metal3.jpg"
+        .Ez => "officewall.jpg"
+        .Other => "concretewall.jpg"
+    }
+}
+
+pub fn Zone.default_floor_tex(z: Zone) -> str {
+    match z {
+        .Lcz => "concretefloor.jpg"
+        .Hcz => "metalfloor.jpg"
+        .Ez => "tilefloor.jpg"
+        .Other => "concretefloor.jpg"
+    }
+}
+
+pub fn Zone.default_ceiling_tex(z: Zone) -> str {
+    match z {
+        .Lcz => "ceiling.jpg"
+        .Hcz => "metal_darker.jpg"
+        .Ez => "ceiling.jpg"
+        .Other => "ceiling.jpg"
+    }
+}
+
+pub fn RoomDocument.new(name: str, zone: Zone, shape: RoomShape) -> RoomDocument {
+    RoomDocument {
+        schema_version: SCHEMA_VERSION,
+        meta: RoomIniMeta {
+            section_name: name.clone(),
+            shape,
+            zone,
+        },
+        target: .RoomMesh21,
+        ceiling_height: zone.default_ceiling(),
+    }
+}
+
+pub fn RoomDocument.alloc_id(mut doc: RoomDocument, prefix: str) -> str {
+    let n = doc.next_id
+    doc.next_id += 1
+    "${prefix}_${n}"
+}
+
+pub fn RoomDocument.to_json_pretty(doc: RoomDocument) -> str fails { std.json.Bad } {
+    let raw = std.json.encode(doc)
+    std.json.format_pretty(raw)?
+}
+
+pub fn RoomDocument.from_json(raw: str) -> RoomDocument fails { std.json.Bad } {
+    std.json.decode<RoomDocument>(raw)?
+}
+
+test "room document json round-trip" {
+    let doc = RoomDocument.new("my_hcz_corner", .Hcz, .Corner)
+    let id = doc.alloc_id("ent")
+    doc.entities.push(Entity {
+        id,
+        name: "ceiling_spot_1",
+        pos: cbrx.math.Vec3.new(0.0, 360.0, 0.0),
+        kind: .Spotlight(SpotlightData { range: 900.0, intensity: 0.85 }),
+    })
+    let json_text = doc.to_json_pretty()?
+    let decoded = RoomDocument.from_json(json_text)?
+    assert decoded.schema_version == SCHEMA_VERSION
+    assert decoded.meta.section_name == "my_hcz_corner"
+    assert decoded.meta.shape == .Corner
+    assert decoded.meta.zone == .Hcz
+    assert decoded.entities.len() == 1
+    assert decoded.next_id == 2
+}

@@ -1,0 +1,725 @@
+namespace cbrx.ui
+
+priv fn col_bg_root() -> ui.Color { ui.Color.srgb(16u8, 18u8, 22u8, 1.0) }
+priv fn col_bg_panel() -> ui.Color { ui.Color.srgb(23u8, 26u8, 32u8, 1.0) }
+priv fn col_bg_card() -> ui.Color { ui.Color.srgb(30u8, 34u8, 42u8, 1.0) }
+priv fn col_bg_viewport() -> ui.Color { ui.Color.srgb(13u8, 15u8, 19u8, 1.0) }
+priv fn col_border() -> ui.Color { ui.Color.srgb(52u8, 59u8, 72u8, 1.0) }
+priv fn col_ink() -> ui.Color { ui.Color.srgb(232u8, 236u8, 242u8, 1.0) }
+priv fn col_muted() -> ui.Color { ui.Color.srgb(148u8, 158u8, 174u8, 1.0) }
+priv fn col_accent() -> ui.Color { ui.Color.srgb(240u8, 166u8, 56u8, 1.0) }
+priv fn col_ok() -> ui.Color { ui.Color.srgb(68u8, 212u8, 134u8, 1.0) }
+priv fn col_warn() -> ui.Color { ui.Color.srgb(244u8, 186u8, 66u8, 1.0) }
+priv fn col_danger() -> ui.Color { ui.Color.srgb(238u8, 86u8, 86u8, 1.0) }
+priv fn col_cyan() -> ui.Color { ui.Color.srgb(72u8, 208u8, 228u8, 1.0) }
+
+priv fn chip_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let bg = if active { ui.Color.srgb(62u8, 48u8, 24u8, 1.0) } else { ui.Color.srgb(34u8, 39u8, 48u8, 1.0) }
+    let hover_bg = if active { ui.Color.srgb(84u8, 64u8, 30u8, 1.0) } else { ui.Color.srgb(46u8, 52u8, 64u8, 1.0) }
+    let bd = if active { col_accent() } else { col_border() }
+    let fg = if active { col_accent() } else { col_ink() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover_bg),
+        pressed_bg: .Some(ui.Color.srgb(92u8, 70u8, 34u8, 1.0)),
+        border: .Some(bd),
+        border_w: 1.0,
+        color: .Some(fg),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        radius: 5.0,
+        pad: ui.Insets.xy(7.0, 4.0),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn truncate_ascii(raw: str, max_len: u64) -> str {
+    if raw.len() <= max_len || max_len < 4u64 {
+        return raw.clone()
+    }
+    let b = std.text.Builder.new()
+    let cut = max_len - 2u64
+    for i in 0u64..cut {
+        b.push_byte(raw.byte(i))
+    }
+    b.push_byte(46u8)
+    b.push_byte(46u8)
+    b.finish()
+}
+
+priv fn section_title(mut v: ui.View<Msg>, key: str, icon: IconKind, title: str) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        color: .Some(col_ink()),
+    })
+    v.row(key, ui.Box { gap: 6.0, align: .Center }, { mut v =>
+        draw_icon(mut v, "ic", icon, .Duotone, 16.0, col_ink(), col_accent())
+        v.text("t", title, st)
+    })
+}
+
+priv fn draw_top_toolbar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_bg_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let brand_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+        color: .Some(col_ink()),
+    })
+    let room_st = v.style(ui.Style {
+        bg: .Some(col_bg_card()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        color: .Some(col_cyan()),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 3.0),
+    })
+
+    v.row("top_bar", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center }, { mut v =>
+        draw_icon(mut v, "brand_ic", .Cube, .Duotone, 22.0, col_ink(), col_accent())
+        v.text("brand", "CBRE-EX-BLOOD", brand_st)
+        let short_name = truncate_ascii(s.session.doc.meta.section_name, 22u64)
+        v.text("room_pill", "${short_name} [${zone_short(s.session.doc.meta.zone)}]", room_st)
+
+        chip_button(mut v, "mode_beg", mode_label(s.lang, .Beginner), s.mode == .Beginner, .SetMode(.Beginner))
+        chip_button(mut v, "mode_pro", mode_label(s.lang, .Pro), s.mode == .Pro, .SetMode(.Pro))
+        chip_button(mut v, "lang_btn", lang_badge(s.lang), false, .ToggleLang)
+
+        ui.kit.button(
+            mut v,
+            "undo_btn",
+            tr(s.lang, "Отменить", "Undo"),
+            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.session.undo_stack.is_empty() },
+            .Dark,
+            .Undo,
+        )
+        ui.kit.button(
+            mut v,
+            "redo_btn",
+            tr(s.lang, "Повторить", "Redo"),
+            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.session.redo_stack.is_empty() },
+            .Dark,
+            .Redo,
+        )
+
+        v.space()
+
+        // 3 Live Health Traffic-Light Badges
+        let doors_ok = !has_issue_code(s.audit, "DOORWAY_BLOCKED")
+        let cell_ok = !has_issue_code(s.audit, "CELL_OVERFLOW")
+        let cb2_ok = s.audit.ready_for_cb2
+
+        ui.kit.badge(
+            mut v,
+            "badge_doors",
+            tr(s.lang, if doors_ok { "Проёмы OK" } else { "Проёмы !" }, if doors_ok { "Doors OK" } else { "Doors !" }),
+            if doors_ok { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Danger },
+            .Dark,
+        )
+        ui.kit.badge(
+            mut v,
+            "badge_cell",
+            tr(s.lang, if cell_ok { "Ячейка 2048" } else { "Выход 2048!" }, if cell_ok { "Cell 2048" } else { "Overflow!" }),
+            if cell_ok { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Danger },
+            .Dark,
+        )
+        ui.kit.badge(
+            mut v,
+            "badge_cb2",
+            if cb2_ok { tr(s.lang, "Готово CB2", "CB2 Ready") } else { tr(s.lang, "Нужны правки", "Needs Fix") },
+            if cb2_ok { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Warn },
+            .Dark,
+        )
+    })
+}
+
+priv fn has_issue_code(report: cbrx.audit.AuditReport, code: str) -> bool {
+    for iss in report.issues {
+        if iss.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn draw_left_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(col_bg_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_bg_card()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let hint_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        color: .Some(col_muted()),
+    })
+
+    v.scroll("left_sidebar", ui.Box { style: panel_st, w: .Fixed { pt: 268.0 }, h: .Fill, gap: 10.0 }, { mut v =>
+        // 1. Room Wizard
+        v.col("wizard_card", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+            section_title(mut v, "wiz_h", .Sparkle, tr(s.lang, "Мастер комнаты", "Room Wizard"))
+            if s.mode == .Beginner {
+                v.text("wiz_hint", tr(s.lang, "Выберите зону и форму — проёмы 192x320 и вейпоинты создадутся сами.", "Pick zone & shape — 192x320 doorways and waypoints build automatically."), hint_st)
+            }
+            v.row("wiz_zones", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "z_lcz", "LCZ", s.wizard_zone == .Lcz, .SetWizardZone(.Lcz))
+                chip_button(mut v, "z_hcz", "HCZ", s.wizard_zone == .Hcz, .SetWizardZone(.Hcz))
+                chip_button(mut v, "z_ez", "EZ", s.wizard_zone == .Ez, .SetWizardZone(.Ez))
+            })
+            v.row("wiz_shapes_1", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "sh_dead", tr(s.lang, "Тупик", "DeadEnd"), s.wizard_shape == .DeadEnd, .SetWizardShape(.DeadEnd))
+                chip_button(mut v, "sh_hall", tr(s.lang, "Коридор", "Hallway"), s.wizard_shape == .Hallway, .SetWizardShape(.Hallway))
+                chip_button(mut v, "sh_corn", tr(s.lang, "Угол", "Corner"), s.wizard_shape == .Corner, .SetWizardShape(.Corner))
+            })
+            v.row("wiz_shapes_2", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "sh_t", tr(s.lang, "Т-узел", "T-Junc"), s.wizard_shape == .TJunction, .SetWizardShape(.TJunction))
+                chip_button(mut v, "sh_x", tr(s.lang, "Крест", "Cross"), s.wizard_shape == .Cross, .SetWizardShape(.Cross))
+            })
+            ui.kit.button(
+                mut v,
+                "wiz_create",
+                tr(s.lang, "Создать комнату", "Create Room"),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true },
+                .Dark,
+                .WizardCreateRoom,
+            )
+        })
+
+        // 2. Quick Architectural Elements
+        v.col("quick_card", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+            section_title(mut v, "q_h", .Pipe, tr(s.lang, "Быстрые элементы", "Quick Elements"))
+            v.row("q_r1", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "qa_box", quick_element_label(s.lang, .Box), false, .QuickAdd(.Box))
+                chip_button(mut v, "qa_pil", quick_element_label(s.lang, .Pillar), false, .QuickAdd(.Pillar))
+            })
+            v.row("q_r2", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "qa_pipe", quick_element_label(s.lang, .Pipe), false, .QuickAdd(.Pipe))
+                chip_button(mut v, "qa_trim", quick_element_label(s.lang, .Trim), false, .QuickAdd(.Trim))
+            })
+            v.row("q_r3", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "qa_spot", quick_element_label(s.lang, .Spotlight), false, .QuickAdd(.Spotlight))
+                chip_button(mut v, "qa_tube", quick_element_label(s.lang, .TubeLight), false, .QuickAdd(.TubeLight))
+            })
+            v.row("q_r4", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "qa_probe", quick_element_label(s.lang, .Probe), false, .QuickAdd(.Probe))
+                chip_button(mut v, "qa_prop", quick_element_label(s.lang, .Prop), false, .QuickAdd(.Prop))
+            })
+            if s.mode == .Beginner {
+                v.text("q_hint", quick_element_hint(s.lang, s.last_quick_element), hint_st)
+                if !s.selected_id.is_empty() {
+                    ui.kit.button(
+                        mut v,
+                        "beg_del_btn",
+                        tr(s.lang, "Удалить выбранное", "Delete Selected"),
+                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true },
+                        .Dark,
+                        .DeleteSelected,
+                    )
+                }
+            }
+        })
+
+        // 3. Atmosphere / Lighting Presets
+        v.col("light_card", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+            section_title(mut v, "l_h", .Light, tr(s.lang, "Пресеты атмосферы", "Atmosphere Presets"))
+            v.row("l_r1", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "lp_lcz", lighting_preset_label(s.lang, "lcz_sterile"), false, .ApplyLightingPreset("lcz_sterile"))
+                chip_button(mut v, "lp_hcz", lighting_preset_label(s.lang, "hcz_emergency_red"), false, .ApplyLightingPreset("hcz_emergency_red"))
+            })
+            v.row("l_r2", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "lp_ez", lighting_preset_label(s.lang, "ez_dim_office"), false, .ApplyLightingPreset("ez_dim_office"))
+                chip_button(mut v, "lp_blk", lighting_preset_label(s.lang, "breach_blackout"), false, .ApplyLightingPreset("breach_blackout"))
+            })
+        })
+
+        // 4. Checkpoints A / B
+        v.col("cp_card", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+            section_title(mut v, "cp_h", .Doorway, tr(s.lang, "Чекпоинты A / B", "Checkpoints A / B"))
+            v.row("cp_r1", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "cp_sa", tr(s.lang, "Сохр. A", "Save A"), false, .SaveCheckpoint("A"))
+                chip_button(mut v, "cp_la", tr(s.lang, "Загр. A", "Load A"), false, .RestoreCheckpoint("A"))
+            })
+            v.row("cp_r2", ui.Box { gap: 4.0 }, { mut v =>
+                chip_button(mut v, "cp_sb", tr(s.lang, "Сохр. B", "Save B"), false, .SaveCheckpoint("B"))
+                chip_button(mut v, "cp_lb", tr(s.lang, "Загр. B", "Load B"), false, .RestoreCheckpoint("B"))
+            })
+        })
+
+        // 5. Pro Mode Panel: Outliner, Nudge/Delete, Commonness Estimator, Target Toggle
+        if s.mode == .Pro {
+            v.col("pro_card", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+                section_title(mut v, "pro_h", .Probe, tr(s.lang, "Про: Сцена и CB2", "Pro: Outliner & CB2"))
+                let share = cbrx.kb.estimate_spawn_share(
+                    s.session.doc.meta.zone,
+                    s.session.doc.meta.shape,
+                    s.session.doc.meta.commonness,
+                )
+                let share_pct = std.f64.round(share * 100.0).to_i64()
+                v.text(
+                    "spawn_est",
+                    tr(
+                        s.lang,
+                        "Вес спавна: ${s.session.doc.meta.commonness} (~${share_pct}%)",
+                        "Commonness: ${s.session.doc.meta.commonness} (~${share_pct}% spawn share)",
+                    ),
+                    hint_st,
+                )
+                v.row("comm_row", ui.Box { gap: 4.0 }, { mut v =>
+                    chip_button(mut v, "c_dec", "-10", false, .AdjustCommonness(-10i32))
+                    chip_button(mut v, "c_inc", "+10", false, .AdjustCommonness(10i32))
+                    chip_button(mut v, "tgt_btn", target_label(s.session.doc.target), true, .ToggleRmeshTarget)
+                })
+                v.row("sel_ops_1", ui.Box { gap: 4.0 }, { mut v =>
+                    chip_button(mut v, "nudge_nx", "-X 16", false, .NudgeSelected(cbrx.math.Vec3.new(-16.0, 0.0, 0.0)))
+                    chip_button(mut v, "nudge_px", "+X 16", false, .NudgeSelected(cbrx.math.Vec3.new(16.0, 0.0, 0.0)))
+                    chip_button(mut v, "nudge_nz", "-Z 16", false, .NudgeSelected(cbrx.math.Vec3.new(0.0, 0.0, -16.0)))
+                    chip_button(mut v, "nudge_pz", "+Z 16", false, .NudgeSelected(cbrx.math.Vec3.new(0.0, 0.0, 16.0)))
+                })
+                ui.kit.button(
+                    mut v,
+                    "del_btn",
+                    tr(s.lang, "Удалить выбранное", "Delete Selected"),
+                    ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true, disabled: s.selected_id.is_empty() },
+                    .Dark,
+                    .DeleteSelected,
+                )
+                // Show most recently added brushes (last 8) + recent entities
+                let total_b = s.session.doc.brushes.len()
+                let start_b = if total_b > 8u64 { total_b - 8u64 } else { 0u64 }
+                for i in start_b..total_b {
+                    let b = s.session.doc.brushes[i]
+                    let raw_lbl = if b.name.is_empty() { b.id.clone() } else { "${b.id}: ${b.name}" }
+                    let lbl = truncate_ascii(raw_lbl, 26u64)
+                    chip_button(mut v, "out_b_${i}", lbl, s.selected_id == b.id, .SelectObject(b.id.clone()))
+                }
+                let total_e = s.session.doc.entities.len()
+                let start_e = if total_e > 4u64 { total_e - 4u64 } else { 0u64 }
+                for j in start_e..total_e {
+                    let ent = s.session.doc.entities[j]
+                    let raw_elbl = if ent.name.is_empty() { ent.id.clone() } else { "${ent.id}: ${ent.name}" }
+                    let elbl = truncate_ascii(raw_elbl, 26u64)
+                    chip_button(mut v, "out_e_${j}", elbl, s.selected_id == ent.id, .SelectObject(ent.id.clone()))
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_center_viewport(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_bg_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        pad: ui.Insets.xy(8.0, 6.0),
+    })
+    let vp_wrap_st = v.style(ui.Style {
+        bg: .Some(col_bg_viewport()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(4.0),
+    })
+    let status_st = v.style(ui.Style {
+        bg: .Some(col_bg_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        color: .Some(col_muted()),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+
+    v.col("center_col", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, { mut v =>
+        let div_st = v.style(ui.Style {
+            bg: .Some(col_border()),
+        })
+
+        // Viewport Controls Toolbar
+        v.row("vp_toolbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 4.0, align: .Center }, { mut v =>
+            draw_icon(mut v, "vp_eye", .Eye, .Outline, 16.0, col_ink(), col_accent())
+            chip_button(mut v, "lay_3d", layout_label(s.lang, .Perspective3D), s.view_layout == .Perspective3D, .SetViewLayout(.Perspective3D))
+            chip_button(mut v, "lay_2d", layout_label(s.lang, .TopDown2D), s.view_layout == .TopDown2D, .SetViewLayout(.TopDown2D))
+            chip_button(mut v, "lay_q", layout_label(s.lang, .QuadView), s.view_layout == .QuadView, .SetViewLayout(.QuadView))
+
+            v.row("vp_div", ui.Box { style: div_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 } }, { mut _v => })
+
+            chip_button(mut v, "sh_lit", shade_label(s.lang, .Lit), s.view_shade == .Lit, .SetViewShade(.Lit))
+            chip_button(mut v, "sh_nrm", shade_label(s.lang, .Normals), s.view_shade == .Normals, .SetViewShade(.Normals))
+            chip_button(mut v, "sh_wir", shade_label(s.lang, .Wireframe), s.view_shade == .Wireframe, .SetViewShade(.Wireframe))
+            chip_button(mut v, "sh_col", shade_label(s.lang, .Collision), s.view_shade == .Collision, .SetViewShade(.Collision))
+        })
+
+        v.row("cam_toolbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 4.0, align: .Center }, { mut v =>
+            chip_button(mut v, "cp_door", camera_preset_label(s.lang, .Doorway), false, .ApplyCameraPreset(.Doorway))
+            chip_button(mut v, "cp_ctr", camera_preset_label(s.lang, .Center), false, .ApplyCameraPreset(.Center))
+            chip_button(mut v, "cp_ov", camera_preset_label(s.lang, .Overview), false, .ApplyCameraPreset(.Overview))
+            chip_button(mut v, "cp_top", camera_preset_label(s.lang, .TopDown), false, .ApplyCameraPreset(.TopDown))
+            v.space()
+            chip_button(mut v, "orb_l", "◀", false, .OrbitCamera { dyaw: -18.0, dpitch: 0.0 })
+            chip_button(mut v, "orb_r", "▶", false, .OrbitCamera { dyaw: 18.0, dpitch: 0.0 })
+            chip_button(mut v, "orb_u", "▲", false, .OrbitCamera { dyaw: 0.0, dpitch: -10.0 })
+            chip_button(mut v, "orb_d", "▼", false, .OrbitCamera { dyaw: 0.0, dpitch: 10.0 })
+            chip_button(mut v, "zoom_in", "+", false, .ZoomCamera(0.85))
+            chip_button(mut v, "zoom_out", "-", false, .ZoomCamera(1.18))
+            chip_button(mut v, "cam_rst", tr(s.lang, "Сброс", "Reset"), false, .ResetCamera)
+        })
+
+        // Main D3D12 Canvas Viewport (732x560 fits cleanly inside 1360x840 with 268pt + 324pt docks)
+        v.col("vp_box", ui.Box { style: vp_wrap_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
+            v.canvas_static("viewport", ui.Size.new(732.0, 560.0), { mut c =>
+                draw_viewport_canvas(s, mut c)
+            })
+        })
+
+        // Bottom Status & Metrics Bar
+        let status_line = "${s.status_banner} | B:${s.session.doc.brushes.len()} E:${s.session.doc.entities.len()} | ★ ${s.audit.beauty_score}/100"
+        v.text("status_bar", status_line, status_st)
+    })
+}
+
+priv fn draw_score_row(mut v: ui.View<Msg>, key: str, label: str, score: u64) {
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(col_ink()),
+    })
+    let val_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        color: .Some(if score >= 80 { col_ok() } else if score >= 55 { col_warn() } else { col_danger() }),
+    })
+    v.col(key, ui.Box { gap: 3.0 }, { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, justify: .SpaceBetween }, { mut v =>
+            v.text("l", label, lbl_st)
+            v.text("v", "${score}/100", val_st)
+        })
+        ui.kit.progress_bar(mut v, "bar", score.to_f32() / 100.0, 264.0, .Dark)
+    })
+}
+
+priv fn draw_audit_tab(s: AppState, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_bg_card()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let fix_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        color: .Some(col_muted()),
+    })
+    let msg_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(col_ink()),
+    })
+
+    v.col("audit_scores", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+        section_title(mut v, "aud_h", .Shield, tr(s.lang, "Оценка комнаты CB2", "CB2 Room Quality"))
+        draw_score_row(mut v, "sc_b", tr(s.lang, "Красота", "Beauty"), s.audit.beauty_score)
+        draw_score_row(mut v, "sc_g", tr(s.lang, "Геометрия", "Geometry"), s.audit.geometry_score)
+        draw_score_row(mut v, "sc_l", tr(s.lang, "Свет", "Lighting"), s.audit.lighting_score)
+        draw_score_row(mut v, "sc_d", tr(s.lang, "Детали", "Details"), s.audit.detail_score)
+    })
+
+    if s.audit.issues.is_empty() {
+        v.text("no_iss", tr(s.lang, "Замечаний нет — комната полностью готова к CB2!", "No issues found — room is CB2 ready!"), msg_st)
+    } else {
+        let total_iss = s.audit.issues.len()
+        let cap = std.num.min(total_iss, 8u64)
+        for i in 0u64..cap {
+            let iss = s.audit.issues[i]
+            let tone = match iss.severity {
+                .Error => ui.kit.BadgeTone.Danger
+                .Warning => ui.kit.BadgeTone.Warn
+                .Aesthetic => ui.kit.BadgeTone.Accent
+            }
+            let (loc_msg, loc_fix) = audit_issue_text(s.lang, iss)
+            let fixable = is_auto_fixable_issue(iss.code)
+            v.col("iss_${i}", ui.Box { style: card_st, gap: 4.0 }, { mut v =>
+                v.row("hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }, { mut v =>
+                    ui.kit.badge(mut v, "sev", "${severity_label(s.lang, iss.severity)} · ${iss.code}", tone, .Dark)
+                    chip_button(mut v, "go", tr(s.lang, "Камера", "Focus"), false, .InspectAuditIssue(i))
+                })
+                v.text("m", loc_msg, msg_st)
+                v.text("f", loc_fix, fix_st)
+                if fixable {
+                    ui.kit.button(
+                        mut v,
+                        "fix",
+                        tr(s.lang, "Исправить", "Auto-Fix"),
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true },
+                        .Dark,
+                        .AutoFixAuditIssue(iss.code.clone()),
+                    )
+                }
+            })
+        }
+        if total_iss > 8u64 {
+            let extra = total_iss - 8u64
+            v.text(
+                "more_iss",
+                tr(s.lang, "+${extra} ещё...", "+${extra} more..."),
+                fix_st,
+            )
+        }
+    }
+}
+
+priv fn draw_acp_tab(s: AppState, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_bg_card()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let perm_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(52u8, 34u8, 22u8, 1.0)),
+        border: .Some(col_warn()),
+        border_w: 1.5,
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let text_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        color: .Some(col_ink()),
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        color: .Some(col_muted()),
+    })
+
+    v.col("acp_conn", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+        section_title(mut v, "acp_h", .Bot, tr(s.lang, "ИИ-помощник (ACP)", "AI Assistant (ACP)"))
+        v.row("acp_presets", ui.Box { gap: 4.0 }, { mut v =>
+            chip_button(mut v, "ap_oc", acp_preset_label(.OpenCode), s.acp_agent_preset == .OpenCode, .SetAcpPreset(.OpenCode))
+            chip_button(mut v, "ap_cc", acp_preset_label(.ClaudeCode), s.acp_agent_preset == .ClaudeCode, .SetAcpPreset(.ClaudeCode))
+            chip_button(mut v, "ap_gm", acp_preset_label(.GeminiCli), s.acp_agent_preset == .GeminiCli, .SetAcpPreset(.GeminiCli))
+        })
+        v.row("acp_status_row", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }, { mut v =>
+            ui.kit.badge(
+                mut v,
+                "acp_phase",
+                tr(s.lang, "Локальный агент (Demo)", "Local Agent (Demo)"),
+                if s.acp.phase == .Ready { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Neutral },
+                .Dark,
+            )
+            ui.kit.badge(
+                mut v,
+                "cb2_shield",
+                tr(s.lang, "CB2 только чтение", "CB2 Read-Only"),
+                .Accent,
+                .Dark,
+            )
+        })
+        v.row("acp_act", ui.Box { gap: 4.0 }, { mut v =>
+            ui.kit.button(
+                mut v,
+                "acp_conn_btn",
+                tr(s.lang, "Подключить", "Connect"),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                .Dark,
+                .ConnectAcp,
+            )
+            ui.kit.button(
+                mut v,
+                "acp_disc_btn",
+                tr(s.lang, "Отключить", "Disconnect"),
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                .Dark,
+                .DisconnectAcp,
+            )
+        })
+    })
+
+    // Pending Permission Approval Banner
+    if s.acp.pending_permission is .Some(req) {
+        v.col("acp_perm", ui.Box { style: perm_st, gap: 6.0 }, { mut v =>
+            v.text("pt", tr(s.lang, "Запрос разрешения: ${req.title}", "Permission Request: ${req.title}"), text_st)
+            v.text("pp", "${req.tool_name} -> ${req.target_path}", muted_st)
+            v.row("p_btns", ui.Box { gap: 6.0 }, { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "perm_ok",
+                    tr(s.lang, "Разрешить", "Allow Once"),
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                    .Dark,
+                    .ResolveAcpPermission(.AllowOnce),
+                )
+                ui.kit.button(
+                    mut v,
+                    "perm_no",
+                    tr(s.lang, "Отклонить", "Reject"),
+                    ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
+                    .Dark,
+                    .ResolveAcpPermission(.RejectOnce),
+                )
+            })
+        })
+    }
+
+    // Quick AI Prompts + Input Field
+    v.col("acp_input_card", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+        chip_button(mut v, "qp_0", quick_prompt_label(s.lang, 0u64), false, .SendQuickAcpPrompt(0u64))
+        chip_button(mut v, "qp_1", quick_prompt_label(s.lang, 1u64), false, .SendQuickAcpPrompt(1u64))
+        chip_button(mut v, "qp_2", quick_prompt_label(s.lang, 2u64), false, .SendQuickAcpPrompt(2u64))
+        v.field(
+            "acp_prompt",
+            tr(s.lang, "Команда для ИИ-агента...", "Ask the AI agent..."),
+            s.acp_prompt_text,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+            msg_set_acp_prompt,
+        )
+        ui.kit.button(
+            mut v,
+            "acp_send",
+            tr(s.lang, "Отправить", "Send"),
+            ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true },
+            .Dark,
+            .SendAcpPrompt,
+        )
+    })
+
+    // Chat Transcript
+    let msg_count = s.acp.messages.len()
+    let start_m = if msg_count > 6u64 { msg_count - 6u64 } else { 0u64 }
+    for i in start_m..msg_count {
+        let m = s.acp.messages[i]
+        v.col("chat_${i}", ui.Box { style: card_st, gap: 2.0 }, { mut v =>
+            v.text("r", m.role, muted_st)
+            v.text("t", m.text, text_st)
+        })
+    }
+}
+
+priv fn draw_export_tab(s: AppState, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_bg_card()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let text_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        color: .Some(col_ink()),
+    })
+    let mono_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        color: .Some(col_muted()),
+    })
+
+    let step0_ok = !has_issue_code(s.audit, "CELL_OVERFLOW")
+    let step1_ok = !has_issue_code(s.audit, "DOORWAY_BLOCKED") && !has_issue_code(s.audit, "WAYPOINTS_DISCONNECTED")
+    let probe_ok = s.session.doc.target != .RoomMesh21 || has_reflection_probe(s.session.doc)
+    let step2_ok = s.audit.lighting_score >= 60u64 && probe_ok
+    let step3_ok = s.audit.error_count == 0u64
+    let step4_ok = !s.acp.policy.is_protected_path(s.export_dir)
+    let checks: [bool; 5] = [step0_ok, step1_ok, step2_ok, step3_ok, step4_ok]
+
+    v.col("exp_chk", ui.Box { style: card_st, gap: 5.0 }, { mut v =>
+        section_title(mut v, "ex_h", .Export, tr(s.lang, "Чеклист экспорта CB2", "CB2 Export Checklist"))
+        for i in 0u64..5u64 {
+            let ok = checks[i]
+            v.row("ck_${i}", ui.Box { gap: 6.0, align: .Center }, { mut v =>
+                ui.kit.badge(
+                    mut v,
+                    "b",
+                    if ok { "OK" } else { "!" },
+                    if ok { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Danger },
+                    .Dark,
+                )
+                v.text("t", checklist_step_title(s.lang, i), text_st)
+            })
+        }
+    })
+
+    v.col("exp_btns", ui.Box { style: card_st, gap: 6.0 }, { mut v =>
+        v.text("dir_l", "${tr(s.lang, "Папка:", "Folder:")} ${s.export_dir}", mono_st)
+        v.row("exp_tgt_row", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }, { mut v =>
+            v.text("tgt_l", tr(s.lang, "Формат:", "Target:"), text_st)
+            chip_button(mut v, "exp_tgt_btn", target_label(s.session.doc.target), true, .ToggleRmeshTarget)
+        })
+        ui.kit.button(mut v, "ex_json", export_kind_label(s.lang, .CbrxJson), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .ExportArtifact(.CbrxJson))
+        ui.kit.button(mut v, "ex_rmesh", export_kind_label(s.lang, .Rmesh), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .ExportArtifact(.Rmesh))
+        ui.kit.button(mut v, "ex_obj", export_kind_label(s.lang, .Obj), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .ExportArtifact(.Obj))
+        ui.kit.button(mut v, "ex_as", export_kind_label(s.lang, .AngelScript), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .ExportArtifact(.AngelScript))
+        ui.kit.button(mut v, "ex_png", export_kind_label(s.lang, .ContactSheetPng), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .ExportArtifact(.ContactSheetPng))
+        if !s.last_export_report.is_empty() {
+            v.text("ex_rep", s.last_export_report, mono_st)
+        }
+    })
+}
+
+priv fn draw_right_dock(s: AppState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(col_bg_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        pad: ui.Insets.all(10.0),
+    })
+
+    v.col("right_dock", ui.Box { style: panel_st, w: .Fixed { pt: 324.0 }, h: .Fill, gap: 8.0 }, { mut v =>
+        v.row("right_tabs", ui.Box { gap: 4.0 }, { mut v =>
+            chip_button(mut v, "tab_aud", right_tab_label(s.lang, .Audit), s.right_tab == .Audit, .SetRightTab(.Audit))
+            chip_button(mut v, "tab_acp", right_tab_label(s.lang, .AcpDock), s.right_tab == .AcpDock, .SetRightTab(.AcpDock))
+            chip_button(mut v, "tab_exp", right_tab_label(s.lang, .Export), s.right_tab == .Export, .SetRightTab(.Export))
+        })
+        v.scroll("right_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, { mut v =>
+            match s.right_tab {
+                .Audit => draw_audit_tab(s, mut v)
+                .AcpDock => draw_acp_tab(s, mut v)
+                .Export => draw_export_tab(s, mut v)
+            }
+        })
+    })
+}
+
+/// Root desktop UI view function rendered on every frame.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col_bg_root()) })
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(6.0) }, { mut v =>
+        draw_top_toolbar(s, mut v)
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, { mut v =>
+            draw_left_sidebar(s, mut v)
+            draw_center_viewport(s, mut v)
+            draw_right_dock(s, mut v)
+        })
+    })
+}
+
+priv fn msg_set_acp_prompt(move txt: str) -> Msg {
+    Msg.SetAcpPromptText(move txt)
+}
+
+/// Launch the native Windows Direct3D 12 + DirectWrite CBRE-EX-BLOOD desktop editor.
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run(
+            "CBRE-EX-BLOOD — SCP: CB2 Room Editor",
+            1360.0,
+            840.0,
+            AppState.init(),
+            draw_app,
+            { mut s, move msg, mut _cmds =>
+                provide { std.sys.Host } {
+                    apply_msg(mut s, move msg)
+                }
+            },
+        )
+    }
+}

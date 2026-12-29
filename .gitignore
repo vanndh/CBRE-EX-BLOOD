@@ -1,0 +1,22 @@
+# Blood toolchain & build artifacts
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+*.wasm
+target/
+dist/
+Logs/
+
+# Local test outputs & downloaded third-party game assets (NEVER commit CB2 assets!)
+scratch/
+*.rmesh
+*.cbpak
+*.3dw
+*.b3d
+*.rar
+*.zip
+*.7z
+*.dmp

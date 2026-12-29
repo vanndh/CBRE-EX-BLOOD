@@ -1,0 +1,188 @@
+namespace cbrx.render
+
+/// Decoded RGBA8 texture stored in CPU memory for software rasterization.
+@derive(Show)
+pub struct DecodedTexture {
+    pub key: str
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// In-memory bank of decoded textures indexed by normalized lowercase basename.
+@derive(Show)
+pub struct TextureBank {
+    pub textures: Vec<DecodedTexture> = []
+}
+
+priv const MAX_TEXTURE_DIM: u32 = 256
+
+priv fn normalize_texture_key(tex_name: str) -> str {
+    let trimmed = tex_name.trim()
+    let n = trimmed.len()
+    if n == 0 {
+        return ""
+    }
+    let start: u64 = 0
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1
+        }
+    }
+    if start >= n {
+        return std.text.ascii_lower_str(trimmed)
+    }
+    let tail: view str = trimmed[start..n]
+    std.text.ascii_lower_str(tail.trim())
+}
+
+priv fn downsample_2x(width: u32, height: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let nw = if width > 1 { width / 2 } else { 1 }
+    let nh = if height > 1 { height / 2 } else { 1 }
+    let out: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * 4)
+    let w_u64 = width.to_u64()
+    let h_u64 = height.to_u64()
+    let max_sx = w_u64 - 1
+    let max_sy = h_u64 - 1
+
+    for y in 0u64..nh.to_u64() {
+        let sy0 = y * 2
+        let sy1 = if sy0 < max_sy { sy0 + 1 } else { max_sy }
+        let row0 = sy0 * w_u64
+        let row1 = sy1 * w_u64
+        for x in 0u64..nw.to_u64() {
+            let sx0 = x * 2
+            let sx1 = if sx0 < max_sx { sx0 + 1 } else { max_sx }
+            let i00 = (row0 + sx0) * 4
+            let i10 = (row0 + sx1) * 4
+            let i01 = (row1 + sx0) * 4
+            let i11 = (row1 + sx1) * 4
+
+            for c in 0u64..4 {
+                let sum = rgba[i00 + c].to_u32()
+                    + rgba[i10 + c].to_u32()
+                    + rgba[i01 + c].to_u32()
+                    + rgba[i11 + c].to_u32()
+                out.push(((sum + 2) / 4).to_u8())
+            }
+        }
+    }
+    (nw, nh, out)
+}
+
+pub fn TextureBank.new() -> TextureBank {
+    TextureBank { textures: [] }
+}
+
+/// Find a texture index by normalized lowercase basename (stripping any directory prefix).
+/// Returns `-1` if no matching texture is loaded.
+pub fn TextureBank.find_index(bank: TextureBank, tex_name: str) -> i64 {
+    let want = normalize_texture_key(tex_name)
+    if want.len() == 0 {
+        return -1
+    }
+    for i in 0u64..bank.textures.len() {
+        if normalize_texture_key(bank.textures[i].key) == want {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Add a raw RGBA8 texture to the bank, returning its index or `-1` if dimensions/buffer are invalid.
+pub fn TextureBank.add_raw(
+    mut bank: TextureBank,
+    key: str,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> i64 {
+    let norm_key = normalize_texture_key(key)
+    if norm_key.len() == 0 || width == 0 || height == 0 {
+        return -1
+    }
+    let expected = width.to_u64() * height.to_u64() * 4
+    if rgba.len() < expected {
+        return -1
+    }
+    let existing = bank.find_index(norm_key)
+    let entry = DecodedTexture {
+        key: norm_key,
+        width,
+        height,
+        rgba: rgba.clone(),
+    }
+    if existing >= 0 {
+        bank.textures[existing.to_u64()] = entry
+        return existing
+    }
+    bank.textures.push(entry)
+    (bank.textures.len() - 1).to_i64()
+}
+
+/// Decode an encoded image (PNG/JPG/etc.) via `image.decode`, downsampling to `<= 256x256`
+/// for fast software sampling, and store it in the bank. Returns the texture index or `-1` on failure.
+pub fn TextureBank.add_encoded(mut bank: TextureBank, key: str, bytes: [u8]) -> i64 {
+    let img = image.decode(bytes, image.Caps.default()) catch {
+        image.Error.Malformed => return -1
+        image.Error.Unsupported => return -1
+        image.Error.PixelLimit { .. } => return -1
+    }
+    if img.w == 0 || img.h == 0 {
+        return -1
+    }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4
+    if img.pixels.len() < expected {
+        return -1
+    }
+
+    let w = img.w
+    let h = img.h
+    let rgba = img.pixels
+    while w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+        let (nw, nh, down) = downsample_2x(w, h, rgba)
+        w = nw
+        h = nh
+        rgba = down
+    }
+    bank.add_raw(key, w, h, rgba)
+}
+
+/// Sample a tiled texture at `uv` with repeat wrapping, returning `[0..1]` RGB.
+pub fn TextureBank.sample_rgb(
+    bank: TextureBank,
+    tex_idx: i64,
+    uv: cbrx.math.Vec2,
+) -> Option<cbrx.math.Vec3> {
+    if tex_idx < 0 || tex_idx.to_u64() >= bank.textures.len() {
+        return .None
+    }
+    let tex = bank.textures[tex_idx.to_u64()]
+    if tex.width == 0 || tex.height == 0 {
+        return .None
+    }
+
+    let u_raw = uv.x - std.f64.floor(uv.x)
+    let v_raw = uv.y - std.f64.floor(uv.y)
+    let u = std.f64.clamp(u_raw, 0.0, 0.9999999)
+    let v = std.f64.clamp(v_raw, 0.0, 0.9999999)
+
+    let w_u64 = tex.width.to_u64()
+    let h_u64 = tex.height.to_u64()
+    let tx_raw = std.f64.floor(u * tex.width.to_f64()).to_u64()
+    let ty_raw = std.f64.floor(v * tex.height.to_f64()).to_u64()
+    let tx = if tx_raw < w_u64 { tx_raw } else { w_u64 - 1 }
+    let ty = if ty_raw < h_u64 { ty_raw } else { h_u64 - 1 }
+
+    let idx = (ty * w_u64 + tx) * 4
+    if idx + 2 >= tex.rgba.len() {
+        return .None
+    }
+
+    .Some(cbrx.math.Vec3.new(
+        tex.rgba[idx].to_f64() / 255.0,
+        tex.rgba[idx + 1].to_f64() / 255.0,
+        tex.rgba[idx + 2].to_f64() / 255.0,
+    ))
+}

@@ -1,0 +1,288 @@
+namespace cbrx.ui
+
+/// Visual emphasis tone for Rune-inspired crisp 24px geometric vector icons.
+@derive(Copy, Eq, Show)
+pub enum IconTone {
+    Outline
+    Duotone
+    Fill
+}
+
+/// Geometric icon catalog drawn natively on D3D12 `ui.canvas.Ctx`.
+@derive(Copy, Eq, Show)
+pub enum IconKind {
+    Cube
+    Doorway
+    Pipe
+    Light
+    Probe
+    Eye
+    Shield
+    Bot
+    Undo
+    Redo
+    Export
+    Sparkle
+}
+
+priv fn ip(x: f32, y: f32, sx: f32, sy: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x * sx, y * sy)
+}
+
+priv fn icon_stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink }
+}
+
+priv fn fill_quad(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, d: ui.canvas.Pt, e: ui.canvas.Pt, col: ui.Color) {
+    c.tri_solid(a, b, d, col, 0u32)
+    c.tri_solid(a, d, e, col, 0u32)
+}
+
+priv fn icon_fill_color(tone: IconTone, accent: ui.Color) -> Option<ui.Color> {
+    match tone {
+        .Outline => .None
+        .Duotone => .Some(accent.with_alpha(0.28))
+        .Fill => .Some(accent.with_alpha(0.86))
+    }
+}
+
+/// Render a Rune-style 24x24 geometric vector icon into `c`.
+pub fn draw_icon_canvas(
+    kind: IconKind,
+    tone: IconTone,
+    ink: ui.Color,
+    accent: ui.Color,
+    mut c: ui.canvas.Ctx,
+) {
+    let w = if c.bounds.w > 1.0 { c.bounds.w } else { 24.0 }
+    let h = if c.bounds.h > 1.0 { c.bounds.h } else { 24.0 }
+    let sx = w / 24.0
+    let sy = h / 24.0
+    let sw = std.f32.max(1.25, 1.75 * std.f32.min(sx, sy))
+    let st = icon_stroke(ink, sw)
+    let fill_col = icon_fill_color(tone, accent)
+    let tau: f32 = 6.2831853
+
+    match kind {
+        .Cube => {
+            let top = ip(12.0, 3.0, sx, sy)
+            let rt = ip(20.0, 7.5, sx, sy)
+            let rb = ip(20.0, 16.5, sx, sy)
+            let bot = ip(12.0, 21.0, sx, sy)
+            let lb = ip(4.0, 16.5, sx, sy)
+            let lt = ip(4.0, 7.5, sx, sy)
+            let mid = ip(12.0, 12.0, sx, sy)
+            if fill_col is .Some(fc) {
+                fill_quad(mut c, top, rt, mid, lt, fc)
+                fill_quad(mut c, lt, mid, bot, lb, fc.scale_alpha(0.65))
+            }
+            c.line(top, rt, st)
+            c.line(rt, rb, st)
+            c.line(rb, bot, st)
+            c.line(bot, lb, st)
+            c.line(lb, lt, st)
+            c.line(lt, top, st)
+            c.line(lt, mid, st)
+            c.line(rt, mid, st)
+            c.line(mid, bot, st)
+        }
+        .Doorway => {
+            let a = ip(5.0, 20.0, sx, sy)
+            let b = ip(5.0, 4.0, sx, sy)
+            let d = ip(19.0, 4.0, sx, sy)
+            let e = ip(19.0, 20.0, sx, sy)
+            let ia = ip(8.5, 20.0, sx, sy)
+            let ib = ip(8.5, 7.5, sx, sy)
+            let id = ip(15.5, 7.5, sx, sy)
+            let ie = ip(15.5, 20.0, sx, sy)
+            if fill_col is .Some(fc) {
+                fill_quad(mut c, ia, ib, id, ie, fc)
+            }
+            c.line(ip(3.0, 20.0, sx, sy), ip(21.0, 20.0, sx, sy), st)
+            c.line(a, b, st)
+            c.line(b, d, st)
+            c.line(d, e, st)
+            c.line(ia, ib, st)
+            c.line(ib, id, st)
+            c.line(id, ie, st)
+        }
+        .Pipe => {
+            let p0 = ip(4.0, 12.0, sx, sy)
+            let p1 = ip(12.0, 12.0, sx, sy)
+            let p2 = ip(12.0, 19.0, sx, sy)
+            let q0 = ip(4.0, 8.0, sx, sy)
+            let q1 = ip(16.0, 8.0, sx, sy)
+            let q2 = ip(16.0, 19.0, sx, sy)
+            if fill_col is .Some(fc) {
+                fill_quad(mut c, q0, q1, ip(16.0, 12.0, sx, sy), p0, fc)
+                fill_quad(mut c, p1, ip(16.0, 12.0, sx, sy), q2, p2, fc)
+            }
+            c.line(q0, q1, st)
+            c.line(q1, q2, st)
+            c.line(p0, p1, st)
+            c.line(p1, p2, st)
+            c.line(ip(4.0, 6.0, sx, sy), ip(4.0, 14.0, sx, sy), st)
+            c.line(ip(10.0, 19.0, sx, sy), ip(18.0, 19.0, sx, sy), st)
+        }
+        .Light => {
+            let ctr = ip(12.0, 12.0, sx, sy)
+            let r = 4.2 * std.f32.min(sx, sy)
+            if fill_col is .Some(fc) {
+                let t0 = ip(12.0, 7.8, sx, sy)
+                let t1 = ip(16.0, 12.0, sx, sy)
+                let t2 = ip(12.0, 16.2, sx, sy)
+                let t3 = ip(8.0, 12.0, sx, sy)
+                fill_quad(mut c, t0, t1, t2, t3, fc)
+            }
+            c.arc(ctr, r, 0.0, tau, st)
+            c.line(ip(12.0, 2.5, sx, sy), ip(12.0, 5.2, sx, sy), st)
+            c.line(ip(12.0, 18.8, sx, sy), ip(12.0, 21.5, sx, sy), st)
+            c.line(ip(2.5, 12.0, sx, sy), ip(5.2, 12.0, sx, sy), st)
+            c.line(ip(18.8, 12.0, sx, sy), ip(21.5, 12.0, sx, sy), st)
+            c.line(ip(5.3, 5.3, sx, sy), ip(7.2, 7.2, sx, sy), st)
+            c.line(ip(16.8, 16.8, sx, sy), ip(18.7, 18.7, sx, sy), st)
+            c.line(ip(18.7, 5.3, sx, sy), ip(16.8, 7.2, sx, sy), st)
+            c.line(ip(7.2, 16.8, sx, sy), ip(5.3, 18.7, sx, sy), st)
+        }
+        .Probe => {
+            let ctr = ip(12.0, 12.0, sx, sy)
+            if fill_col is .Some(fc) {
+                fill_quad(
+                    mut c,
+                    ip(12.0, 5.0, sx, sy),
+                    ip(19.0, 12.0, sx, sy),
+                    ip(12.0, 19.0, sx, sy),
+                    ip(5.0, 12.0, sx, sy),
+                    fc,
+                )
+            }
+            c.arc(ctr, 6.8 * std.f32.min(sx, sy), 0.0, tau, st)
+            c.arc(ctr, 2.4 * std.f32.min(sx, sy), 0.0, tau, icon_stroke(accent, sw))
+            c.line(ip(3.0, 12.0, sx, sy), ip(6.0, 12.0, sx, sy), st)
+            c.line(ip(18.0, 12.0, sx, sy), ip(21.0, 12.0, sx, sy), st)
+            c.line(ip(12.0, 3.0, sx, sy), ip(12.0, 6.0, sx, sy), st)
+            c.line(ip(12.0, 18.0, sx, sy), ip(12.0, 21.0, sx, sy), st)
+        }
+        .Eye => {
+            let l = ip(3.0, 12.0, sx, sy)
+            let t = ip(12.0, 5.5, sx, sy)
+            let r = ip(21.0, 12.0, sx, sy)
+            let b = ip(12.0, 18.5, sx, sy)
+            if fill_col is .Some(fc) {
+                fill_quad(mut c, l, t, r, b, fc)
+            }
+            c.quad_bezier(l, ip(12.0, 4.0, sx, sy), r, st)
+            c.quad_bezier(l, ip(12.0, 20.0, sx, sy), r, st)
+            c.arc(ip(12.0, 12.0, sx, sy), 3.0 * std.f32.min(sx, sy), 0.0, tau, st)
+        }
+        .Shield => {
+            let top = ip(12.0, 3.0, sx, sy)
+            let rt = ip(19.0, 6.0, sx, sy)
+            let rm = ip(18.5, 13.5, sx, sy)
+            let bot = ip(12.0, 21.0, sx, sy)
+            let lm = ip(5.5, 13.5, sx, sy)
+            let lt = ip(5.0, 6.0, sx, sy)
+            if fill_col is .Some(fc) {
+                c.tri_solid(top, rt, bot, fc, 0u32)
+                c.tri_solid(top, bot, lt, fc, 0u32)
+                c.tri_solid(rt, rm, bot, fc, 0u32)
+                c.tri_solid(lt, bot, lm, fc, 0u32)
+            }
+            c.line(top, rt, st)
+            c.line(rt, rm, st)
+            c.line(rm, bot, st)
+            c.line(bot, lm, st)
+            c.line(lm, lt, st)
+            c.line(lt, top, st)
+            c.line(ip(8.5, 12.0, sx, sy), ip(11.0, 14.5, sx, sy), icon_stroke(accent, sw))
+            c.line(ip(11.0, 14.5, sx, sy), ip(15.8, 9.5, sx, sy), icon_stroke(accent, sw))
+        }
+        .Bot => {
+            let tl = ip(4.5, 7.5, sx, sy)
+            let tr_p = ip(19.5, 7.5, sx, sy)
+            let br = ip(19.5, 18.5, sx, sy)
+            let bl = ip(4.5, 18.5, sx, sy)
+            if fill_col is .Some(fc) {
+                fill_quad(mut c, tl, tr_p, br, bl, fc)
+            }
+            c.line(ip(12.0, 3.5, sx, sy), ip(12.0, 7.5, sx, sy), st)
+            c.arc(ip(12.0, 3.2, sx, sy), 1.3 * std.f32.min(sx, sy), 0.0, tau, icon_stroke(accent, sw))
+            c.line(tl, tr_p, st)
+            c.line(tr_p, br, st)
+            c.line(br, bl, st)
+            c.line(bl, tl, st)
+            c.arc(ip(9.2, 12.5, sx, sy), 1.3 * std.f32.min(sx, sy), 0.0, tau, icon_stroke(accent, sw))
+            c.arc(ip(14.8, 12.5, sx, sy), 1.3 * std.f32.min(sx, sy), 0.0, tau, icon_stroke(accent, sw))
+            c.line(ip(9.0, 16.0, sx, sy), ip(15.0, 16.0, sx, sy), st)
+        }
+        .Undo => {
+            c.line(ip(9.0, 5.5, sx, sy), ip(4.5, 9.5, sx, sy), st)
+            c.line(ip(4.5, 9.5, sx, sy), ip(9.0, 13.5, sx, sy), st)
+            c.line(ip(5.0, 9.5, sx, sy), ip(15.0, 9.5, sx, sy), st)
+            c.quad_bezier(ip(15.0, 9.5, sx, sy), ip(20.5, 9.5, sx, sy), ip(19.5, 15.5, sx, sy), st)
+            c.line(ip(19.5, 15.5, sx, sy), ip(13.0, 18.0, sx, sy), st)
+        }
+        .Redo => {
+            c.line(ip(15.0, 5.5, sx, sy), ip(19.5, 9.5, sx, sy), st)
+            c.line(ip(19.5, 9.5, sx, sy), ip(15.0, 13.5, sx, sy), st)
+            c.line(ip(19.0, 9.5, sx, sy), ip(9.0, 9.5, sx, sy), st)
+            c.quad_bezier(ip(9.0, 9.5, sx, sy), ip(3.5, 9.5, sx, sy), ip(4.5, 15.5, sx, sy), st)
+            c.line(ip(4.5, 15.5, sx, sy), ip(11.0, 18.0, sx, sy), st)
+        }
+        .Export => {
+            let tl = ip(4.5, 13.0, sx, sy)
+            let bl = ip(4.5, 19.5, sx, sy)
+            let br = ip(19.5, 19.5, sx, sy)
+            let tr_p = ip(19.5, 13.0, sx, sy)
+            if fill_col is .Some(fc) {
+                fill_quad(mut c, ip(6.0, 15.0, sx, sy), ip(18.0, 15.0, sx, sy), br, bl, fc)
+            }
+            c.line(tl, bl, st)
+            c.line(bl, br, st)
+            c.line(br, tr_p, st)
+            c.line(ip(12.0, 15.0, sx, sy), ip(12.0, 4.5, sx, sy), icon_stroke(accent, sw))
+            c.line(ip(8.0, 8.5, sx, sy), ip(12.0, 4.5, sx, sy), icon_stroke(accent, sw))
+            c.line(ip(16.0, 8.5, sx, sy), ip(12.0, 4.5, sx, sy), icon_stroke(accent, sw))
+        }
+        .Sparkle => {
+            let n = ip(12.0, 3.0, sx, sy)
+            let e = ip(21.0, 12.0, sx, sy)
+            let s = ip(12.0, 21.0, sx, sy)
+            let w_p = ip(3.0, 12.0, sx, sy)
+            let ne = ip(14.5, 9.5, sx, sy)
+            let se = ip(14.5, 14.5, sx, sy)
+            let sw_p = ip(9.5, 14.5, sx, sy)
+            let nw = ip(9.5, 9.5, sx, sy)
+            if fill_col is .Some(fc) {
+                c.tri_solid(n, ne, nw, fc, 0u32)
+                c.tri_solid(e, se, ne, fc, 0u32)
+                c.tri_solid(s, sw_p, se, fc, 0u32)
+                c.tri_solid(w_p, nw, sw_p, fc, 0u32)
+                fill_quad(mut c, nw, ne, se, sw_p, fc)
+            }
+            c.line(n, ne, st)
+            c.line(ne, e, st)
+            c.line(e, se, st)
+            c.line(se, s, st)
+            c.line(s, sw_p, st)
+            c.line(sw_p, w_p, st)
+            c.line(w_p, nw, st)
+            c.line(nw, n, st)
+        }
+    }
+}
+
+/// Embed a Rune-style vector icon node inside a `ui.View`.
+pub fn draw_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: IconKind,
+    tone: IconTone,
+    size_pt: f32,
+    ink: ui.Color,
+    accent: ui.Color,
+) {
+    v.canvas_static(key, ui.Size.new(size_pt, size_pt), { mut c =>
+        draw_icon_canvas(kind, tone, ink, accent, mut c)
+    })
+}

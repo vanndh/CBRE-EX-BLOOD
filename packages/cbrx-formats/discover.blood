@@ -1,0 +1,418 @@
+namespace cbrx.formats
+
+/// Discovered SCP: Containment Breach 2 installation directories and config files.
+@derive(Show, std.Json)
+pub struct Cb2Install {
+    pub game_dir: str = ""
+    pub server_dir: str = ""
+    pub textures_dir: str = ""
+    pub props_dir: str = ""
+    pub rooms_dir: str = ""
+    pub rooms_ini: str = ""
+    pub materials_ini: str = ""
+}
+
+/// One indexed CB2 asset (prop `.b3d`, room `.rmesh`, or texture `.png`/`.jpg`).
+@derive(Show, std.Json)
+pub struct AssetEntry {
+    pub name: str
+    pub rel_path: str
+    pub full_path: str
+    pub category: str
+}
+
+priv fn disc_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn disc_trim_trailing_sep(p: str) -> str {
+    let s = p.trim()
+    let end = s.len()
+    while end > 0 {
+        let ch = s.byte(end - 1)
+        if ch == '/' || ch == '\\' {
+            // Preserve drive root like "C:\"
+            if end == 3 && s.byte(1) == ':' {
+                break
+            }
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn disc_strip_ext(filename: str, ext_len: u64) -> str {
+    if filename.len() > ext_len {
+        filename[0..(filename.len() - ext_len)].clone()
+    } else {
+        filename.clone()
+    }
+}
+
+priv fn disc_cmp_asset(a: AssetEntry, b: AssetEntry) -> Ordering {
+    std.text.cmp(std.text.ascii_lower_str(a.rel_path), std.text.ascii_lower_str(b.rel_path))
+}
+
+priv fn disc_vec_contains_ci(items: Vec<str>, needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle)
+    for item in items {
+        if std.text.ascii_lower_str(item) == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses Valve KeyValues `libraryfolders.vdf`, extracting all `"path"` values
+/// and unescaping `\\` -> `\`.
+pub fn parse_steam_library_folders_vdf(vdf_text: str) -> Vec<str> {
+    let libs: Vec<str> = []
+    let len = vdf_text.len()
+    let i: u64 = 0
+    let expect_path_value = false
+
+    while i < len {
+        let b = vdf_text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+            continue
+        }
+        // Skip `//` line comments
+        if b == '/' && i + 1 < len && vdf_text.byte(i + 1) == '/' {
+            i += 2
+            while i < len && vdf_text.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '{' || b == '}' {
+            expect_path_value = false
+            i += 1
+            continue
+        }
+        if b == '"' {
+            i += 1
+            let buf = std.text.Builder.new()
+            while i < len {
+                let c = vdf_text.byte(i)
+                if c == '\\' && i + 1 < len {
+                    let next = vdf_text.byte(i + 1)
+                    if next == '\\' {
+                        buf.push_byte('\\')
+                        i += 2
+                        continue
+                    } else if next == '"' {
+                        buf.push_byte('"')
+                        i += 2
+                        continue
+                    } else if next == 'n' {
+                        buf.push_byte('\n')
+                        i += 2
+                        continue
+                    } else if next == 't' {
+                        buf.push_byte('\t')
+                        i += 2
+                        continue
+                    }
+                }
+                if c == '"' {
+                    i += 1
+                    break
+                }
+                buf.push_byte(c)
+                i += 1
+            }
+            let tok = buf.finish()
+            if expect_path_value {
+                let cleaned = disc_trim_trailing_sep(tok)
+                if !cleaned.is_empty() && !disc_vec_contains_ci(libs, cleaned) {
+                    libs.push(cleaned)
+                }
+                expect_path_value = false
+            } else if std.text.ascii_lower_str(tok) == "path" {
+                expect_path_value = true
+            }
+            continue
+        }
+        // Unquoted token
+        let start = i
+        while i < len {
+            let c = vdf_text.byte(i)
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '{' || c == '}' || c == '"' {
+                break
+            }
+            i += 1
+        }
+        let tok = vdf_text[start..i].clone()
+        if expect_path_value {
+            let cleaned = disc_trim_trailing_sep(tok)
+            if !cleaned.is_empty() && !disc_vec_contains_ci(libs, cleaned) {
+                libs.push(cleaned)
+            }
+            expect_path_value = false
+        } else if std.text.ascii_lower_str(tok) == "path" {
+            expect_path_value = true
+        }
+    }
+
+    libs
+}
+
+/// Probes a candidate CB2 game directory; returns `.Some(Cb2Install)` if
+/// `<dir>/GFX/Map` or `<dir>/Data/rooms.ini` exists.
+pub fn probe_cb2_game_dir(dir: str) -> Option<Cb2Install> needs { std.sys.Fs } {
+    let clean = disc_trim_trailing_sep(dir)
+    if clean.is_empty() {
+        return .None
+    }
+
+    let map_dir = std.path.join(std.path.join(clean, "GFX"), "Map")
+    let data_dir = std.path.join(clean, "Data")
+    let rooms_ini_path = std.path.join(data_dir, "rooms.ini")
+    let materials_ini_path = std.path.join(data_dir, "materials.ini")
+
+    let has_map = disc_fs_exists(map_dir)
+    let has_rooms_ini = disc_fs_exists(rooms_ini_path)
+    if !has_map && !has_rooms_ini {
+        return .None
+    }
+
+    let tex_candidate = std.path.join(map_dir, "Textures")
+    let props_candidate = std.path.join(map_dir, "Props")
+
+    .Some(Cb2Install {
+        game_dir: clean,
+        server_dir: "",
+        textures_dir: if disc_fs_exists(tex_candidate) { tex_candidate } else { "" },
+        props_dir: if disc_fs_exists(props_candidate) { props_candidate } else { "" },
+        rooms_dir: if has_map { map_dir } else { "" },
+        rooms_ini: if has_rooms_ini { rooms_ini_path } else { "" },
+        materials_ini: if disc_fs_exists(materials_ini_path) { materials_ini_path } else { "" },
+    })
+}
+
+/// Auto-discovers a local CB2 installation with zero hardcoded personal paths:
+/// 1. `user_override` (if non-empty and valid via `probe_cb2_game_dir`)
+/// 2. `CB2_GAME_DIR` environment variable (and `CB2_SERVER_DIR` for `server_dir`)
+/// 3. Steam `libraryfolders.vdf` libraries -> `<lib>\steamapps\common\SCP Containment Breach 2`
+pub fn discover_cb2_install(user_override: str) -> Cb2Install needs { std.sys.Env, std.sys.Fs } {
+    let raw_server = std.sys.Env.var("CB2_SERVER_DIR") ?? ""
+    let clean_server = disc_trim_trailing_sep(raw_server)
+    let server_dir = if !clean_server.is_empty() && disc_fs_exists(clean_server) {
+        clean_server
+    } else {
+        ""
+    }
+
+    // 1. Explicit user override
+    if !user_override.trim().is_empty() {
+        if probe_cb2_game_dir(user_override) is .Some(inst) {
+            inst.server_dir = server_dir
+            return inst
+        }
+    }
+
+    // 2. CB2_GAME_DIR environment variable
+    if std.sys.Env.var("CB2_GAME_DIR") is .Some(env_game) {
+        if !env_game.trim().is_empty() {
+            if probe_cb2_game_dir(env_game) is .Some(inst) {
+                inst.server_dir = server_dir
+                return inst
+            }
+        }
+    }
+
+    // 3. Steam libraryfolders.vdf auto-discovery
+    let vdf_candidates: Vec<str> = []
+    if std.sys.Env.var("PROGRAMFILES(X86)") is .Some(pf86) {
+        let trimmed_pf = disc_trim_trailing_sep(pf86)
+        if !trimmed_pf.is_empty() {
+            let p = std.path.join(
+                std.path.join(std.path.join(trimmed_pf, "Steam"), "steamapps"),
+                "libraryfolders.vdf",
+            )
+            vdf_candidates.push(p)
+        }
+    }
+    let default_x86 = "C:\\Program Files (x86)\\Steam\\steamapps\\libraryfolders.vdf"
+    if !disc_vec_contains_ci(vdf_candidates, default_x86) {
+        vdf_candidates.push(default_x86)
+    }
+    let default_x64 = "C:\\Program Files\\Steam\\steamapps\\libraryfolders.vdf"
+    if !disc_vec_contains_ci(vdf_candidates, default_x64) {
+        vdf_candidates.push(default_x64)
+    }
+
+    for vdf_path in vdf_candidates {
+        if !disc_fs_exists(vdf_path) {
+            continue
+        }
+        let read_res: Option<str> = try std.sys.Fs.read_text(vdf_path)
+        let .Some(vdf_text) = read_res else {
+            continue
+        }
+        if vdf_text.is_empty() {
+            continue
+        }
+        let libs = parse_steam_library_folders_vdf(vdf_text)
+        for lib in libs {
+            let cb2_dir = std.path.join(
+                std.path.join(std.path.join(lib, "steamapps"), "common"),
+                "SCP Containment Breach 2",
+            )
+            if probe_cb2_game_dir(cb2_dir) is .Some(inst) {
+                inst.server_dir = server_dir
+                return inst
+            }
+        }
+    }
+
+    Cb2Install { server_dir }
+}
+
+priv fn disc_walk_props(
+    dir: str,
+    rel_prefix: str,
+    top_category: str,
+    mut out: Vec<AssetEntry>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let has_cat = !top_category.is_empty()
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind == .Dir {
+            if has_cat {
+                disc_walk_props(full, rel, top_category, mut out)
+            } else {
+                disc_walk_props(full, rel, e.name, mut out)
+            }
+        } else if e.kind == .File {
+            let lower = std.text.ascii_lower_str(e.name)
+            if lower.ends_with(".b3d") {
+                let stem = disc_strip_ext(e.name, 4)
+                let cat = if has_cat { top_category.clone() } else { "props" }
+                out.push(AssetEntry {
+                    name: stem,
+                    rel_path: rel,
+                    full_path: full,
+                    category: cat,
+                })
+            }
+        }
+    }
+}
+
+/// Walks `install.props_dir` and returns sorted `.b3d` prop entries.
+pub fn list_cb2_props(install: Cb2Install) -> Vec<AssetEntry> needs { std.sys.Fs } {
+    let out: Vec<AssetEntry> = []
+    if install.props_dir.is_empty() {
+        return out
+    }
+    disc_walk_props(install.props_dir, "", "", mut out)
+    out.sort_by(disc_cmp_asset)
+    out
+}
+
+priv fn disc_room_zone_hint(stem: str) -> str {
+    let lower = std.text.ascii_lower_str(stem)
+    if lower.starts_with("cont") || lower.contains("_cont") {
+        return "cont"
+    }
+    if lower.contains("lcz") {
+        return "lcz"
+    }
+    if lower.contains("hcz") {
+        return "hcz"
+    }
+    if lower.contains("_ez") || lower.starts_with("ez_") || lower.ends_with("_ez") || lower == "ez" {
+        return "ez"
+    }
+    "other"
+}
+
+priv fn disc_walk_rooms(
+    dir: str,
+    rel_prefix: str,
+    mut out: Vec<AssetEntry>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind == .Dir {
+            disc_walk_rooms(full, rel, mut out)
+        } else if e.kind == .File {
+            let lower = std.text.ascii_lower_str(e.name)
+            if lower.ends_with(".rmesh") {
+                let stem = disc_strip_ext(e.name, 6)
+                out.push(AssetEntry {
+                    name: stem.clone(),
+                    rel_path: rel,
+                    full_path: full,
+                    category: disc_room_zone_hint(stem),
+                })
+            }
+        }
+    }
+}
+
+/// Walks `install.rooms_dir` and returns sorted `.rmesh` room entries with zone hints.
+pub fn list_cb2_rooms(install: Cb2Install) -> Vec<AssetEntry> needs { std.sys.Fs } {
+    let out: Vec<AssetEntry> = []
+    if install.rooms_dir.is_empty() {
+        return out
+    }
+    disc_walk_rooms(install.rooms_dir, "", mut out)
+    out.sort_by(disc_cmp_asset)
+    out
+}
+
+priv fn disc_walk_textures(
+    dir: str,
+    rel_prefix: str,
+    top_category: str,
+    mut out: Vec<AssetEntry>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let has_cat = !top_category.is_empty()
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind == .Dir {
+            if has_cat {
+                disc_walk_textures(full, rel, top_category, mut out)
+            } else {
+                disc_walk_textures(full, rel, e.name, mut out)
+            }
+        } else if e.kind == .File {
+            let lower = std.text.ascii_lower_str(e.name)
+            if lower.ends_with(".png") || lower.ends_with(".jpg") {
+                let stem = disc_strip_ext(e.name, 4)
+                let cat = if has_cat { top_category.clone() } else { "textures" }
+                out.push(AssetEntry {
+                    name: stem,
+                    rel_path: rel,
+                    full_path: full,
+                    category: cat,
+                })
+            }
+        }
+    }
+}
+
+/// Lists `.png` and `.jpg` texture files in `install.textures_dir`, sorted by relative path.
+pub fn list_cb2_textures(install: Cb2Install) -> Vec<AssetEntry> needs { std.sys.Fs } {
+    let out: Vec<AssetEntry> = []
+    if install.textures_dir.is_empty() {
+        return out
+    }
+    disc_walk_textures(install.textures_dir, "", "", mut out)
+    out.sort_by(disc_cmp_asset)
+    out
+}
