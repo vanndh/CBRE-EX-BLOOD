@@ -554,7 +554,8 @@ priv fn draw_viewport(s: AppState, mut v: ui.View<Msg>) {
         let hit_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 22u8, 1.0)) })
         v.col("vp_hit", ui.Box { style: hit_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
             if !s.vp_image_id.is_none() {
-                v.image("vp_img", ui.Size.new(s.vp_w, s.vp_h), s.vp_image_id)
+                let (iw, ih) = viewport_image_display_size(s)
+                v.image("vp_img", ui.Size.new(iw, ih), s.vp_image_id)
             } else {
                 let wait_st = v.style(ui.Style { font: ui.Font.sized(fs(s, 12.0), ui.FACE_MONO), color: .Some(c_muted()) })
                 v.text("vp_wait", tr(s.lang, "Рендер 3D-сцены...", "Rendering 3D viewport..."), wait_st)
@@ -1451,13 +1452,12 @@ priv fn draw_win(_id: u32, s: AppState, mut v: ui.View<Msg>) {
 priv fn upload_dirty_images(mut r: ui.app.Runner<u32, Msg>, mut s: AppState) needs { ui.WindowHost, std.sys.Fs } {
     let changed = false
 
-    if s.vp_dirty {
-        let scale = if s.vp_interactive { 0.55 } else { 1.0 }
-        let max_w: f64 = if s.vp_interactive { 720.0 } else { 1280.0 }
-        let max_h: f64 = if s.vp_interactive { 480.0 } else { 900.0 }
-        let rw = std.f64.clamp(std.f64.round(s.vp_w.to_f64() * scale), 320.0, max_w).to_u32()
-        let rh = std.f64.clamp(std.f64.round(s.vp_h.to_f64() * scale), 200.0, max_h).to_u32()
-        let fb = render_viewport_frame(s, rw, rh)
+    let (target_rw, target_rh) = compute_viewport_render_size(s.vp_w, s.vp_h, s.vp_interactive)
+    let size_mismatch = s.vp_fb_w != target_rw || s.vp_fb_h != target_rh
+    if s.vp_dirty || size_mismatch {
+        let fb = render_viewport_frame(s, target_rw, target_rh)
+        s.vp_fb_w = fb.width
+        s.vp_fb_h = fb.height
         let _ok = r.with_window(0u32, { mut win =>
             if s.vp_image_id.is_none() {
                 s.vp_image_id = win.upload_image(fb.rgba, fb.width.to_u64(), fb.height.to_u64())

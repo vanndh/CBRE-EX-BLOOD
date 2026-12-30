@@ -360,6 +360,54 @@ test "export overwrite guard dirty tracking and reload roundtrip" {
     }
 }
 
+test "viewport resize toggle library aspect ratio and hover clear" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = AppState.init()
+        apply_msg(mut s, .CloseSplash)
+        s.vp_dirty = false
+        let h0 = s.vp_h
+        apply_msg(mut s, .ToggleLibrary)
+        assert s.vp_dirty
+        assert s.vp_h < h0 - 200.0
+
+        // Maximized 1920x1027 must trigger re-render and stay crisp 1:1 native with zero aspect distortion.
+        s.vp_dirty = false
+        apply_msg(mut s, .WindowResized(ui.WindowInfo { w: 1920.0, h: 1027.0, scale: 1.0 }))
+        assert s.vp_dirty
+        let (rw_idle, rh_idle) = compute_viewport_render_size(s.vp_w, s.vp_h, false)
+        assert rw_idle == std.f64.round(s.vp_w.to_f64()).to_u32()
+        assert rh_idle == std.f64.round(s.vp_h.to_f64()).to_u32()
+
+        // Interactive render preserves aspect ratio exactly and avoids mushy 720x480 clamping.
+        let (rw_int, rh_int) = compute_viewport_render_size(1370.0, 570.0, true)
+        assert rw_int >= 960u32
+        let target_ar = 1370.0 / 570.0
+        let int_ar = rw_int.to_f64() / rh_int.to_f64()
+        assert std.f64.abs(int_ar - target_ar) < 0.015
+
+        // Stale framebuffer size is fitted inside viewport without squishing.
+        s.vp_fb_w = 890u32
+        s.vp_fb_h = 752u32
+        s.vp_w = 1370.0
+        s.vp_h = 570.0
+        let (dw, dh) = viewport_image_display_size(s)
+        let fb_ar = 890.0 / 752.0
+        let disp_ar = dw.to_f64() / dh.to_f64()
+        assert std.f64.abs(disp_ar - fb_ar) < 0.02
+
+        // Entering Orbit clears stale hover outline.
+        s.hovered_id = "brush_1"
+        s.hover_label = "Brush · test"
+        apply_msg(mut s, .ViewportInput(ui.InputEvent {
+            kind: .Down { button: .Left, clicks: 1u32 },
+            x: s.vp_rect.x + 200.0, y: s.vp_rect.y + 200.0,
+            rect: s.vp_rect, mods: ui.Mods { opt: true }, time_ns: 20u64,
+        }))
+        assert s.drag_mode == .Orbit
+        assert s.hovered_id.is_empty() && s.hover_label.is_empty()
+    }
+}
+
 test "headless draw_app renders splash help library favorites overwrite and drag ghost" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()

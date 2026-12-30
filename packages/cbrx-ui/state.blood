@@ -306,6 +306,8 @@ pub struct AppState {
 
     pub vp_w: f32 = 900.0
     pub vp_h: f32 = 760.0
+    pub vp_fb_w: u32 = 0
+    pub vp_fb_h: u32 = 0
     pub vp_rect: ui.Rect = ui.Rect { x: 232.0, y: 68.0, w: 900.0, h: 760.0 }
     pub vp_image_id: ui.ImageId = ui.ImageId.none()
     pub vp_dirty: bool = true
@@ -575,14 +577,71 @@ priv fn make_starter_room_session(zone: cbrx.schema.Zone, shape: cbrx.schema.Roo
     (session, err_msg)
 }
 
+/// Computes viewport framebuffer resolution with strictly uniform scaling so aspect ratio NEVER distorts.
+pub fn compute_viewport_render_size(vp_w: f32, vp_h: f32, interactive: bool) -> (u32, u32) {
+    let fw = std.f64.max(vp_w.to_f64(), 320.0)
+    let fh = std.f64.max(vp_h.to_f64(), 200.0)
+    let base_scale = if interactive { 0.85 } else { 1.0 }
+    let max_long = if interactive { 1152.0 } else { 1600.0 }
+    let sw = fw * base_scale
+    let sh = fh * base_scale
+    let long_side = std.f64.max(sw, sh)
+    let fit = if long_side > max_long { max_long / long_side } else { 1.0 }
+    let rw = std.f64.max(std.f64.round(sw * fit), 320.0).to_u32()
+    let rh = std.f64.max(std.f64.round(sh * fit), 200.0).to_u32()
+    (rw, rh)
+}
+
+/// Computes the exact drawn image rect (preserving uploaded framebuffer aspect ratio) centered inside `container`.
+pub fn viewport_image_display_size(s: AppState) -> (f32, f32) {
+    if s.vp_fb_w == 0 || s.vp_fb_h == 0 {
+        return (s.vp_w, s.vp_h)
+    }
+    let fb_aspect = s.vp_fb_w.to_f32() / s.vp_fb_h.to_f32()
+    let vp_aspect = s.vp_w / std.f32.max(s.vp_h, 1.0)
+    if std.f32.abs(fb_aspect - vp_aspect) < 0.015 {
+        return (s.vp_w, s.vp_h)
+    }
+    if fb_aspect > vp_aspect {
+        let w = s.vp_w
+        let h = std.f32.max(w / fb_aspect, 1.0)
+        (w, h)
+    } else {
+        let h = s.vp_h
+        let w = std.f32.max(h * fb_aspect, 1.0)
+        (w, h)
+    }
+}
+
+/// Maps a window-space pointer coordinate into normalized local image coordinates `(lx, ly, vw, vh, inside)`.
+priv fn map_ptr_to_vp_image(s: AppState, ev_x: f32, ev_y: f32, container: ui.Rect) -> (f64, f64, f64, f64, bool) {
+    let (iw, ih) = viewport_image_display_size(s)
+    let ix = container.x + (container.w - iw) * 0.5
+    let iy = container.y + (container.h - ih) * 0.5
+    let inside = ev_x >= ix && ev_x <= ix + iw && ev_y >= iy && ev_y <= iy + ih
+    let lx = (ev_x - ix).to_f64()
+    let ly = (ev_y - iy).to_f64()
+    let vw = std.f64.max(iw.to_f64(), 1.0)
+    let vh = std.f64.max(ih.to_f64(), 1.0)
+    (lx, ly, vw, vh, inside)
+}
+
 pub fn update_viewport_dimensions(mut s: AppState, win_w: f32, win_h: f32) {
     s.win_w = std.f32.max(win_w, 960.0)
     s.win_h = std.f32.max(win_h, 640.0)
     let drawer_h = if s.library_open { LIB_DRAWER_H + 4.0 } else { 0.0 }
     let avail_w = s.win_w - OUTLINER_W - INSPECTOR_W - 18.0
-    let avail_h = s.win_h - TOP_BAR_H - LIB_BAR_H - drawer_h - VP_BAR_H - VP_FTR_H - 22.0
-    s.vp_w = std.f32.max(avail_w, 320.0)
-    s.vp_h = std.f32.max(avail_h, 200.0)
+    let avail_h = s.win_h - TOP_BAR_H - LIB_BAR_H - drawer_h - VP_BAR_H - VP_FTR_H - 20.0
+    let new_w = std.f32.max(avail_w, 320.0)
+    let new_h = std.f32.max(avail_h, 200.0)
+    if std.f32.abs(new_w - s.vp_w) > 0.5 || std.f32.abs(new_h - s.vp_h) > 0.5 {
+        s.vp_w = new_w
+        s.vp_h = new_h
+        s.vp_interactive = false
+        s.vp_dirty = true
+        s.hovered_id = ""
+        s.hover_label = ""
+    }
     s.vp_rect = ui.Rect.new(OUTLINER_W + 9.0, TOP_BAR_H + VP_BAR_H + 9.0, s.vp_w, s.vp_h)
 
     let grid_w = std.f32.max(s.win_w - 200.0, 260.0)
@@ -1826,11 +1885,16 @@ priv fn cancel_active_gizmo_drag(mut s: AppState) {
 }
 
 priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
-    if ev.rect.w > 10.0 && ev.rect.h > 10.0 { s.vp_rect = ev.rect }
-    let vw = std.f64.max(s.vp_w.to_f64(), 1.0)
-    let vh = std.f64.max(s.vp_h.to_f64(), 1.0)
-    let lx = (ev.x - ev.rect.x).to_f64()
-    let ly = (ev.y - ev.rect.y).to_f64()
+    if ev.rect.w > 100.0 && ev.rect.h > 100.0 {
+        s.vp_rect = ev.rect
+        if std.f32.abs(ev.rect.w - s.vp_w) > 1.5 || std.f32.abs(ev.rect.h - s.vp_h) > 1.5 {
+            s.vp_w = ev.rect.w
+            s.vp_h = ev.rect.h
+            s.vp_interactive = false
+            s.vp_dirty = true
+        }
+    }
+    let (lx, ly, vw, vh, inside_img) = map_ptr_to_vp_image(s, ev.x, ev.y, ev.rect)
 
     match ev.kind {
         .Down { button, clicks: _ } => {
@@ -1839,6 +1903,7 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
             if button == .Right {
                 s.rmb_held = true
                 s.drag_mode = .Look
+                s.hovered_id = ""; s.hover_label = ""; s.vp_dirty = true
                 return
             }
             if button == .Middle {
@@ -1846,11 +1911,17 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
                     .Unity => if ev.mods.opt { DragMode.Orbit } else { DragMode.Pan }
                     .Blender => if ev.mods.shift { DragMode.Pan } else { DragMode.Orbit }
                 }
+                s.hovered_id = ""; s.hover_label = ""; s.vp_dirty = true
                 return
             }
             // Left button: Alt+LMB orbits; else check active 3D gizmo axis BEFORE picking.
             if ev.mods.opt {
                 s.drag_mode = .Orbit
+                s.hovered_id = ""; s.hover_label = ""; s.vp_dirty = true
+                return
+            }
+            if !inside_img {
+                s.drag_mode = .None
                 return
             }
             if !s.selected_id.is_empty() && !is_object_locked(s, s.selected_id) && s.tool != .Select {
@@ -1859,6 +1930,7 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
                 if hit_ax != .None {
                     s.active_axis = hit_ax
                     s.drag_mode = .Gizmo
+                    s.hovered_id = ""; s.hover_label = ""
                     s.gizmo_pivot = pivot
                     s.gizmo_axis_dir_cur = gizmo_axis_dir(hit_ax, s.gizmo_space, rot)
                     let ray = camera_screen_ray(s.camera, lx, ly, vw, vh)
@@ -1971,7 +2043,13 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
                 return
             }
 
-            // Idle hover: highlight gizmo axis first, else scene object under cursor.
+            // Idle hover: highlight gizmo axis first, else scene object under cursor (cleared when outside image).
+            if !inside_img {
+                if !s.hovered_id.is_empty() || s.hot_axis != .None {
+                    s.hovered_id = ""; s.hover_label = ""; s.hot_axis = .None; s.vp_dirty = true
+                }
+                return
+            }
             if !s.selected_id.is_empty() && !is_object_locked(s, s.selected_id) && s.tool != .Select {
                 let (_, pivot, rot) = object_world_bounds_and_rot(s, s.selected_id)
                 let new_hot = pick_gizmo_axis(s.camera, vw, vh, lx, ly, pivot, s.tool, s.gizmo_space, rot)
@@ -2005,7 +2083,7 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
             let was_none = s.drag_mode == .None
             s.drag_mode = .None
             if s.vp_interactive { s.vp_interactive = false; s.vp_dirty = true }
-            if button == .Left && was_none {
+            if button == .Left && was_none && inside_img {
                 let moved = std.f32.abs(ev.x - s.down_ptr_x) + std.f32.abs(ev.y - s.down_ptr_y)
                 if moved < 6.0 {
                     let hits = pick_all_scene_hits(s.session.doc, s.camera, lx, ly, vw, vh, s.hidden_ids, s.prop_cache)
@@ -2047,6 +2125,7 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
                 s.active_axis = .None
             }
             s.drag_mode = .None
+            s.hot_axis = .None
             if s.vp_interactive { s.vp_interactive = false; s.vp_dirty = true }
             if !s.hovered_id.is_empty() { s.hovered_id = ""; s.hover_label = ""; s.vp_dirty = true }
         }
@@ -2146,9 +2225,8 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
             let dist = std.f32.abs(ev.x - s.drag_start_x) + std.f32.abs(ev.y - s.drag_start_y)
             if dist >= 5.0 { s.drag_active = true }
             if s.drag_active && s.drag_kind == .Prop && pt_in_rect(ev.x, ev.y, s.vp_rect) {
-                let lx = (ev.x - s.vp_rect.x).to_f64()
-                let ly = (ev.y - s.vp_rect.y).to_f64()
-                let (hp, _) = pick_world_surface_hit(s.session.doc, s.camera, lx, ly, std.f64.max(s.vp_rect.w.to_f64(), 1.0), std.f64.max(s.vp_rect.h.to_f64(), 1.0))
+                let (lx, ly, vw, vh, _) = map_ptr_to_vp_image(s, ev.x, ev.y, s.vp_rect)
+                let (hp, _) = pick_world_surface_hit(s.session.doc, s.camera, lx, ly, vw, vh)
                 s.drag_preview_pos = .Some(snap_vec3(hp, s.snap_step))
                 s.vp_dirty = true
             } else if s.drag_preview_pos is .Some(_) {
@@ -2169,10 +2247,7 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
 
             if was_drag {
                 if pt_in_rect(ev.x, ev.y, s.vp_rect) {
-                    let lx = (ev.x - s.vp_rect.x).to_f64()
-                    let ly = (ev.y - s.vp_rect.y).to_f64()
-                    let vw = std.f64.max(s.vp_rect.w.to_f64(), 1.0)
-                    let vh = std.f64.max(s.vp_rect.h.to_f64(), 1.0)
+                    let (lx, ly, vw, vh, _) = map_ptr_to_vp_image(s, ev.x, ev.y, s.vp_rect)
                     match kind {
                         .Prop => {
                             let (hit_pos, _) = pick_world_surface_hit(s.session.doc, s.camera, lx, ly, vw, vh)
