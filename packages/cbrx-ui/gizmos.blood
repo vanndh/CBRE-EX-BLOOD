@@ -1,0 +1,403 @@
+namespace cbrx.ui
+
+/// Active viewport manipulation tool (Unity Q/W/E/R workflow).
+@derive(Copy, Eq, Show)
+pub enum TransformTool {
+    Select
+    Move
+    Rotate
+    Scale
+}
+
+/// Transform gizmo coordinate orientation.
+@derive(Copy, Eq, Show)
+pub enum GizmoSpace {
+    World
+    Local
+}
+
+/// Interactive axis handle on the 3D Move / Rotate / Scale gizmo.
+@derive(Copy, Eq, Show)
+pub enum GizmoAxis {
+    None
+    X
+    Y
+    Z
+}
+
+/// Camera navigation preset (Unity vs Blender feel).
+@derive(Copy, Eq, Show)
+pub enum NavPreset {
+    Unity
+    Blender
+}
+
+/// Exact world-to-screen projection matching `cbrx.render` `build_cam_basis` / `cam_to_screen`.
+pub fn project_world_to_vp(
+    rig: CameraRig,
+    vp_w: f64,
+    vp_h: f64,
+    p: cbrx.math.Vec3,
+) -> Option<(f64, f64, f64)> {
+    let w = std.f64.max(vp_w, 1.0)
+    let h = std.f64.max(vp_h, 1.0)
+    let fwd = rig.forward()
+    let right = rig.right()
+    let up = rig.up()
+    let d = p.sub(rig.pos)
+    let cz = d.dot(fwd)
+    if cz < 2.0 {
+        return .None
+    }
+    let cx = d.dot(right)
+    let cy = d.dot(up)
+    let tan_half_y = std.f64.tan(cbrx.math.deg_to_rad(rig.fov_deg) * 0.5)
+    let tan_half_x = tan_half_y * (w / h)
+    let ndc_x = cx / (cz * tan_half_x)
+    let ndc_y = cy / (cz * tan_half_y)
+    let sx = (ndc_x * 0.5 + 0.5) * w
+    let sy = (0.5 - ndc_y * 0.5) * h
+    .Some((sx, sy, cz))
+}
+
+/// Unit axis vector in either World or Local (Euler XYZ deg) space.
+pub fn gizmo_axis_dir(axis: GizmoAxis, space: GizmoSpace, rot_deg: cbrx.math.Vec3) -> cbrx.math.Vec3 {
+    let base = match axis {
+        .X => cbrx.math.Vec3.unit_x()
+        .Y => cbrx.math.Vec3.unit_y()
+        .Z => cbrx.math.Vec3.unit_z()
+        .None => cbrx.math.Vec3.unit_y()
+    }
+    match space {
+        .World => base
+        .Local => rotate_euler_deg(base, rot_deg).normalize()
+    }
+}
+
+/// Computes a screen-consistent gizmo arm length in world units (~85px on screen).
+pub fn gizmo_world_length(rig: CameraRig, pivot: cbrx.math.Vec3, vp_h: f64) -> f64 {
+    let dist = std.f64.max(pivot.sub(rig.pos).len(), 24.0)
+    let tan_half_y = std.f64.tan(cbrx.math.deg_to_rad(rig.fov_deg) * 0.5)
+    let world_h = 2.0 * dist * tan_half_y
+    let frac = 88.0 / std.f64.max(vp_h, 200.0)
+    std.f64.clamp(world_h * frac, 18.0, 260.0)
+}
+
+priv fn dist_point_to_segment_2d(
+    px: f64,
+    py: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> f64 {
+    let abx = bx - ax
+    let aby = by - ay
+    let len_sq = abx * abx + aby * aby
+    if len_sq < 0.001 {
+        let dx = px - ax
+        let dy = py - ay
+        return std.f64.sqrt(dx * dx + dy * dy)
+    }
+    let t = std.f64.clamp(((px - ax) * abx + (py - ay) * aby) / len_sq, 0.0, 1.0)
+    let cx = ax + abx * t
+    let cy = ay + aby * t
+    let dx = px - cx
+    let dy = py - cy
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn ring_basis(axis_dir: cbrx.math.Vec3) -> (cbrx.math.Vec3, cbrx.math.Vec3) {
+    let ref_v = if std.f64.abs(axis_dir.y) < 0.9 {
+        cbrx.math.Vec3.unit_y()
+    } else {
+        cbrx.math.Vec3.unit_x()
+    }
+    let u = axis_dir.cross(ref_v).normalize()
+    let v = axis_dir.cross(u).normalize()
+    (u, v)
+}
+
+/// Hit-tests the 2D screen projection of the active Move/Rotate/Scale gizmo at `pivot`.
+pub fn pick_gizmo_axis(
+    rig: CameraRig,
+    vp_w: f64,
+    vp_h: f64,
+    local_x: f64,
+    local_y: f64,
+    pivot: cbrx.math.Vec3,
+    tool: TransformTool,
+    space: GizmoSpace,
+    rot_deg: cbrx.math.Vec3,
+) -> GizmoAxis {
+    if tool == .Select {
+        return .None
+    }
+    let len = gizmo_world_length(rig, pivot, vp_h)
+    let axes: [GizmoAxis; 3] = [.X, .Y, .Z]
+    let best_dist: f64 = 14.0
+    let best_axis = GizmoAxis.None
+
+    if tool == .Rotate {
+        let segs: u64 = 24
+        for ax in axes {
+            let dir = gizmo_axis_dir(ax, space, rot_deg)
+            let (u, v) = ring_basis(dir)
+            for i in 0u64..segs {
+                let a0 = (i.to_f64() / segs.to_f64()) * 6.283185307179586
+                let a1 = ((i + 1u64).to_f64() / segs.to_f64()) * 6.283185307179586
+                let p0 = pivot.add(u.scale(std.f64.cos(a0) * len * 0.85)).add(v.scale(std.f64.sin(a0) * len * 0.85))
+                let p1 = pivot.add(u.scale(std.f64.cos(a1) * len * 0.85)).add(v.scale(std.f64.sin(a1) * len * 0.85))
+                if project_world_to_vp(rig, vp_w, vp_h, p0) is .Some((x0, y0, _)) {
+                    if project_world_to_vp(rig, vp_w, vp_h, p1) is .Some((x1, y1, _)) {
+                        let d = dist_point_to_segment_2d(local_x, local_y, x0, y0, x1, y1)
+                        if d < best_dist {
+                            best_dist = d
+                            best_axis = ax
+                        }
+                    }
+                }
+            }
+        }
+        return best_axis
+    }
+
+    // Move & Scale share axis lines from pivot -> tip.
+    let .Some((px0, py0, _)) = project_world_to_vp(rig, vp_w, vp_h, pivot) else {
+        return .None
+    }
+    for ax in axes {
+        let dir = gizmo_axis_dir(ax, space, rot_deg)
+        let tip = pivot.add(dir.scale(len))
+        if project_world_to_vp(rig, vp_w, vp_h, tip) is .Some((tx, ty, _)) {
+            let d = dist_point_to_segment_2d(local_x, local_y, px0, py0, tx, ty)
+            if d < best_dist {
+                best_dist = d
+                best_axis = ax
+            }
+        }
+    }
+    best_axis
+}
+
+/// Closest parameter `s` along world axis `(pivot, axis_dir)` to the cursor ray.
+pub fn ray_axis_param(ray: cbrx.math.Ray, pivot: cbrx.math.Vec3, axis_dir: cbrx.math.Vec3) -> f64 {
+    let w0 = pivot.sub(ray.origin)
+    let a = axis_dir.dot(axis_dir)
+    let b = axis_dir.dot(ray.dir)
+    let c = ray.dir.dot(ray.dir)
+    let d = axis_dir.dot(w0)
+    let e = ray.dir.dot(w0)
+    let denom = a * c - b * b
+    if std.f64.abs(denom) < 0.0001 {
+        return 0.0
+    }
+    (b * e - c * d) / denom
+}
+
+priv fn put_px_thick(mut fb: cbrx.render.Framebuffer, x: i64, y: i64, r: u8, g: u8, b: u8, thick: bool) {
+    let w = fb.width.to_i64()
+    let h = fb.height.to_i64()
+    if x >= 0 && y >= 0 && x < w && y < h {
+        fb.set_pixel(x.to_u32(), y.to_u32(), r, g, b, 255u8)
+    }
+    if thick {
+        if x + 1 >= 0 && y >= 0 && x + 1 < w && y < h {
+            fb.set_pixel((x + 1).to_u32(), y.to_u32(), r, g, b, 255u8)
+        }
+        if x >= 0 && y + 1 >= 0 && x < w && y + 1 < h {
+            fb.set_pixel(x.to_u32(), (y + 1).to_u32(), r, g, b, 255u8)
+        }
+    }
+}
+
+priv fn draw_line_2d(
+    mut fb: cbrx.render.Framebuffer,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    r: u8,
+    g: u8,
+    b: u8,
+    thick: bool,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let steps_f = std.f64.max(std.f64.abs(dx), std.f64.abs(dy))
+    if steps_f < 0.5 || steps_f > 4000.0 {
+        return
+    }
+    let steps = std.f64.ceil(steps_f).to_i64()
+    let inv = 1.0 / steps.to_f64()
+    for i in 0i64..(steps + 1i64) {
+        let t = i.to_f64() * inv
+        let px = std.f64.round(x0 + dx * t).to_i64()
+        let py = std.f64.round(y0 + dy * t).to_i64()
+        put_px_thick(mut fb, px, py, r, g, b, thick)
+    }
+}
+
+priv fn draw_line_3d(
+    mut fb: cbrx.render.Framebuffer,
+    rig: CameraRig,
+    a: cbrx.math.Vec3,
+    b: cbrx.math.Vec3,
+    r: u8,
+    g: u8,
+    bl: u8,
+    thick: bool,
+) {
+    let w = fb.width.to_f64()
+    let h = fb.height.to_f64()
+    let fwd = rig.forward()
+    let za = a.sub(rig.pos).dot(fwd)
+    let zb = b.sub(rig.pos).dot(fwd)
+    let near = 4.0
+    if za < near && zb < near {
+        return
+    }
+    let ca = if za < near {
+        let t = (near - za) / (zb - za)
+        a.lerp(b, t)
+    } else {
+        a
+    }
+    let cb = if zb < near {
+        let t = (near - zb) / (za - zb)
+        b.lerp(a, t)
+    } else {
+        b
+    }
+    if project_world_to_vp(rig, w, h, ca) is .Some((x0, y0, _)) {
+        if project_world_to_vp(rig, w, h, cb) is .Some((x1, y1, _)) {
+            draw_line_2d(mut fb, x0, y0, x1, y1, r, g, bl, thick)
+        }
+    }
+}
+
+priv fn draw_square_2d(
+    mut fb: cbrx.render.Framebuffer,
+    cx: f64,
+    cy: f64,
+    half: i64,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let xi = std.f64.round(cx).to_i64()
+    let yi = std.f64.round(cy).to_i64()
+    for dy in (-half)..(half + 1i64) {
+        for dx in (-half)..(half + 1i64) {
+            put_px_thick(mut fb, xi + dx, yi + dy, r, g, b, false)
+        }
+    }
+}
+
+/// Draws a crisp 3D bounding-box wireframe outline directly onto `fb`.
+pub fn draw_overlay_aabb(
+    mut fb: cbrx.render.Framebuffer,
+    rig: CameraRig,
+    box_: cbrx.math.Aabb,
+    r: u8,
+    g: u8,
+    b: u8,
+    thick: bool,
+) {
+    if box_.is_empty() {
+        return
+    }
+    let mn = box_.min
+    let mx = box_.max
+    let c000 = cbrx.math.Vec3.new(mn.x, mn.y, mn.z)
+    let c100 = cbrx.math.Vec3.new(mx.x, mn.y, mn.z)
+    let c110 = cbrx.math.Vec3.new(mx.x, mx.y, mn.z)
+    let c010 = cbrx.math.Vec3.new(mn.x, mx.y, mn.z)
+    let c001 = cbrx.math.Vec3.new(mn.x, mn.y, mx.z)
+    let c101 = cbrx.math.Vec3.new(mx.x, mn.y, mx.z)
+    let c111 = cbrx.math.Vec3.new(mx.x, mx.y, mx.z)
+    let c011 = cbrx.math.Vec3.new(mn.x, mx.y, mx.z)
+
+    draw_line_3d(mut fb, rig, c000, c100, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c100, c110, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c110, c010, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c010, c000, r, g, b, thick)
+
+    draw_line_3d(mut fb, rig, c001, c101, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c101, c111, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c111, c011, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c011, c001, r, g, b, thick)
+
+    draw_line_3d(mut fb, rig, c000, c001, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c100, c101, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c110, c111, r, g, b, thick)
+    draw_line_3d(mut fb, rig, c010, c011, r, g, b, thick)
+}
+
+priv fn axis_color(ax: GizmoAxis, hot: GizmoAxis, active: GizmoAxis) -> (u8, u8, u8) {
+    if ax == active || ax == hot {
+        return (255u8, 224u8, 76u8)
+    }
+    match ax {
+        .X => (238u8, 82u8, 82u8)
+        .Y => (94u8, 214u8, 108u8)
+        .Z => (78u8, 152u8, 248u8)
+        .None => (220u8, 220u8, 220u8)
+    }
+}
+
+/// Draws interactive RGB Move arrows, Rotate rings, or Scale handles at `pivot`.
+pub fn draw_transform_gizmo(
+    mut fb: cbrx.render.Framebuffer,
+    rig: CameraRig,
+    pivot: cbrx.math.Vec3,
+    tool: TransformTool,
+    space: GizmoSpace,
+    rot_deg: cbrx.math.Vec3,
+    hot: GizmoAxis,
+    active: GizmoAxis,
+) {
+    if tool == .Select {
+        return
+    }
+    let w = fb.width.to_f64()
+    let h = fb.height.to_f64()
+    let len = gizmo_world_length(rig, pivot, h)
+    let axes: [GizmoAxis; 3] = [.X, .Y, .Z]
+
+    if tool == .Rotate {
+        let segs: u64 = 24
+        for ax in axes {
+            let (r, g, b) = axis_color(ax, hot, active)
+            let dir = gizmo_axis_dir(ax, space, rot_deg)
+            let (u, v) = ring_basis(dir)
+            let thick = ax == hot || ax == active
+            for i in 0u64..segs {
+                let a0 = (i.to_f64() / segs.to_f64()) * 6.283185307179586
+                let a1 = ((i + 1u64).to_f64() / segs.to_f64()) * 6.283185307179586
+                let p0 = pivot.add(u.scale(std.f64.cos(a0) * len * 0.85)).add(v.scale(std.f64.sin(a0) * len * 0.85))
+                let p1 = pivot.add(u.scale(std.f64.cos(a1) * len * 0.85)).add(v.scale(std.f64.sin(a1) * len * 0.85))
+                draw_line_3d(mut fb, rig, p0, p1, r, g, b, thick)
+            }
+        }
+    } else {
+        for ax in axes {
+            let (r, g, b) = axis_color(ax, hot, active)
+            let dir = gizmo_axis_dir(ax, space, rot_deg)
+            let tip = pivot.add(dir.scale(len))
+            draw_line_3d(mut fb, rig, pivot, tip, r, g, b, true)
+            if project_world_to_vp(rig, w, h, tip) is .Some((tx, ty, _)) {
+                if tool == .Scale {
+                    draw_square_2d(mut fb, tx, ty, 4i64, r, g, b)
+                } else {
+                    draw_square_2d(mut fb, tx, ty, 3i64, r, g, b)
+                }
+            }
+        }
+    }
+
+    // Center pivot dot
+    if project_world_to_vp(rig, w, h, pivot) is .Some((px, py, _)) {
+        draw_square_2d(mut fb, px, py, 3i64, 245u8, 245u8, 245u8)
+    }
+}

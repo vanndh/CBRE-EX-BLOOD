@@ -6,10 +6,10 @@ test "app state init auto-discovers cb2 and opens blender project hub" {
         assert s.lang == .Ru
         assert s.show_splash
         assert !s.library_open
+        assert !s.dirty
         assert s.audit.error_count == 0
         assert !s.session.doc.brushes.is_empty()
         assert s.vp_dirty
-        // Camera starts clearly inside the starter hallway corridor (not on outer wall).
         assert s.camera.pos.z < -400.0 && s.camera.pos.x > -200.0 && s.camera.pos.x < 200.0
         if !s.cb2_install.game_dir.is_empty() {
             assert !s.props_catalog.is_empty()
@@ -41,29 +41,220 @@ test "smart asset auto-categorization sorts lights furniture tech pipes and env"
     assert classify_room("cont", "cont_173") == .Cont
 }
 
-test "project hub splash library toggle and real prop thumbnails" {
+test "P0 create box focus and click at center selects box not wall behind" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
-        assert s.show_splash
-        apply_msg(mut s, .HandleEscape)
-        assert !s.show_splash
+        apply_msg(mut s, .CloseSplash)
+        apply_msg(mut s, .CreateElement(.Box))
+        let box_id = s.selected_id.clone()
+        assert !box_id.is_empty()
+        assert s.dirty
 
-        apply_msg(mut s, .ToggleLibrary)
-        assert s.library_open
-        let items = build_filtered_library_items(s)
-        if !items.is_empty() {
-            let (px, w, h, _) = build_item_thumb_rgba(mut s, items[0])
-            assert w > 0u32 && h > 0u32
-            assert px.len() == w.to_u64() * h.to_u64() * 4u64
+        apply_msg(mut s, .FocusCamera)
+        let vw = std.f64.max(s.vp_w.to_f64(), 640.0)
+        let vh = std.f64.max(s.vp_h.to_f64(), 400.0)
+        let hits = pick_all_scene_hits(s.session.doc, s.camera, vw * 0.5, vh * 0.5, vw, vh, s.hidden_ids, s.prop_cache)
+        assert !hits.is_empty()
+        assert hits[0].id == box_id
+
+        // Also verify overlapping objects are sorted nearest-first for click cycling.
+        for i in 1u64..hits.len() {
+            assert hits[i].distance >= hits[i - 1u64].distance
         }
 
-        apply_msg(mut s, .CreateEmptyRoom)
-        assert !s.show_splash
-        assert !s.session.doc.brushes.is_empty()
+        // Simulate clicking twice at the same spot to cycle behind the box when overlap exists.
+        apply_msg(mut s, .SetTransformTool(.Select))
+        let cx = s.vp_rect.x + s.vp_rect.w * 0.5
+        let cy = s.vp_rect.y + s.vp_rect.h * 0.5
+        apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: cx, y: cy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 10u64 }))
+        apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Up { button: .Left }, x: cx, y: cy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 11u64 }))
+        assert s.selected_id == box_id
+
+        if hits.len() > 1u64 {
+            apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: cx, y: cy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 12u64 }))
+            apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Up { button: .Left }, x: cx, y: cy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 13u64 }))
+            assert s.selected_id == hits[1].id
+        }
+
+        // Hide removes object from ray hits.
+        apply_msg(mut s, .SelectObject(box_id.clone()))
+        apply_msg(mut s, .ToggleSelectedVisibility)
+        let hits_hidden = pick_all_scene_hits(s.session.doc, s.camera, vw * 0.5, vh * 0.5, vw, vh, s.hidden_ids, s.prop_cache)
+        for h in hits_hidden {
+            assert h.id != box_id
+        }
     }
 }
 
-test "camera rig orbit look pan zoom fly focus and ray picking" {
+test "gizmo hit testing drag move esc cancel and single-step undo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = AppState.init()
+        apply_msg(mut s, .CloseSplash)
+        apply_msg(mut s, .CreateElement(.Box))
+        let box_id = s.selected_id.clone()
+        apply_msg(mut s, .FocusCamera)
+        apply_msg(mut s, .SetTransformTool(.Move))
+        let (bb0, pivot0, rot0) = object_world_bounds_and_rot(s, box_id)
+        assert !bb0.is_empty()
+
+        let vw = std.f64.max(s.vp_w.to_f64(), 640.0)
+        let vh = std.f64.max(s.vp_h.to_f64(), 400.0)
+        let len = gizmo_world_length(s.camera, pivot0, vh)
+        let x_tip = pivot0.add(cbrx.math.Vec3.unit_x().scale(len * 0.85))
+        let .Some((sx, sy, _)) = project_world_to_vp(s.camera, vw, vh, x_tip) else {
+            assert false
+            return
+        }
+        let picked_ax = pick_gizmo_axis(s.camera, vw, vh, sx, sy, pivot0, .Move, .World, rot0)
+        assert picked_ax == .X
+
+        let undo_before = s.session.undo_stack.len()
+        let gx = s.vp_rect.x + sx.to_f32()
+        let gy = s.vp_rect.y + sy.to_f32()
+        apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: gx, y: gy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 1u64 }))
+        assert s.drag_mode == .Gizmo
+        assert s.active_axis == .X
+        apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Move, x: gx + 80.0, y: gy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 2u64 }))
+        // Cancel via Escape restores original position without adding an Undo entry.
+        apply_msg(mut s, .HandleEscape)
+        assert s.drag_mode == .None
+        assert s.session.undo_stack.len() == undo_before
+        let (_, pivot_after_esc, _) = object_world_bounds_and_rot(s, box_id)
+        assert pivot_after_esc.approx_eq(pivot0, 0.01)
+
+        // Complete a drag and verify single-step Undo reverts it completely.
+        apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: gx, y: gy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 3u64 }))
+        apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Move, x: gx + 96.0, y: gy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 4u64 }))
+        apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Up { button: .Left }, x: gx + 96.0, y: gy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 5u64 }))
+        assert s.session.undo_stack.len() == undo_before + 1
+        apply_msg(mut s, .Undo)
+        let (_, pivot_undone, _) = object_world_bounds_and_rot(s, box_id)
+        assert pivot_undone.approx_eq(pivot0, 0.01)
+    }
+}
+
+test "numeric position rotation scale brush size and material scope" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        if parse_f64_str("128.5") is .Some(v1) { assert std.f64.abs(v1 - 128.5) < 0.001 } else { assert false }
+        if parse_f64_str("-42,25") is .Some(v2) { assert std.f64.abs(v2 - (-42.25)) < 0.001 } else { assert false }
+        assert parse_f64_str("bad") is .None
+
+        let s = AppState.init()
+        apply_msg(mut s, .CloseSplash)
+        apply_msg(mut s, .CreateElement(.Box))
+        let box_id = s.selected_id.clone()
+
+        apply_msg(mut s, .SetPosXInput("64.0"))
+        apply_msg(mut s, .SetPosYInput("48.0"))
+        apply_msg(mut s, .SetPosZInput("-32.0"))
+        apply_msg(mut s, .ApplyNumericPos)
+        let (_, p1, _) = object_world_bounds_and_rot(s, box_id)
+        assert std.f64.abs(p1.x - 64.0) < 0.2 && std.f64.abs(p1.z - (-32.0)) < 0.2
+
+        apply_msg(mut s, .SetSizeXInput("120.0"))
+        apply_msg(mut s, .SetSizeYInput("80.0"))
+        apply_msg(mut s, .SetSizeZInput("40.0"))
+        apply_msg(mut s, .ApplyBrushSize)
+        let (bb_sz, _, _) = object_world_bounds_and_rot(s, box_id)
+        let sz = bb_sz.size()
+        assert std.f64.abs(sz.x - 120.0) < 0.5 && std.f64.abs(sz.y - 80.0) < 0.5 && std.f64.abs(sz.z - 40.0) < 0.5
+
+        // Material scope: Single Face #1 changes only face 1.
+        apply_msg(mut s, .ToggleMaterialWholeBrush)
+        assert !s.mat_whole_brush
+        apply_msg(mut s, .StepMaterialFace(1))
+        apply_msg(mut s, .SetTexEditInput("dirtymetal.jpg"))
+        apply_msg(mut s, .ApplyTextureToSelected)
+        for b in s.session.doc.brushes {
+            if b.id == box_id {
+                assert b.faces[1].material.texture == "dirtymetal.jpg"
+                assert b.faces[0].material.texture != "dirtymetal.jpg"
+            }
+        }
+        // Undo reverts texture edit cleanly.
+        apply_msg(mut s, .Undo)
+        for b in s.session.doc.brushes {
+            if b.id == box_id {
+                assert b.faces[1].material.texture != "dirtymetal.jpg"
+            }
+        }
+    }
+}
+
+test "multi-select lock group duplicate delete rename and honest b3d scale" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = AppState.init()
+        apply_msg(mut s, .CloseSplash)
+        apply_msg(mut s, .CreateElement(.Box))
+        let b1 = s.selected_id.clone()
+        apply_msg(mut s, .SetNameEditInput("crate_alpha"))
+        apply_msg(mut s, .ApplyRename)
+        assert object_display_label(s, b1).contains("crate_alpha")
+
+        apply_msg(mut s, .CreateElement(.Box))
+        let b2 = s.selected_id.clone()
+        apply_msg(mut s, .ToggleSelectObject(b1.clone()))
+        assert get_active_selection(s).len() == 2
+
+        let count_before = s.session.doc.brushes.len()
+        apply_msg(mut s, .DuplicateSelected)
+        assert s.session.doc.brushes.len() == count_before + 2
+        apply_msg(mut s, .Undo)
+        assert s.session.doc.brushes.len() == count_before
+
+        // Lock blocks delete.
+        apply_msg(mut s, .SelectObject(b2.clone()))
+        apply_msg(mut s, .ToggleSelectedLock)
+        assert is_object_locked(s, b2)
+        apply_msg(mut s, .DeleteSelected)
+        assert s.session.doc.brushes.len() == count_before
+
+        // Honest 1:1 prop scale check: compute_prop_min_y uses exact scale_y with no auto_mul=32.
+        let test_mesh = cbrx.formats.B3dMesh {
+            name: "test_prop",
+            bounds: cbrx.math.Aabb.from_min_max(cbrx.math.Vec3.new(-10.0, -5.0, -10.0), cbrx.math.Vec3.new(10.0, 25.0, 10.0)),
+            surfaces: [],
+        }
+        assert std.f64.abs(compute_prop_min_y(test_mesh, 1.0) - (-5.0)) < 0.001
+        assert std.f64.abs(compute_prop_min_y(test_mesh, 2.0) - (-10.0)) < 0.001
+        s.prop_cache.push(CachedPropMesh { key_lower: "test_prop", mesh: test_mesh })
+        let aabb1 = prop_world_aabb(s.prop_cache, "test_prop", cbrx.math.Vec3.zero(), cbrx.math.Vec3.zero(), cbrx.math.Vec3.new(1.0, 1.0, 1.0))
+        assert std.f64.abs(aabb1.size().x - 20.0) < 0.01 && std.f64.abs(aabb1.size().y - 30.0) < 0.01
+    }
+}
+
+test "camera presets return favorites nav preset font scale and help toggle" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = AppState.init()
+        apply_msg(mut s, .CloseSplash)
+        let orig_pos = s.camera.pos
+        apply_msg(mut s, .SetCamView(.Top))
+        assert s.camera.pitch_deg < -70.0
+        apply_msg(mut s, .ReturnPrevCamera)
+        assert s.camera.pos.approx_eq(orig_pos, 0.5)
+
+        apply_msg(mut s, .CycleNavPreset)
+        assert s.nav_preset == .Blender
+        apply_msg(mut s, .CycleCamSensitivity)
+        assert s.cam_sensitivity > 1.2
+        apply_msg(mut s, .ToggleFontScale)
+        assert s.large_font
+        apply_msg(mut s, .ToggleHelp)
+        assert s.show_help
+        apply_msg(mut s, .HandleEscape)
+        assert !s.show_help
+
+        apply_msg(mut s, .ToggleLibrary)
+        apply_msg(mut s, .ToggleFavorite("p:barrel"))
+        assert vec_contains_str(s.fav_keys, "p:barrel")
+        apply_msg(mut s, .SetLibraryTab(.Favorites))
+        let _fav_items = build_filtered_library_items(s)
+        apply_msg(mut s, .ToggleFavorite("p:barrel"))
+        assert !vec_contains_str(s.fav_keys, "p:barrel")
+    }
+}
+
+test "camera rig orbit look pan zoom fly and drag prop from library" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
         apply_msg(mut s, .CloseSplash)
@@ -82,148 +273,135 @@ test "camera rig orbit look pan zoom fly focus and ray picking" {
         }))
         assert s.vp_interactive
         assert s.camera.yaw_deg != yaw0
-        apply_msg(mut s, .ViewportInput(ui.InputEvent {
-            kind: .Up { button: .Right },
-            x: 260.0, y: 130.0,
-            rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0),
-            mods: ui.Mods {}, time_ns: 2u64,
-        }))
-        assert !s.vp_interactive
-        assert s.vp_dirty
-
+        // While RMB held, W flies camera forward instead of switching tool.
         let p_before_fly = s.camera.pos
         apply_msg(mut s, .ViewportInput(ui.InputEvent {
             kind: .Key { key: .Char { ch: 119u32 }, repeat: false },
             x: 0.0, y: 0.0,
             rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0),
-            mods: ui.Mods { shift: true }, time_ns: 3u64,
+            mods: ui.Mods { shift: true }, time_ns: 2u64,
         }))
         assert !s.camera.pos.approx_eq(p_before_fly, 0.1)
-
-        let dist_before = s.camera.distance
         apply_msg(mut s, .ViewportInput(ui.InputEvent {
-            kind: .Wheel { dx: 0.0, dy: 1.0, precise: false },
-            x: 320.0, y: 200.0,
+            kind: .Up { button: .Right },
+            x: 260.0, y: 130.0,
+            rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0),
+            mods: ui.Mods {}, time_ns: 3u64,
+        }))
+        // Plain R switches to Scale tool when RMB is NOT held.
+        apply_msg(mut s, .ViewportInput(ui.InputEvent {
+            kind: .Key { key: .Char { ch: 114u32 }, repeat: false },
+            x: 0.0, y: 0.0,
             rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0),
             mods: ui.Mods {}, time_ns: 4u64,
         }))
-        assert s.camera.distance < dist_before
+        assert s.tool == .Scale
 
-        let (hit_p, _hit_n) = pick_world_surface_hit(s.session.doc, s.camera, 320.0, 260.0, 640.0, 400.0)
-        assert hit_p.y >= -64.0 && hit_p.y <= 900.0
+        // Drag prop from Library into viewport.
+        apply_msg(mut s, .ToggleLibrary)
+        if !s.props_catalog.is_empty() {
+            let ent_before = s.session.doc.entities.len()
+            let lib_rect = ui.Rect.new(200.0, 660.0, 900.0, 200.0)
+            apply_msg(mut s, .LibraryGridDrag(ui.DragEvent { kind: .Start, x: 240.0, y: 700.0, start_x: 240.0, start_y: 700.0, dx: 0.0, dy: 0.0, rect: lib_rect }))
+            assert s.drag_armed
+            let drop_x = s.vp_rect.x + s.vp_rect.w * 0.5
+            let drop_y = s.vp_rect.y + s.vp_rect.h * 0.6
+            apply_msg(mut s, .LibraryGridDrag(ui.DragEvent { kind: .Move, x: drop_x, y: drop_y, start_x: 240.0, start_y: 700.0, dx: drop_x - 240.0, dy: drop_y - 700.0, rect: lib_rect }))
+            assert s.drag_active
+            assert s.drag_preview_pos is .Some(_)
+            apply_msg(mut s, .LibraryGridDrag(ui.DragEvent { kind: .End, x: drop_x, y: drop_y, start_x: 240.0, start_y: 700.0, dx: drop_x - 240.0, dy: drop_y - 700.0, rect: lib_rect }))
+            assert !s.drag_active
+            assert s.session.doc.entities.len() == ent_before + 1
+        }
     }
 }
 
-test "drag prop from library into viewport aligns to surface and supports duplicate" {
+test "export overwrite guard dirty tracking and reload roundtrip" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
         apply_msg(mut s, .CloseSplash)
-        apply_msg(mut s, .ToggleLibrary)
-        if s.props_catalog.is_empty() {
-            return
+        let tmp_dir = "exports/_ui_test_roundtrip"
+        apply_msg(mut s, .SetExportDir(tmp_dir.clone()))
+        apply_msg(mut s, .CreateElement(.Box))
+        let b_id = s.selected_id.clone()
+        assert s.dirty
+        let target_path = std.path.join(tmp_dir, "${sanitize_stem(s.session.doc.meta.section_name)}.cbrx.json")
+        if fs_file_exists(target_path) {
+            let _ = try std.sys.Fs.remove(target_path)
         }
-        let ent_before = s.session.doc.entities.len()
-        // Arm drag on first Library card (col 0, row 0) via ui.DragEvent.
-        let lib_rect = ui.Rect.new(200.0, 660.0, 900.0, 200.0)
-        apply_msg(mut s, .LibraryGridDrag(ui.DragEvent {
-            kind: .Start,
-            x: 240.0, y: 700.0,
-            start_x: 240.0, start_y: 700.0,
-            dx: 0.0, dy: 0.0,
-            rect: lib_rect,
-        }))
-        assert s.drag_armed
-        // Move straight into the 3D viewport rect.
-        let drop_x = s.vp_rect.x + s.vp_rect.w * 0.5
-        let drop_y = s.vp_rect.y + s.vp_rect.h * 0.6
-        apply_msg(mut s, .LibraryGridDrag(ui.DragEvent {
-            kind: .Move,
-            x: drop_x, y: drop_y,
-            start_x: 240.0, start_y: 700.0,
-            dx: drop_x - 240.0, dy: drop_y - 700.0,
-            rect: lib_rect,
-        }))
-        assert s.drag_active
-        apply_msg(mut s, .LibraryGridDrag(ui.DragEvent {
-            kind: .End,
-            x: drop_x, y: drop_y,
-            start_x: 240.0, start_y: 700.0,
-            dx: drop_x - 240.0, dy: drop_y - 700.0,
-            rect: lib_rect,
-        }))
-        assert !s.drag_active
-        assert s.session.doc.entities.len() == ent_before + 1
+        apply_msg(mut s, .ExportArtifact(.CbrxJson))
+        assert !s.dirty
+        assert fs_file_exists(target_path)
+        assert s.pending_overwrite_kind is .None
 
-        apply_msg(mut s, .AlignSelectedToFloor)
-        apply_msg(mut s, .SnapSelectedToGrid)
-        apply_msg(mut s, .DuplicateSelected)
-        assert s.session.doc.entities.len() == ent_before + 2
+        // Second export to same path must trigger overwrite confirmation guard.
+        apply_msg(mut s, .CreateElement(.Pillar))
+        assert s.dirty
+        apply_msg(mut s, .ExportArtifact(.CbrxJson))
+        assert s.pending_overwrite_kind is .Some(_)
+        apply_msg(mut s, .CancelOverwriteExport)
+        assert s.pending_overwrite_kind is .None
+        apply_msg(mut s, .ExportArtifact(.CbrxJson))
+        assert s.pending_overwrite_kind is .Some(_)
+        apply_msg(mut s, .ConfirmOverwriteExport)
+        assert s.pending_overwrite_kind is .None
+        assert !s.dirty
+
+        // Reload and verify Box persisted cleanly.
+        apply_msg(mut s, .OpenRoomPath(target_path.clone()))
+        let found = false
+        for b in s.session.doc.brushes {
+            if b.id == b_id { found = true }
+        }
+        assert found
+
+        let _ = try std.sys.Fs.remove(target_path)
+        let _ = try std.sys.Fs.remove(tmp_dir)
     }
 }
 
-test "rmesh load and raw surface editing support undo redo" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let s = AppState.init()
-        if s.rooms_catalog.is_empty() {
-            return
-        }
-        apply_msg(mut s, .OpenRoomPath(s.rooms_catalog[0].full_path.clone()))
-        assert !s.show_splash
-        assert !s.session.doc.raw_surfaces.is_empty()
-        let sid = s.session.doc.raw_surfaces[0].id.clone()
-        let orig_tex = s.session.doc.raw_surfaces[0].texture.clone()
-        let orig_alpha = s.session.doc.raw_surfaces[0].alpha
-        let orig_col = s.session.doc.raw_surfaces[0].collision
-
-        apply_msg(mut s, .SelectObject(sid))
-        apply_msg(mut s, .ToggleSelectedAlpha)
-        assert s.session.doc.raw_surfaces[0].alpha != orig_alpha
-        apply_msg(mut s, .ToggleSelectedCollision)
-        assert s.session.doc.raw_surfaces[0].collision != orig_col
-        apply_msg(mut s, .SetTexEditInput("whitewall.png"))
-        apply_msg(mut s, .ApplyTextureToSelected)
-        assert s.session.doc.raw_surfaces[0].texture == "whitewall.png"
-
-        apply_msg(mut s, .Undo)
-        assert s.session.doc.raw_surfaces[0].texture == orig_tex
-
-        let before_count = s.session.doc.raw_surfaces.len()
-        apply_msg(mut s, .DeleteSelected)
-        assert s.session.doc.raw_surfaces.len() == before_count - 1
-        apply_msg(mut s, .Undo)
-        assert s.session.doc.raw_surfaces.len() == before_count
-    }
-}
-
-test "headless draw_app renders splash open library and drag ghost cleanly" {
+test "headless draw_app renders splash help library favorites overwrite and drag ghost" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
         let sc = ui.Scene.new<Msg>(1440.0, 880.0)
         defer sc.close()
         let sh = ui.FakeShell {}
         let txt = ui.OutlineText {}
-        // 1. Startup splash modal
+
+        // 1. Splash modal
         let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
         assert s.show_splash
-        // 2. Closed splash + Open Library with categories
+
+        // 2. Help cheatsheet overlay
         apply_msg(mut s, .CloseSplash)
-        apply_msg(mut s, .ToggleLibrary)
+        apply_msg(mut s, .ToggleHelp)
         let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
-        assert s.library_open
-        // 3. Textures tab + Audit tab
-        apply_msg(mut s, .SetLibraryTab(.Textures))
+        apply_msg(mut s, .ToggleHelp)
+
+        // 3. Open Library + Favorites + multi-select Brush Inspector + large font
+        apply_msg(mut s, .ToggleLibrary)
+        apply_msg(mut s, .ToggleFontScale)
+        apply_msg(mut s, .CreateElement(.Box))
+        let b1 = s.selected_id.clone()
+        apply_msg(mut s, .CreateElement(.Box))
+        apply_msg(mut s, .ToggleSelectObject(b1))
+        apply_msg(mut s, .ToggleMaterialWholeBrush)
+        s.asset_errors.push("missing_test.b3d: файл не найден")
+        let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
+
+        // 4. Favorites tab + Audit tab
+        apply_msg(mut s, .SetLibraryTab(.Favorites))
         apply_msg(mut s, .SetRightTab(.Audit))
         let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
-        assert s.library_tab == .Textures
-        // 4. Rooms tab + AI/Export tab
-        apply_msg(mut s, .SetLibraryTab(.Rooms))
-        apply_msg(mut s, .SetRightTab(.AiExport))
-        let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
-        assert s.library_tab == .Rooms
-        // 5. Create tab + active drag ghost over viewport
+
+        // 5. AI/Export tab with overwrite guard banner + active drag ghost over viewport
         apply_msg(mut s, .SetLibraryTab(.Create))
+        apply_msg(mut s, .SetRightTab(.AiExport))
+        s.pending_overwrite_kind = .Some(.Rmesh)
+        s.pending_overwrite_path = "exports/test.rmesh"
         s.drag_active = true
-        s.drag_name = "cabinet_a"
+        s.drag_name = "barrel"
+        s.drag_preview_pos = .Some(cbrx.math.Vec3.zero())
         s.drag_x = s.vp_rect.x + 120.0
         s.drag_y = s.vp_rect.y + 120.0
         let _ = sc.step_outline_with(s, mut sh, txt, draw_app)

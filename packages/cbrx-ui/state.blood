@@ -14,6 +14,7 @@ pub enum LibraryTab {
     Props
     Textures
     Rooms
+    Favorites
     Create
 }
 
@@ -32,6 +33,7 @@ pub enum DragMode {
     Orbit
     Look
     Pan
+    Gizmo
 }
 
 /// Export file target kind.
@@ -59,6 +61,17 @@ pub enum CreateElem {
     SoundEmitter
 }
 
+/// Quick orthographic/preset camera angles.
+@derive(Copy, Eq, Show)
+pub enum CamViewAngle {
+    ThreeQuarter
+    Front
+    Back
+    Left
+    Right
+    Top
+}
+
 /// Cached GPU thumbnail image for a single Library asset (`.b3d`, texture, or `.rmesh`).
 pub struct ThumbEntry {
     pub key: str
@@ -75,6 +88,7 @@ pub struct LibraryCardItem {
     pub full_path: str
     pub rel_path: str
     pub thumb_key: str
+    pub fav_key: str
 }
 
 /// All messages dispatched into `apply_msg`.
@@ -83,6 +97,9 @@ pub enum Msg {
     OpenSplash
     CloseSplash
     ToggleLibrary
+    ToggleHelp
+    ToggleOutlinerGrouped
+    ToggleFontScale
     SetRightTab(RightTab)
     SetLibraryTab(LibraryTab)
     SetPropCat(PropCategory)
@@ -90,6 +107,7 @@ pub enum Msg {
     SetRoomCat(RoomCategory)
     LibraryPrevPage
     LibraryNextPage
+    ToggleFavorite(str)
     WindowResized(ui.WindowInfo)
 
     SetCb2GameInput(str)
@@ -97,11 +115,44 @@ pub enum Msg {
     SetOpenPathInput(str)
     OpenRoomFromInput
     OpenRoomPath(str)
+    RestoreAutosave
     SetOutlinerFilter(str)
     SetAssetFilter(str)
     SetExportDir(str)
     SetTexEditInput(str)
     SetPropModelInput(str)
+    SetNameEditInput(str)
+    SetPosXInput(str)
+    SetPosYInput(str)
+    SetPosZInput(str)
+    SetRotXInput(str)
+    SetRotYInput(str)
+    SetRotZInput(str)
+    SetScaleXInput(str)
+    SetScaleYInput(str)
+    SetScaleZInput(str)
+    SetSizeXInput(str)
+    SetSizeYInput(str)
+    SetSizeZInput(str)
+
+    ApplyRename
+    ApplyNumericPos
+    ApplyNumericRot
+    ResetRot
+    ApplyNumericScale
+    ResetScale
+    SetPropScaleUniformVal(f64)
+    FitPropHeight(f64)
+    ApplyBrushSize
+    ToggleMaterialWholeBrush
+    StepMaterialFace(i64)
+
+    SetTransformTool(TransformTool)
+    ToggleGizmoSpace
+    CycleSnapStep
+    CycleAngleStep
+    CycleNavPreset
+    CycleCamSensitivity
 
     SetNewRoomZone(cbrx.schema.Zone)
     SetNewRoomShape(cbrx.schema.RoomShape)
@@ -115,14 +166,15 @@ pub enum Msg {
     Undo
     Redo
     SelectObject(str)
+    ToggleSelectObject(str)
     ClearSelection
     DuplicateSelected
     DeleteSelected
     NudgeSelected(cbrx.math.Vec3)
     AlignSelectedToFloor
     SnapSelectedToGrid
-    CycleSnapStep
     ToggleSelectedVisibility
+    ToggleSelectedLock
     ToggleSelectedCollision
     ToggleSelectedAlpha
     ApplyTextureToSelected
@@ -148,6 +200,8 @@ pub enum Msg {
     ToggleOverlayGrid
     ToggleOverlayDoorways
     ToggleOverlayGizmos
+    SetCamView(CamViewAngle)
+    ReturnPrevCamera
     ResetCamera
     FocusCamera
     ViewportInput(ui.InputEvent)
@@ -162,20 +216,29 @@ pub enum Msg {
     SubmitAcpPrompt
 
     ExportArtifact(ExportKind)
+    ConfirmOverwriteExport
+    CancelOverwriteExport
+    ClearAssetErrors
     NoOp
 }
 
-/// Complete desktop editor state (Blender Project Hub + Unity Library + live textured D3D12 viewport).
+/// Complete desktop editor state (Blender Project Hub + Unity Library + P0/P1 Gizmos & Numeric Inspector).
 pub struct AppState {
     pub lang: Lang = .Ru
     pub show_splash: bool = true
     pub library_open: bool = false
+    pub show_help: bool = false
+    pub outliner_grouped: bool = true
+    pub large_font: bool = false
     pub library_tab: LibraryTab = .Props
     pub prop_cat: PropCategory = .All
     pub tex_cat: TexCategory = .All
     pub room_cat: RoomCategory = .All
     pub library_page: u64 = 0
     pub thumbs_pending_count: u64 = 0
+    pub fav_keys: Vec<str> = []
+    pub last_lib_fav_key: str = ""
+    pub last_lib_name: str = ""
 
     pub cb2_game_input: str = ""
     pub cb2_install: cbrx.formats.Cb2Install
@@ -183,22 +246,63 @@ pub struct AppState {
     pub rooms_catalog: Vec<cbrx.formats.AssetEntry> = []
     pub textures_catalog: Vec<cbrx.formats.AssetEntry> = []
     pub recent_rooms: Vec<str> = []
+    pub has_autosave: bool = false
+    pub dirty: bool = false
+    pub pending_overwrite_kind: Option<ExportKind> = .None
+    pub pending_overwrite_path: str = ""
 
     pub open_path_input: str = ""
+    pub project_file_path: str = ""
     pub active_room_dir: str = ""
     pub export_dir: str = "exports"
     pub outliner_filter: str = ""
     pub asset_filter: str = ""
     pub tex_edit_input: str = ""
     pub prop_model_input: str = ""
+    pub name_edit_input: str = ""
+    pub mat_whole_brush: bool = true
+    pub mat_face_index: i64 = 0
+
+    // Numeric transform fields (synced bidirectionally with selection & gizmo drags)
+    pub pos_x_in: str = "0.0"
+    pub pos_y_in: str = "0.0"
+    pub pos_z_in: str = "0.0"
+    pub rot_x_in: str = "0.0"
+    pub rot_y_in: str = "0.0"
+    pub rot_z_in: str = "0.0"
+    pub scl_x_in: str = "1.0"
+    pub scl_y_in: str = "1.0"
+    pub scl_z_in: str = "1.0"
+    pub size_x_in: str = "64.0"
+    pub size_y_in: str = "96.0"
+    pub size_z_in: str = "64.0"
 
     pub session: cbrx.commands.EditorSession
     pub policy: cbrx.acp.SafetyPolicy
     pub audit: cbrx.audit.AuditReport
     pub camera: CameraRig
+    pub prev_cam_pos: cbrx.math.Vec3 = cbrx.math.Vec3 { x: -120.0, y: 210.0, z: -640.0 }
+    pub prev_cam_target: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 145.0, z: 140.0 }
+    pub nav_preset: NavPreset = .Unity
+    pub cam_sensitivity: f64 = 1.0
+    pub rmb_held: bool = false
+
     pub vp_pass: cbrx.render.RenderPass = .Lit
     pub overlays: cbrx.render.ViewportOverlays = cbrx.render.ViewportOverlays {}
     pub snap_step: f64 = 16.0
+    pub angle_step: f64 = 15.0
+
+    // Transform gizmo state
+    pub tool: TransformTool = .Move
+    pub gizmo_space: GizmoSpace = .World
+    pub hot_axis: GizmoAxis = .None
+    pub active_axis: GizmoAxis = .None
+    pub gizmo_start_param: f64 = 0.0
+    pub gizmo_start_ptr_x: f32 = 0.0
+    pub gizmo_start_ptr_y: f32 = 0.0
+    pub gizmo_pivot: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub gizmo_axis_dir_cur: cbrx.math.Vec3 = cbrx.math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub gizmo_before_doc: Option<cbrx.schema.RoomDocument> = .None
 
     pub vp_w: f32 = 900.0
     pub vp_h: f32 = 760.0
@@ -212,6 +316,11 @@ pub struct AppState {
     pub last_ptr_y: f32 = 0.0
     pub down_ptr_x: f32 = 0.0
     pub down_ptr_y: f32 = 0.0
+    pub last_pick_x: f32 = -999.0
+    pub last_pick_y: f32 = -999.0
+    pub pick_cycle_idx: u64 = 0
+    pub hovered_id: str = ""
+    pub hover_label: str = ""
 
     // Asset drag-and-drop from Library directly into 3D viewport
     pub drag_armed: bool = false
@@ -225,19 +334,23 @@ pub struct AppState {
     pub drag_start_y: f32 = 0.0
     pub drag_x: f32 = 0.0
     pub drag_y: f32 = 0.0
+    pub drag_preview_pos: Option<cbrx.math.Vec3> = .None
     pub last_lib_cols: u64 = 6
 
     pub win_w: f32 = 1440.0
     pub win_h: f32 = 880.0
     pub right_tab: RightTab = .Inspector
     pub selected_id: str = ""
-    pub hidden_surface_ids: Vec<str> = []
+    pub selected_ids: Vec<str> = []
+    pub hidden_ids: Vec<str> = []
+    pub locked_ids: Vec<str> = []
 
     pub texture_bank: cbrx.render.TextureBank
     pub missing_textures: Vec<str> = []
     pub prop_cache: Vec<CachedPropMesh> = []
     pub missing_props: Vec<str> = []
     pub thumb_cache: Vec<ThumbEntry> = []
+    pub asset_errors: Vec<str> = []
 
     pub status: str = ""
     pub last_export_report: str = ""
@@ -249,16 +362,17 @@ pub struct AppState {
 }
 
 pub const LIB_PAGE_SIZE: u64 = 24
-pub const LIB_CARD_W: f32 = 134.0
-pub const LIB_CARD_H: f32 = 112.0
+pub const LIB_CARD_W: f32 = 136.0
+pub const LIB_CARD_H: f32 = 116.0
 pub const LIB_CARD_GAP: f32 = 6.0
-pub const LIB_DRAWER_H: f32 = 292.0
+pub const LIB_DRAWER_H: f32 = 300.0
 pub const LIB_BAR_H: f32 = 30.0
-pub const OUTLINER_W: f32 = 224.0
-pub const INSPECTOR_W: f32 = 276.0
+pub const OUTLINER_W: f32 = 236.0
+pub const INSPECTOR_W: f32 = 296.0
 pub const TOP_BAR_H: f32 = 34.0
-pub const VP_BAR_H: f32 = 28.0
-pub const VP_FTR_H: f32 = 18.0
+pub const VP_BAR_H: f32 = 52.0
+pub const VP_FTR_H: f32 = 20.0
+pub const AUTOSAVE_PATH: str = "exports/.autosave.cbrx.json"
 
 priv fn trim_wrapping_quotes(raw: str) -> str {
     let s = raw.trim()
@@ -275,9 +389,7 @@ priv fn basename_of(path: str) -> str {
     let start: u64 = 0
     for i in 0u64..n {
         let ch = t.byte(i)
-        if ch == 47u8 || ch == 92u8 {
-            start = i + 1
-        }
+        if ch == 47u8 || ch == 92u8 { start = i + 1 }
     }
     if start >= n { t.clone() } else { t[start..n].clone() }
 }
@@ -285,24 +397,15 @@ priv fn basename_of(path: str) -> str {
 priv fn parent_dir_of(path: str) -> str {
     let trimmed = trim_wrapping_quotes(path)
     let end = trimmed.len()
-    while end > 0 && (trimmed.byte(end - 1) == 47u8 || trimmed.byte(end - 1) == 92u8) {
-        end -= 1
-    }
+    while end > 0 && (trimmed.byte(end - 1) == 47u8 || trimmed.byte(end - 1) == 92u8) { end -= 1 }
     let last_sep: u64 = 0
     let found = false
     for i in 0u64..end {
         let ch = trimmed.byte(i)
-        if ch == 47u8 || ch == 92u8 {
-            last_sep = i
-            found = true
-        }
+        if ch == 47u8 || ch == 92u8 { last_sep = i; found = true }
     }
-    if !found || last_sep == 0 {
-        return ""
-    }
-    if last_sep == 2 && trimmed.byte(1) == 58u8 {
-        return trimmed[0..3].clone()
-    }
+    if !found || last_sep == 0 { return "" }
+    if last_sep == 2 && trimmed.byte(1) == 58u8 { return trimmed[0..3].clone() }
     trimmed[0..last_sep].clone()
 }
 
@@ -315,11 +418,9 @@ priv fn normalize_prop_stem(raw: str) -> str {
     base
 }
 
-priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+pub fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
     for item in items {
-        if item == needle {
-            return true
-        }
+        if item == needle { return true }
     }
     false
 }
@@ -327,18 +428,70 @@ priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
 priv fn vec_remove_str(mut items: Vec<str>, needle: str) {
     let kept: Vec<str> = []
     for item in items {
-        if item != needle {
-            kept.push(item.clone())
-        }
+        if item != needle { kept.push(item.clone()) }
     }
     items = kept
 }
 
 priv fn contains_ci(hay: str, needle: str) -> bool {
-    if needle.is_empty() {
-        return true
-    }
+    if needle.is_empty() { return true }
     std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(needle))
+}
+
+priv fn fmt_num_1(val: f64) -> str {
+    let scaled = std.f64.round(val * 10.0).to_i64()
+    let neg = scaled < 0
+    let mag = if neg { -scaled } else { scaled }
+    let whole = mag / 10
+    let frac = mag % 10
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn fmt_num_2(val: f64) -> str {
+    let scaled = std.f64.round(val * 100.0).to_i64()
+    let neg = scaled < 0
+    let mag = if neg { -scaled } else { scaled }
+    let whole = mag / 100
+    let frac = mag % 100
+    let pad = if frac < 10 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${pad}" } else { "${whole}.${pad}" }
+}
+
+/// Parses a plain decimal string (supports optional `-`/`+`, decimal point or comma).
+pub fn parse_f64_str(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let i: u64 = 0
+    let n = s.len()
+    let neg = false
+    let b0 = s.byte(0)
+    if b0 == 45u8 { neg = true; i = 1 }
+    else if b0 == 43u8 { i = 1 }
+    if i >= n { return .None }
+    let val: f64 = 0.0
+    let seen_digit = false
+    let seen_dot = false
+    let frac_mul: f64 = 0.1
+    while i < n {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let d = (b - 48u8).to_f64()
+            if seen_dot {
+                val += d * frac_mul
+                frac_mul *= 0.1
+            } else {
+                val = val * 10.0 + d
+            }
+            seen_digit = true
+        } else if (b == 46u8 || b == 44u8) && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if !seen_digit { return .None }
+    .Some(if neg { -val } else { val })
 }
 
 priv fn sanitize_stem(raw: str) -> str {
@@ -347,23 +500,15 @@ priv fn sanitize_stem(raw: str) -> str {
     let b = std.text.Builder.new()
     for i in 0u64..t.len() {
         let ch = t.byte(i)
-        if std.text.is_ascii_alnum(ch) || ch == 95u8 || ch == 45u8 {
-            b.push_byte(ch)
-        } else {
-            b.push_byte(95u8)
-        }
+        if std.text.is_ascii_alnum(ch) || ch == 95u8 || ch == 45u8 { b.push_byte(ch) }
+        else { b.push_byte(95u8) }
     }
     let out = b.finish()
     if out.is_empty() { "custom_room" } else { out }
 }
 
 priv fn zone_tag(zone: cbrx.schema.Zone) -> str {
-    match zone {
-        .Lcz => "lcz"
-        .Hcz => "hcz"
-        .Ez => "ez"
-        .Other => "custom"
-    }
+    match zone { .Lcz => "lcz", .Hcz => "hcz", .Ez => "ez", .Other => "custom" }
 }
 
 priv fn shape_tag(shape: cbrx.schema.RoomShape) -> str {
@@ -387,26 +532,29 @@ priv fn zone_lighting_preset(zone: cbrx.schema.Zone) -> str {
 }
 
 pub fn rmesh_target_label(t: cbrx.schema.RmeshTarget) -> str {
-    match t {
-        .RoomMesh21 => "RoomMesh2.1"
-        .RoomMesh2 => "RoomMesh2"
-        .LegacyRoomMesh => "RoomMesh"
-    }
+    match t { .RoomMesh21 => "RoomMesh2.1", .RoomMesh2 => "RoomMesh2", .LegacyRoomMesh => "RoomMesh" }
 }
 
 pub fn build_safety_policy(install: cbrx.formats.Cb2Install) -> cbrx.acp.SafetyPolicy {
     let roots: Vec<str> = []
-    if !install.game_dir.is_empty() {
-        roots.push(install.game_dir.clone())
-    }
-    if !install.server_dir.is_empty() {
-        roots.push(install.server_dir.clone())
-    }
+    if !install.game_dir.is_empty() { roots.push(install.game_dir.clone()) }
+    if !install.server_dir.is_empty() { roots.push(install.server_dir.clone()) }
     cbrx.acp.SafetyPolicy {
         project_root: ".",
         readonly_game_roots: roots,
         max_unprompted_deletes: 10,
         auto_allow_session_edits: true,
+    }
+}
+
+priv fn push_asset_error(mut s: AppState, msg: str) {
+    s.asset_errors.push(msg.clone())
+    if s.asset_errors.len() > 8 {
+        let kept: Vec<str> = []
+        for i in (s.asset_errors.len() - 8)..s.asset_errors.len() {
+            kept.push(s.asset_errors[i].clone())
+        }
+        s.asset_errors = kept
     }
 }
 
@@ -416,20 +564,12 @@ priv fn make_starter_room_session(zone: cbrx.schema.Zone, shape: cbrx.schema.Roo
     let err_msg = ""
     let shell_res = try session.execute(
         "build_room_shell",
-        .BuildRoomShell {
-            wall_thickness: 32.0,
-            corridor_half_width: 256.0,
-            clear_existing: true,
-        },
+        .BuildRoomShell { wall_thickness: 32.0, corridor_half_width: 256.0, clear_existing: true },
     )
-    if shell_res is .Err(e) {
-        err_msg = e.message
-    }
+    if shell_res is .Err(e) { err_msg = e.message }
     let preset = zone_lighting_preset(zone)
     let light_res = try session.execute("starter_lighting", .ApplyLightingPreset { preset })
-    if light_res is .Err(e) && err_msg.is_empty() {
-        err_msg = e.message
-    }
+    if light_res is .Err(e) && err_msg.is_empty() { err_msg = e.message }
     session.undo_stack.clear()
     session.redo_stack.clear()
     (session, err_msg)
@@ -439,14 +579,13 @@ pub fn update_viewport_dimensions(mut s: AppState, win_w: f32, win_h: f32) {
     s.win_w = std.f32.max(win_w, 960.0)
     s.win_h = std.f32.max(win_h, 640.0)
     let drawer_h = if s.library_open { LIB_DRAWER_H + 4.0 } else { 0.0 }
-    let avail_w = s.win_w - OUTLINER_W - INSPECTOR_W - 16.0
-    let avail_h = s.win_h - TOP_BAR_H - LIB_BAR_H - drawer_h - VP_BAR_H - VP_FTR_H - 20.0
+    let avail_w = s.win_w - OUTLINER_W - INSPECTOR_W - 18.0
+    let avail_h = s.win_h - TOP_BAR_H - LIB_BAR_H - drawer_h - VP_BAR_H - VP_FTR_H - 22.0
     s.vp_w = std.f32.max(avail_w, 320.0)
     s.vp_h = std.f32.max(avail_h, 200.0)
-    s.vp_rect = ui.Rect.new(OUTLINER_W + 8.0, TOP_BAR_H + VP_BAR_H + 8.0, s.vp_w, s.vp_h)
+    s.vp_rect = ui.Rect.new(OUTLINER_W + 9.0, TOP_BAR_H + VP_BAR_H + 9.0, s.vp_w, s.vp_h)
 
-    // Compute visible Library grid column count (inside drawer minus 164pt category rail & padding).
-    let grid_w = std.f32.max(s.win_w - 196.0, 260.0)
+    let grid_w = std.f32.max(s.win_w - 200.0, 260.0)
     let cols_f = std.f32.floor((grid_w + LIB_CARD_GAP) / (LIB_CARD_W + LIB_CARD_GAP))
     let cols = if cols_f < 2.0 { 2u64 } else { cols_f.to_u64() }
     s.last_lib_cols = std.num.min(cols, 10u64)
@@ -458,87 +597,147 @@ pub fn pt_in_rect(x: f32, y: f32, r: ui.Rect) -> bool {
 
 pub fn lookup_thumb_id(s: AppState, key: str) -> ui.ImageId {
     for entry in s.thumb_cache {
-        if entry.key == key {
-            return entry.image_id
-        }
+        if entry.key == key { return entry.image_id }
     }
     ui.ImageId.none()
 }
 
 pub fn has_thumb_entry(s: AppState, key: str) -> bool {
     for entry in s.thumb_cache {
-        if entry.key == key {
-            return true
-        }
+        if entry.key == key { return true }
     }
     false
 }
 
-/// Returns filtered items for the currently active Library tab, category, and search query.
+pub fn is_object_locked(s: AppState, id: str) -> bool {
+    if vec_contains_str(s.locked_ids, id) { return true }
+    for b in s.session.doc.brushes {
+        if b.id == id { return b.locked }
+    }
+    false
+}
+
+pub fn is_object_hidden(s: AppState, id: str) -> bool {
+    if vec_contains_str(s.hidden_ids, id) { return true }
+    for b in s.session.doc.brushes {
+        if b.id == id { return !b.visible }
+    }
+    false
+}
+
+pub fn object_display_label(s: AppState, id: str) -> str {
+    for b in s.session.doc.brushes {
+        if b.id == id { return "Brush · ${if b.name.is_empty() { b.id.clone() } else { b.name.clone() }}" }
+    }
+    for rs in s.session.doc.raw_surfaces {
+        if rs.id == id { return "Surface · ${if rs.name.is_empty() { rs.texture.clone() } else { rs.name.clone() }}" }
+    }
+    for e in s.session.doc.entities {
+        if e.id == id {
+            let t = match e.kind {
+                .Light(_) => "Light"
+                .Spotlight(_) => "Spot"
+                .PropMesh(_) => "Prop"
+                .SaveScreen(_) => "Screen"
+                .Waypoint => "Waypoint"
+                .SoundEmitter(_) => "Sound"
+                .ReflectionProbe(_) => "Probe"
+                .Door(_) => "Door"
+                .ItemSpawn(_) => "Item"
+                .Custom(_) => "Entity"
+            }
+            return "${t} · ${if e.name.is_empty() { e.id.clone() } else { e.name.clone() }}"
+        }
+    }
+    id.clone()
+}
+
+/// Computes world-space AABB, pivot, and Euler rotation of any scene object (`Brush`, `RawSurface`, or `Entity`).
+pub fn object_world_bounds_and_rot(s: AppState, id: str) -> (cbrx.math.Aabb, cbrx.math.Vec3, cbrx.math.Vec3) {
+    for b in s.session.doc.brushes {
+        if b.id == id {
+            let bb = cbrx.csg.brush_aabb(b)
+            return (bb, bb.center(), cbrx.math.Vec3.zero())
+        }
+    }
+    for rs in s.session.doc.raw_surfaces {
+        if rs.id == id {
+            let bb = cbrx.math.Aabb.empty()
+            for v in rs.vertices { bb = bb.include_point(v.pos) }
+            return (bb, bb.center(), cbrx.math.Vec3.zero())
+        }
+    }
+    for e in s.session.doc.entities {
+        if e.id == id {
+            match e.kind {
+                .PropMesh(pm) => {
+                    let bb = prop_world_aabb(s.prop_cache, pm.model_name, e.pos, pm.rotation, pm.scale)
+                    return (bb, e.pos, pm.rotation)
+                }
+                .Spotlight(sp) => {
+                    let bb = cbrx.math.Aabb.from_min_max(e.pos.add(cbrx.math.Vec3.new(-20.0, -20.0, -20.0)), e.pos.add(cbrx.math.Vec3.new(20.0, 20.0, 20.0)))
+                    return (bb, e.pos, cbrx.math.Vec3.new(sp.pitch, sp.yaw, 0.0))
+                }
+                .Door(dd) => {
+                    let bb = cbrx.math.Aabb.from_min_max(e.pos.add(cbrx.math.Vec3.new(-64.0, 0.0, -16.0)), e.pos.add(cbrx.math.Vec3.new(64.0, 240.0, 16.0)))
+                    return (bb, e.pos, dd.rotation)
+                }
+                .ReflectionProbe(rp) => {
+                    return (rp.bounds, rp.bounds.center(), cbrx.math.Vec3.zero())
+                }
+                _ => {
+                    let bb = cbrx.math.Aabb.from_min_max(e.pos.add(cbrx.math.Vec3.new(-20.0, -20.0, -20.0)), e.pos.add(cbrx.math.Vec3.new(20.0, 20.0, 20.0)))
+                    return (bb, e.pos, cbrx.math.Vec3.zero())
+                }
+            }
+        }
+    }
+    (cbrx.math.Aabb.empty(), cbrx.math.Vec3.zero(), cbrx.math.Vec3.zero())
+}
+
 pub fn build_filtered_library_items(s: AppState) -> Vec<LibraryCardItem> {
     let out: Vec<LibraryCardItem> = []
-    match s.library_tab {
-        .Props => {
-            for e in s.props_catalog {
-                let cat = classify_prop(e.name, e.rel_path)
-                if s.prop_cat != .All && cat != s.prop_cat {
-                    continue
-                }
-                if !contains_ci(e.name, s.asset_filter) && !contains_ci(e.rel_path, s.asset_filter) {
-                    continue
-                }
-                out.push(LibraryCardItem {
-                    kind: .Prop,
-                    name: e.name.clone(),
-                    asset_id: e.rel_path.clone(),
-                    cat_short: prop_cat_short(s.lang, cat),
-                    full_path: e.full_path.clone(),
-                    rel_path: e.rel_path.clone(),
-                    thumb_key: "p:${std.text.ascii_lower_str(e.name)}",
-                })
-            }
+    if s.library_tab == .Props || s.library_tab == .Favorites {
+        for e in s.props_catalog {
+            let fk = "p:${std.text.ascii_lower_str(e.name)}"
+            if s.library_tab == .Favorites && !vec_contains_str(s.fav_keys, fk) { continue }
+            let cat = classify_prop(e.name, e.rel_path)
+            if s.library_tab == .Props && s.prop_cat != .All && cat != s.prop_cat { continue }
+            if !contains_ci(e.name, s.asset_filter) && !contains_ci(e.rel_path, s.asset_filter) { continue }
+            out.push(LibraryCardItem {
+                kind: .Prop, name: e.name.clone(), asset_id: e.rel_path.clone(),
+                cat_short: prop_cat_short(s.lang, cat), full_path: e.full_path.clone(),
+                rel_path: e.rel_path.clone(), thumb_key: fk.clone(), fav_key: fk,
+            })
         }
-        .Textures => {
-            for e in s.textures_catalog {
-                let cat = classify_texture(e.name, e.rel_path)
-                if s.tex_cat != .All && cat != s.tex_cat {
-                    continue
-                }
-                if !contains_ci(e.name, s.asset_filter) && !contains_ci(e.rel_path, s.asset_filter) {
-                    continue
-                }
-                out.push(LibraryCardItem {
-                    kind: .Texture,
-                    name: e.name.clone(),
-                    asset_id: e.rel_path.clone(),
-                    cat_short: tex_cat_label(s.lang, cat),
-                    full_path: e.full_path.clone(),
-                    rel_path: e.rel_path.clone(),
-                    thumb_key: "t:${std.text.ascii_lower_str(e.rel_path)}",
-                })
-            }
+    }
+    if s.library_tab == .Textures || s.library_tab == .Favorites {
+        for e in s.textures_catalog {
+            let fk = "t:${std.text.ascii_lower_str(e.rel_path)}"
+            if s.library_tab == .Favorites && !vec_contains_str(s.fav_keys, fk) { continue }
+            let cat = classify_texture(e.name, e.rel_path)
+            if s.library_tab == .Textures && s.tex_cat != .All && cat != s.tex_cat { continue }
+            if !contains_ci(e.name, s.asset_filter) && !contains_ci(e.rel_path, s.asset_filter) { continue }
+            out.push(LibraryCardItem {
+                kind: .Texture, name: e.name.clone(), asset_id: e.rel_path.clone(),
+                cat_short: tex_cat_label(s.lang, cat), full_path: e.full_path.clone(),
+                rel_path: e.rel_path.clone(), thumb_key: fk.clone(), fav_key: fk,
+            })
         }
-        .Rooms => {
-            for e in s.rooms_catalog {
-                let cat = classify_room(e.category, e.name)
-                if s.room_cat != .All && cat != s.room_cat {
-                    continue
-                }
-                if !contains_ci(e.name, s.asset_filter) && !contains_ci(e.rel_path, s.asset_filter) {
-                    continue
-                }
-                out.push(LibraryCardItem {
-                    kind: .Room,
-                    name: e.name.clone(),
-                    asset_id: e.rel_path.clone(),
-                    cat_short: room_cat_label(s.lang, cat),
-                    full_path: e.full_path.clone(),
-                    rel_path: e.rel_path.clone(),
-                    thumb_key: "r:${std.text.ascii_lower_str(e.rel_path)}",
-                })
-            }
+    }
+    if s.library_tab == .Rooms || s.library_tab == .Favorites {
+        for e in s.rooms_catalog {
+            let fk = "r:${std.text.ascii_lower_str(e.rel_path)}"
+            if s.library_tab == .Favorites && !vec_contains_str(s.fav_keys, fk) { continue }
+            let cat = classify_room(e.category, e.name)
+            if s.library_tab == .Rooms && s.room_cat != .All && cat != s.room_cat { continue }
+            if !contains_ci(e.name, s.asset_filter) && !contains_ci(e.rel_path, s.asset_filter) { continue }
+            out.push(LibraryCardItem {
+                kind: .Room, name: e.name.clone(), asset_id: e.rel_path.clone(),
+                cat_short: room_cat_label(s.lang, cat), full_path: e.full_path.clone(),
+                rel_path: e.rel_path.clone(), thumb_key: fk.clone(), fav_key: fk,
+            })
         }
-        .Create => {}
     }
     out
 }
@@ -546,27 +745,21 @@ pub fn build_filtered_library_items(s: AppState) -> Vec<LibraryCardItem> {
 pub fn count_props_in_cat(s: AppState, cat: PropCategory) -> u64 {
     if cat == .All { return s.props_catalog.len() }
     let n: u64 = 0
-    for e in s.props_catalog {
-        if classify_prop(e.name, e.rel_path) == cat { n += 1 }
-    }
+    for e in s.props_catalog { if classify_prop(e.name, e.rel_path) == cat { n += 1 } }
     n
 }
 
 pub fn count_textures_in_cat(s: AppState, cat: TexCategory) -> u64 {
     if cat == .All { return s.textures_catalog.len() }
     let n: u64 = 0
-    for e in s.textures_catalog {
-        if classify_texture(e.name, e.rel_path) == cat { n += 1 }
-    }
+    for e in s.textures_catalog { if classify_texture(e.name, e.rel_path) == cat { n += 1 } }
     n
 }
 
 pub fn count_rooms_in_cat(s: AppState, cat: RoomCategory) -> u64 {
     if cat == .All { return s.rooms_catalog.len() }
     let n: u64 = 0
-    for e in s.rooms_catalog {
-        if classify_room(e.category, e.name) == cat { n += 1 }
-    }
+    for e in s.rooms_catalog { if classify_room(e.category, e.name) == cat { n += 1 } }
     n
 }
 
@@ -577,24 +770,30 @@ priv fn push_undo_doc(mut s: AppState, label: str, before: cbrx.schema.RoomDocum
         after: s.session.doc.clone(),
     })
     s.session.redo_stack.clear()
+    s.dirty = true
+}
+
+priv fn try_autosave(mut s: AppState) needs { std.sys.Fs } {
+    if !s.dirty || s.policy.is_protected_path("exports") { return }
+    let mk = try std.sys.Fs.make_dir_all("exports")
+    if mk is .Err(_) { return }
+    let json_res = try s.session.doc.to_json_pretty()
+    if json_res is .Ok(txt) {
+        let wr = try std.sys.write_text(AUTOSAVE_PATH, txt)
+        if wr is .Ok(_) { s.has_autosave = true }
+    }
 }
 
 priv fn fs_file_exists(path: str) -> bool needs { std.sys.Fs } {
-    if path.is_empty() {
-        return false
-    }
+    if path.is_empty() { return false }
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
 
 priv fn find_texture_path(s: AppState, tex_name: str) -> str needs { std.sys.Fs } {
     let key = std.text.ascii_lower_str(basename_of(tex_name).trim())
-    if key.is_empty() {
-        return ""
-    }
+    if key.is_empty() { return "" }
     for entry in s.textures_catalog {
-        if std.text.ascii_lower_str(basename_of(entry.rel_path)) == key {
-            return entry.full_path.clone()
-        }
+        if std.text.ascii_lower_str(basename_of(entry.rel_path)) == key { return entry.full_path.clone() }
     }
     if !s.cb2_install.textures_dir.is_empty() {
         let p1 = std.path.join(s.cb2_install.textures_dir, tex_name.trim())
@@ -611,44 +810,34 @@ priv fn find_texture_path(s: AppState, tex_name: str) -> str needs { std.sys.Fs 
 
 pub fn ensure_texture_loaded(mut s: AppState, tex_name: str) -> bool needs { std.sys.Fs } {
     let key = std.text.ascii_lower_str(basename_of(tex_name).trim())
-    if key.is_empty() {
-        return false
-    }
-    if s.texture_bank.find_index(key) >= 0 {
-        return true
-    }
-    if vec_contains_str(s.missing_textures, key) {
-        return false
-    }
+    if key.is_empty() { return false }
+    if s.texture_bank.find_index(key) >= 0 { return true }
+    if vec_contains_str(s.missing_textures, key) { return false }
     let path = find_texture_path(s, tex_name)
     if path.is_empty() {
-        s.missing_textures.push(key)
+        s.missing_textures.push(key.clone())
+        push_asset_error(mut s, "tex '${tex_name}': файл не найден")
         return false
     }
     let bytes = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => {
-            s.missing_textures.push(key)
+            s.missing_textures.push(key.clone())
+            push_asset_error(mut s, "tex '${tex_name}': ошибка чтения")
             return false
         }
     }
-    let idx = s.texture_bank.add_encoded(key, bytes)
-    if idx >= 0 {
-        return true
-    }
+    if s.texture_bank.add_encoded(key, bytes) >= 0 { return true }
     s.missing_textures.push(key)
+    push_asset_error(mut s, "tex '${tex_name}': неподдерживаемый формат")
     false
 }
 
 priv fn find_prop_path(s: AppState, model_name: str) -> str needs { std.sys.Fs } {
     let stem = normalize_prop_stem(model_name)
     let stem_lower = std.text.ascii_lower_str(stem)
-    if stem_lower.is_empty() {
-        return ""
-    }
+    if stem_lower.is_empty() { return "" }
     for entry in s.props_catalog {
-        if std.text.ascii_lower_str(entry.name) == stem_lower {
-            return entry.full_path.clone()
-        }
+        if std.text.ascii_lower_str(entry.name) == stem_lower { return entry.full_path.clone() }
     }
     if !s.cb2_install.props_dir.is_empty() {
         let p1 = std.path.join(s.cb2_install.props_dir, "${stem}.b3d")
@@ -661,9 +850,7 @@ priv fn find_prop_path(s: AppState, model_name: str) -> str needs { std.sys.Fs }
 
 priv fn find_cached_prop_idx(prop_cache: Vec<CachedPropMesh>, key_lower: str) -> i64 {
     for i in 0u64..prop_cache.len() {
-        if prop_cache[i].key_lower == key_lower {
-            return i.to_i64()
-        }
+        if prop_cache[i].key_lower == key_lower { return i.to_i64() }
     }
     -1
 }
@@ -671,36 +858,32 @@ priv fn find_cached_prop_idx(prop_cache: Vec<CachedPropMesh>, key_lower: str) ->
 pub fn ensure_prop_loaded(mut s: AppState, model_name: str) -> bool needs { std.sys.Fs } {
     let stem = normalize_prop_stem(model_name)
     let key = std.text.ascii_lower_str(stem)
-    if key.is_empty() {
-        return false
-    }
-    if find_cached_prop_idx(s.prop_cache, key) >= 0 {
-        return true
-    }
-    if vec_contains_str(s.missing_props, key) {
-        return false
-    }
+    if key.is_empty() { return false }
+    if find_cached_prop_idx(s.prop_cache, key) >= 0 { return true }
+    if vec_contains_str(s.missing_props, key) { return false }
     let path = find_prop_path(s, stem)
     if path.is_empty() {
         s.missing_props.push(key)
+        push_asset_error(mut s, "prop '${stem}.b3d': файл не найден")
         return false
     }
     let bytes = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => {
             s.missing_props.push(key)
+            push_asset_error(mut s, "prop '${stem}.b3d': ошибка чтения")
             return false
         }
     }
     let mesh = cbrx.formats.decode_b3d(bytes, stem) catch {
-        cbrx.formats.FormatError { .. } => {
+        cbrx.formats.FormatError { message } => {
             s.missing_props.push(key)
+            push_asset_error(mut s, "prop '${stem}.b3d': ${message}")
             return false
         }
     }
-    let tex_cap: u64 = 6
     let tex_n: u64 = 0
     for surf in mesh.surfaces {
-        if tex_n >= tex_cap { break }
+        if tex_n >= 6u64 { break }
         let _ = ensure_texture_loaded(mut s, surf.texture)
         tex_n += 1
     }
@@ -709,55 +892,52 @@ pub fn ensure_prop_loaded(mut s: AppState, model_name: str) -> bool needs { std.
 }
 
 pub fn preload_scene_assets(mut s: AppState) needs { std.sys.Fs } {
-    let tex_budget: u64 = 48
     let tex_tried: u64 = 0
     for b in s.session.doc.brushes {
         for f in b.faces {
-            if tex_tried >= tex_budget { break }
+            if tex_tried >= 48u64 { break }
             if f.material.tool_role == "remove_face" { continue }
             let _ = ensure_texture_loaded(mut s, f.material.texture)
             tex_tried += 1
         }
     }
     for rs in s.session.doc.raw_surfaces {
-        if tex_tried >= tex_budget { break }
+        if tex_tried >= 48u64 { break }
         let _ = ensure_texture_loaded(mut s, rs.texture)
         tex_tried += 1
     }
-    let prop_budget: u64 = 24
     let prop_tried: u64 = 0
     for e in s.session.doc.entities {
         if e.kind is .PropMesh(pm) {
-            if prop_tried >= prop_budget { break }
+            if prop_tried >= 24u64 { break }
             let _ = ensure_prop_loaded(mut s, pm.model_name)
-            if !pm.texture_name.is_empty() {
-                let _ = ensure_texture_loaded(mut s, pm.texture_name)
-            }
+            if !pm.texture_name.is_empty() { let _ = ensure_texture_loaded(mut s, pm.texture_name) }
             prop_tried += 1
         }
     }
 }
 
-/// Builds RGBA8 thumbnail pixels for a single `LibraryCardItem` (real 3D render or texture swatch).
 pub fn build_item_thumb_rgba(mut s: AppState, item: LibraryCardItem) -> (Vec<u8>, u32, u32, bool) needs { std.sys.Fs } {
     match item.kind {
         .Prop => {
-            if ensure_prop_loaded(mut s, item.name) {
+            let saved_err_n = s.asset_errors.len()
+            let loaded = ensure_prop_loaded(mut s, item.name)
+            while s.asset_errors.len() > saved_err_n {
+                if (try s.asset_errors.pop()) is .Err(_) { break }
+            }
+            if loaded {
                 let key = std.text.ascii_lower_str(normalize_prop_stem(item.name))
                 let idx = find_cached_prop_idx(s.prop_cache, key)
                 if idx >= 0 {
                     let mesh = s.prop_cache[idx.to_u64()].mesh
-                    let pixels = render_prop_thumb_rgba(mesh, s.texture_bank, 88u32)
-                    return (pixels, 88u32, 88u32, false)
+                    return (render_prop_thumb_rgba(mesh, s.texture_bank, 88u32), 88u32, 88u32, false)
                 }
             }
             (make_fallback_thumb_rgba(52u8, 56u8, 66u8, 88u32), 88u32, 88u32, true)
         }
         .Texture => {
             let bytes = std.sys.Fs.read(item.full_path) catch {
-                std.sys.IoError { .. } => {
-                    return (make_fallback_thumb_rgba(48u8, 50u8, 58u8, 80u32), 80u32, 80u32, true)
-                }
+                std.sys.IoError { .. } => return (make_fallback_thumb_rgba(48u8, 50u8, 58u8, 80u32), 80u32, 80u32, true)
             }
             if render_texture_thumb_rgba(bytes, 80u32) is .Some(pixels) {
                 return (pixels, 80u32, 80u32, false)
@@ -766,17 +946,12 @@ pub fn build_item_thumb_rgba(mut s: AppState, item: LibraryCardItem) -> (Vec<u8>
         }
         .Room => {
             let bytes = std.sys.Fs.read(item.full_path) catch {
-                std.sys.IoError { .. } => {
-                    return (make_fallback_thumb_rgba(44u8, 50u8, 60u8, 72u32), 72u32, 72u32, true)
-                }
+                std.sys.IoError { .. } => return (make_fallback_thumb_rgba(44u8, 50u8, 60u8, 72u32), 72u32, 72u32, true)
             }
             let doc = cbrx.formats.decode_rmesh(bytes) catch {
-                cbrx.formats.FormatError { .. } => {
-                    return (make_fallback_thumb_rgba(44u8, 50u8, 60u8, 72u32), 72u32, 72u32, true)
-                }
+                cbrx.formats.FormatError { .. } => return (make_fallback_thumb_rgba(44u8, 50u8, 60u8, 72u32), 72u32, 72u32, true)
             }
-            let px = render_room_thumb_rgba(doc, s.texture_bank, 84u32, 60u32)
-            (px, 84u32, 60u32, false)
+            (render_room_thumb_rgba(doc, s.texture_bank, 84u32, 60u32), 84u32, 60u32, false)
         }
     }
 }
@@ -784,6 +959,7 @@ pub fn build_item_thumb_rgba(mut s: AppState, item: LibraryCardItem) -> (Vec<u8>
 pub fn collect_prop_surfaces(s: AppState) -> Vec<cbrx.schema.RawSurface> {
     let out: Vec<cbrx.schema.RawSurface> = []
     for e in s.session.doc.entities {
+        if is_object_hidden(s, e.id) { continue }
         if e.kind is .PropMesh(pm) {
             let key = std.text.ascii_lower_str(normalize_prop_stem(pm.model_name))
             let idx = find_cached_prop_idx(s.prop_cache, key)
@@ -792,9 +968,7 @@ pub fn collect_prop_surfaces(s: AppState) -> Vec<cbrx.schema.RawSurface> {
                 transform_b3d_prop_surfaces(mesh, e.pos, pm.rotation, pm.scale, mut out)
                 if !pm.texture_name.is_empty() {
                     let start = if out.len() >= mesh.surfaces.len() { out.len() - mesh.surfaces.len() } else { 0 }
-                    for si in start..out.len() {
-                        out[si].texture = basename_of(pm.texture_name)
-                    }
+                    for si in start..out.len() { out[si].texture = basename_of(pm.texture_name) }
                 }
             }
         }
@@ -805,61 +979,182 @@ pub fn collect_prop_surfaces(s: AppState) -> Vec<cbrx.schema.RawSurface> {
 pub fn render_viewport_frame(s: AppState, width: u32, height: u32) -> cbrx.render.Framebuffer {
     let cam = s.camera.to_render_camera()
     let props = collect_prop_surfaces(s)
-    if s.hidden_surface_ids.is_empty() {
-        return cbrx.render.render_view_textured(
-            s.session.doc,
-            cam,
-            width,
-            height,
-            s.vp_pass,
-            s.texture_bank,
-            props,
-            s.overlays,
-        )
+    let fb = if s.hidden_ids.is_empty() {
+        cbrx.render.render_view_textured(s.session.doc, cam, width, height, s.vp_pass, s.texture_bank, props, s.overlays)
+    } else {
+        let filtered = s.session.doc.clone()
+        let vis_rs: Vec<cbrx.schema.RawSurface> = []
+        for rs in filtered.raw_surfaces {
+            if !vec_contains_str(s.hidden_ids, rs.id) { vis_rs.push(rs.clone()) }
+        }
+        filtered.raw_surfaces = vis_rs
+        let vis_ents: Vec<cbrx.schema.Entity> = []
+        for e in filtered.entities {
+            if !vec_contains_str(s.hidden_ids, e.id) { vis_ents.push(e.clone()) }
+        }
+        filtered.entities = vis_ents
+        cbrx.render.render_view_textured(filtered, cam, width, height, s.vp_pass, s.texture_bank, props, s.overlays)
     }
-    let filtered = s.session.doc.clone()
-    let vis_surfs: Vec<cbrx.schema.RawSurface> = []
-    for rs in filtered.raw_surfaces {
-        if !vec_contains_str(s.hidden_surface_ids, rs.id) {
-            vis_surfs.push(rs.clone())
+
+    // Hover outline (subtle cyan).
+    if !s.hovered_id.is_empty() && s.hovered_id != s.selected_id && !vec_contains_str(s.selected_ids, s.hovered_id) {
+        let (hbb, _, _) = object_world_bounds_and_rot(s, s.hovered_id)
+        if !hbb.is_empty() {
+            draw_overlay_aabb(mut fb, s.camera, hbb, 130u8, 210u8, 255u8, false)
         }
     }
-    filtered.raw_surfaces = vis_surfs
-    cbrx.render.render_view_textured(
-        filtered,
-        cam,
-        width,
-        height,
-        s.vp_pass,
-        s.texture_bank,
-        props,
-        s.overlays,
-    )
+
+    // Selection outlines for single & multi-selected objects (bright crisp steel-blue / amber when locked).
+    let sel_list = get_active_selection(s)
+    for sid in sel_list {
+        let (bb, _, _) = object_world_bounds_and_rot(s, sid)
+        if !bb.is_empty() {
+            if is_object_locked(s, sid) {
+                draw_overlay_aabb(mut fb, s.camera, bb, 232u8, 178u8, 72u8, true)
+            } else {
+                draw_overlay_aabb(mut fb, s.camera, bb, 78u8, 168u8, 255u8, true)
+            }
+        }
+    }
+
+    // Interactive RGB Move / Rotate / Scale gizmo on primary selected object.
+    if !s.selected_id.is_empty() && !is_object_locked(s, s.selected_id) && s.tool != .Select {
+        let (_, pivot, rot) = object_world_bounds_and_rot(s, s.selected_id)
+        draw_transform_gizmo(mut fb, s.camera, pivot, s.tool, s.gizmo_space, rot, s.hot_axis, s.active_axis)
+    }
+
+    // Library drag-drop preview wireframe box right at cursor raycast hit point (real .b3d size when cached).
+    if s.drag_active && s.drag_kind == .Prop {
+        if s.drag_preview_pos is .Some(dp) {
+            let preview_bb = {
+                let stem_key = std.text.ascii_lower_str(normalize_prop_stem(s.drag_name))
+                let idx = find_cached_prop_idx(s.prop_cache, stem_key)
+                if idx >= 0 {
+                    let mesh = s.prop_cache[idx.to_u64()].mesh
+                    let min_y = compute_prop_min_y(mesh, 1.0)
+                    let anchor = cbrx.math.Vec3.new(dp.x, dp.y - min_y, dp.z)
+                    prop_world_aabb(s.prop_cache, s.drag_name, anchor, cbrx.math.Vec3.zero(), cbrx.math.Vec3.new(1.0, 1.0, 1.0))
+                } else {
+                    cbrx.math.Aabb.from_min_max(
+                        dp.add(cbrx.math.Vec3.new(-24.0, 0.0, -24.0)),
+                        dp.add(cbrx.math.Vec3.new(24.0, 48.0, 24.0)),
+                    )
+                }
+            }
+            draw_overlay_aabb(mut fb, s.camera, preview_bb, 98u8, 232u8, 134u8, true)
+        }
+    }
+
+    fb
+}
+
+pub fn get_active_selection(s: AppState) -> Vec<str> {
+    if !s.selected_ids.is_empty() {
+        return s.selected_ids.clone()
+    }
+    if !s.selected_id.is_empty() {
+        return [s.selected_id.clone()]
+    }
+    []
+}
+
+priv fn set_single_selection(mut s: AppState, id: str) {
+    s.selected_id = id.clone()
+    if id.is_empty() {
+        s.selected_ids = []
+    } else {
+        s.selected_ids = [id.clone()]
+    }
+    sync_inspector_inputs_from_selection(mut s)
+    s.vp_dirty = true
+}
+
+priv fn toggle_select_object(mut s: AppState, id: str) {
+    if vec_contains_str(s.selected_ids, id) {
+        vec_remove_str(mut s.selected_ids, id)
+        s.selected_id = if s.selected_ids.is_empty() { "" } else { s.selected_ids[s.selected_ids.len() - 1u64].clone() }
+    } else {
+        s.selected_ids.push(id.clone())
+        s.selected_id = id.clone()
+    }
+    sync_inspector_inputs_from_selection(mut s)
+    s.vp_dirty = true
+}
+
+priv fn handle_escape_action(mut s: AppState) {
+    if s.drag_mode == .Gizmo { cancel_active_gizmo_drag(mut s) }
+    else if s.pending_overwrite_kind is .Some(_) { s.pending_overwrite_kind = .None; s.pending_overwrite_path = "" }
+    else if s.show_help { s.show_help = false }
+    else if s.show_splash { s.show_splash = false; s.vp_dirty = true }
+    else if s.drag_active || s.drag_armed { s.drag_active = false; s.drag_armed = false; s.drag_preview_pos = .None; s.vp_dirty = true }
+    else if s.library_open { s.library_open = false; update_viewport_dimensions(mut s, s.win_w, s.win_h) }
+}
+
+priv fn sync_inspector_inputs_from_selection(mut s: AppState) {
+    if s.selected_id.is_empty() { return }
+    let (bb, pivot, rot) = object_world_bounds_and_rot(s, s.selected_id)
+    s.pos_x_in = fmt_num_1(pivot.x)
+    s.pos_y_in = fmt_num_1(pivot.y)
+    s.pos_z_in = fmt_num_1(pivot.z)
+    s.rot_x_in = fmt_num_1(rot.x)
+    s.rot_y_in = fmt_num_1(rot.y)
+    s.rot_z_in = fmt_num_1(rot.z)
+    if !bb.is_empty() {
+        let sz = bb.size()
+        s.size_x_in = fmt_num_1(sz.x)
+        s.size_y_in = fmt_num_1(sz.y)
+        s.size_z_in = fmt_num_1(sz.z)
+    }
+    for b in s.session.doc.brushes {
+        if b.id == s.selected_id {
+            s.name_edit_input = b.name.clone()
+            if !b.faces.is_empty() {
+                let fi = if s.mat_face_index >= 0 && s.mat_face_index.to_u64() < b.faces.len() { s.mat_face_index.to_u64() } else { 0u64 }
+                s.tex_edit_input = b.faces[fi].material.texture.clone()
+            }
+            return
+        }
+    }
+    for rs in s.session.doc.raw_surfaces {
+        if rs.id == s.selected_id {
+            s.name_edit_input = rs.name.clone()
+            s.tex_edit_input = rs.texture.clone()
+            return
+        }
+    }
+    for e in s.session.doc.entities {
+        if e.id == s.selected_id {
+            s.name_edit_input = e.name.clone()
+            if e.kind is .PropMesh(pm) {
+                s.prop_model_input = pm.model_name.clone()
+                s.tex_edit_input = pm.texture_name.clone()
+                s.scl_x_in = fmt_num_2(pm.scale.x)
+                s.scl_y_in = fmt_num_2(pm.scale.y)
+                s.scl_z_in = fmt_num_2(pm.scale.z)
+            }
+            return
+        }
+    }
 }
 
 priv fn refresh_cb2_discovery(mut s: AppState, user_override: str) needs { std.sys.Env, std.sys.Fs } {
     let inst = cbrx.formats.discover_cb2_install(trim_wrapping_quotes(user_override))
     s.cb2_install = inst
-    if !s.cb2_install.game_dir.is_empty() {
-        s.cb2_game_input = s.cb2_install.game_dir.clone()
-    }
+    if !s.cb2_install.game_dir.is_empty() { s.cb2_game_input = s.cb2_install.game_dir.clone() }
     s.props_catalog = cbrx.formats.list_cb2_props(s.cb2_install)
     s.rooms_catalog = cbrx.formats.list_cb2_rooms(s.cb2_install)
     s.textures_catalog = cbrx.formats.list_cb2_textures(s.cb2_install)
     s.policy = build_safety_policy(s.cb2_install)
     s.missing_textures.clear()
     s.missing_props.clear()
+    s.asset_errors.clear()
     s.library_page = 0
     preload_scene_assets(mut s)
     s.vp_dirty = true
     if s.cb2_install.game_dir.is_empty() {
-        s.status = tr(s.lang, "CB2 не найден — укажите папку вручную", "CB2 not found — enter game folder")
+        s.status = tr(s.lang, "CB2 не найден — укажите папку вручную", "CB2 not found — set game folder")
     } else {
-        s.status = tr(
-            s.lang,
-            "CB2: ${s.props_catalog.len()} пропов, ${s.rooms_catalog.len()} комнат, ${s.textures_catalog.len()} текстур",
-            "CB2: ${s.props_catalog.len()} props, ${s.rooms_catalog.len()} rooms, ${s.textures_catalog.len()} textures",
-        )
+        s.status = tr(s.lang, "CB2: ${s.props_catalog.len()} пропов, ${s.rooms_catalog.len()} комнат, ${s.textures_catalog.len()} текстур", "CB2: ${s.props_catalog.len()} props, ${s.rooms_catalog.len()} rooms, ${s.textures_catalog.len()} textures")
     }
 }
 
@@ -868,11 +1163,13 @@ pub fn AppState.init() -> AppState needs { std.sys.Env, std.sys.Fs } {
     let audit = cbrx.audit.run_audit(session.doc)
     let inst = cbrx.formats.discover_cb2_install("")
     let policy = build_safety_policy(inst)
+    let has_as = fs_file_exists(AUTOSAVE_PATH)
 
     let s = AppState {
         lang: .Ru,
         show_splash: true,
         library_open: false,
+        has_autosave: has_as,
         cb2_game_input: inst.game_dir.clone(),
         cb2_install: inst,
         session,
@@ -891,11 +1188,7 @@ pub fn AppState.init() -> AppState needs { std.sys.Env, std.sys.Fs } {
         if s.cb2_install.game_dir.is_empty() {
             s.status = tr(s.lang, "Готово | CB2 не обнаружен", "Ready | CB2 not detected")
         } else {
-            s.status = tr(
-                s.lang,
-                "CB2: ${s.props_catalog.len()} пропов · ${s.rooms_catalog.len()} комнат · ${s.textures_catalog.len()} текстур",
-                "CB2: ${s.props_catalog.len()} props · ${s.rooms_catalog.len()} rooms · ${s.textures_catalog.len()} textures",
-            )
+            s.status = tr(s.lang, "CB2: ${s.props_catalog.len()} пропов · ${s.rooms_catalog.len()} комнат · ${s.textures_catalog.len()} текстур", "CB2: ${s.props_catalog.len()} props · ${s.rooms_catalog.len()} rooms · ${s.textures_catalog.len()} textures")
         }
     }
     s
@@ -909,98 +1202,74 @@ pub fn AppState.refresh_audit(mut s: AppState) {
 priv fn add_recent_room(mut s: AppState, path: str) {
     vec_remove_str(mut s.recent_rooms, path)
     let next: Vec<str> = [path.clone()]
-    let cap: u64 = 6
     for i in 0u64..s.recent_rooms.len() {
-        if next.len() >= cap { break }
+        if next.len() >= 6u64 { break }
         next.push(s.recent_rooms[i].clone())
     }
     s.recent_rooms = next
 }
 
-priv fn sync_inspector_inputs_from_selection(mut s: AppState) {
-    if s.selected_id.is_empty() { return }
-    for b in s.session.doc.brushes {
-        if b.id == s.selected_id {
-            if !b.faces.is_empty() { s.tex_edit_input = b.faces[0].material.texture.clone() }
-            return
-        }
-    }
-    for rs in s.session.doc.raw_surfaces {
-        if rs.id == s.selected_id {
-            s.tex_edit_input = rs.texture.clone()
-            return
-        }
-    }
-    for e in s.session.doc.entities {
-        if e.id == s.selected_id {
-            if e.kind is .PropMesh(pm) {
-                s.prop_model_input = pm.model_name.clone()
-                s.tex_edit_input = pm.texture_name.clone()
-            }
-            return
-        }
-    }
+priv fn save_prev_camera(mut s: AppState) {
+    s.prev_cam_pos = s.camera.pos
+    s.prev_cam_target = s.camera.target
 }
 
 priv fn frame_document_camera(mut s: AppState) {
     let bounds = cbrx.csg.document_aabb(s.session.doc)
-    if bounds.is_empty() {
-        s.camera = CameraRig.default_room()
-        return
-    }
+    if bounds.is_empty() { s.camera = CameraRig.default_room(); return }
     let sz = bounds.size()
-    // For starter hallway rooms, look right down the interior corridor.
     if s.session.doc.meta.shape == .Hallway && s.session.doc.raw_surfaces.is_empty() && sz.z > 1200.0 {
         s.camera = CameraRig.default_room()
         return
     }
     let center = bounds.center()
-    let span = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
-    let dist = std.f64.clamp(span * 0.72, 220.0, 2200.0)
+    let radius = sz.len() * 0.5
+    let sin_half = std.f64.sin(cbrx.math.deg_to_rad(s.camera.fov_deg * 0.5))
+    let dist = std.f64.clamp(radius / std.f64.max(sin_half, 0.25) * 0.9, 240.0, 2200.0)
     s.camera.yaw_deg = 28.0
     s.camera.pitch_deg = -18.0
     s.camera.focus_point(center, dist)
 }
 
 priv fn focus_selected_or_room(mut s: AppState) {
+    save_prev_camera(mut s)
     if !s.selected_id.is_empty() {
-        for b in s.session.doc.brushes {
-            if b.id == s.selected_id {
-                let bb = cbrx.csg.brush_aabb(b)
-                if !bb.is_empty() {
-                    let sz = bb.size()
-                    let span = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
-                    s.camera.focus_point(bb.center(), std.f64.clamp(span * 1.8, 160.0, 1400.0))
-                    s.vp_dirty = true
-                    return
-                }
-            }
+        let (bb, pivot, _) = object_world_bounds_and_rot(s, s.selected_id)
+        if !bb.is_empty() {
+            let sz = bb.size()
+            let radius = std.f64.max(sz.len() * 0.5, 24.0)
+            let sin_half = std.f64.sin(cbrx.math.deg_to_rad(s.camera.fov_deg * 0.5))
+            let dist = std.f64.clamp((radius / std.f64.max(sin_half, 0.25)) * 1.45, 160.0, 1400.0)
+            s.camera.focus_point(bb.center(), dist)
+            s.vp_dirty = true
+            return
         }
-        for rs in s.session.doc.raw_surfaces {
-            if rs.id == s.selected_id && !rs.vertices.is_empty() {
-                let min_v = rs.vertices[0].pos
-                let max_v = rs.vertices[0].pos
-                for v in rs.vertices {
-                    min_v = cbrx.math.Vec3.new(std.f64.min(min_v.x, v.pos.x), std.f64.min(min_v.y, v.pos.y), std.f64.min(min_v.z, v.pos.z))
-                    max_v = cbrx.math.Vec3.new(std.f64.max(max_v.x, v.pos.x), std.f64.max(max_v.y, v.pos.y), std.f64.max(max_v.z, v.pos.z))
-                }
-                let bb = cbrx.math.Aabb.from_min_max(min_v, max_v)
-                let sz = bb.size()
-                let span = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
-                s.camera.focus_point(bb.center(), std.f64.clamp(span * 1.7, 160.0, 1600.0))
-                s.vp_dirty = true
-                return
-            }
-        }
-        for e in s.session.doc.entities {
-            if e.id == s.selected_id {
-                s.camera.focus_point(e.pos, 260.0)
-                s.vp_dirty = true
-                return
-            }
-        }
+        s.camera.focus_point(pivot, 220.0)
+        s.vp_dirty = true
+        return
     }
     frame_document_camera(mut s)
+    s.vp_dirty = true
+}
+
+priv fn set_camera_view(mut s: AppState, view: CamViewAngle) {
+    save_prev_camera(mut s)
+    let tgt = if !s.selected_id.is_empty() {
+        let (bb, _, _) = object_world_bounds_and_rot(s, s.selected_id)
+        if !bb.is_empty() { bb.center() } else { s.camera.target }
+    } else {
+        cbrx.math.Vec3.new(0.0, 145.0, 0.0)
+    }
+    let dist = std.f64.clamp(s.camera.distance, 220.0, 1200.0)
+    match view {
+        .ThreeQuarter => { s.camera.yaw_deg = 28.0; s.camera.pitch_deg = -18.0 }
+        .Front => { s.camera.yaw_deg = 0.0; s.camera.pitch_deg = -4.0 }
+        .Back => { s.camera.yaw_deg = 180.0; s.camera.pitch_deg = -4.0 }
+        .Left => { s.camera.yaw_deg = 90.0; s.camera.pitch_deg = -4.0 }
+        .Right => { s.camera.yaw_deg = -90.0; s.camera.pitch_deg = -4.0 }
+        .Top => { s.camera.yaw_deg = 0.0; s.camera.pitch_deg = -84.0 }
+    }
+    s.camera.focus_point(tgt, dist)
     s.vp_dirty = true
 }
 
@@ -1013,65 +1282,47 @@ priv fn load_room_file(mut s: AppState, raw_path: str) needs { std.sys.Fs } {
     let lower = std.text.ascii_lower_str(path)
     if lower.ends_with(".json") {
         let text = std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => {
-                s.status = tr(s.lang, "Не удалось прочитать файл: ${path}", "Failed to read file: ${path}")
-                return
-            }
-            std.Malformed { .. } => {
-                s.status = tr(s.lang, "Файл не в UTF-8: ${path}", "File is not valid UTF-8: ${path}")
-                return
-            }
+            std.sys.IoError { .. } => { s.status = tr(s.lang, "Ошибка чтения: ${path}", "Read failed: ${path}"); return }
+            std.Malformed { .. } => { s.status = tr(s.lang, "Некорректный UTF-8: ${path}", "Invalid UTF-8: ${path}"); return }
         }
         let doc = cbrx.schema.RoomDocument.from_json(text) catch {
-            std.json.Bad { .. } => {
-                s.status = tr(s.lang, "Ошибка JSON в ${path}", "Invalid JSON in ${path}")
-                return
-            }
+            std.json.Bad { .. } => { s.status = tr(s.lang, "Ошибка JSON: ${path}", "Invalid JSON: ${path}"); return }
         }
         s.session = cbrx.commands.EditorSession.new(doc)
+        s.project_file_path = path.clone()
     } else {
         let bytes = std.sys.Fs.read(path) catch {
-            std.sys.IoError { .. } => {
-                s.status = tr(s.lang, "Не удалось прочитать файл: ${path}", "Failed to read file: ${path}")
-                return
-            }
+            std.sys.IoError { .. } => { s.status = tr(s.lang, "Ошибка чтения: ${path}", "Read failed: ${path}"); return }
         }
         let doc = cbrx.formats.decode_rmesh(bytes) catch {
-            cbrx.formats.FormatError { message } => {
-                s.status = tr(s.lang, "Ошибка .rmesh: ${message}", "RMESH decode error: ${message}")
-                return
-            }
+            cbrx.formats.FormatError { message } => { s.status = tr(s.lang, "Ошибка .rmesh: ${message}", "RMESH decode error: ${message}"); return }
         }
         let stem = basename_of(path)
         let clean_stem = if std.text.ascii_lower_str(stem).ends_with(".rmesh") && stem.len() > 6 {
             stem[0..(stem.len() - 6)].clone()
-        } else {
-            stem
-        }
+        } else { stem }
         doc.meta.section_name = sanitize_stem(clean_stem)
         s.session = cbrx.commands.EditorSession.new(doc)
+        s.project_file_path = ""
     }
     s.show_splash = false
+    s.dirty = false
     s.open_path_input = path.clone()
     s.active_room_dir = parent_dir_of(path)
     add_recent_room(mut s, path)
-    s.selected_id = ""
-    s.hidden_surface_ids.clear()
+    set_single_selection(mut s, "")
+    s.hidden_ids.clear()
+    s.locked_ids.clear()
     s.missing_textures.clear()
+    s.asset_errors.clear()
     preload_scene_assets(mut s)
     frame_document_camera(mut s)
     s.refresh_audit()
-    s.status = tr(
-        s.lang,
-        "Открыто: ${basename_of(path)} (B:${s.session.doc.brushes.len()} S:${s.session.doc.raw_surfaces.len()} E:${s.session.doc.entities.len()})",
-        "Opened: ${basename_of(path)} (B:${s.session.doc.brushes.len()} S:${s.session.doc.raw_surfaces.len()} E:${s.session.doc.entities.len()})",
-    )
+    s.status = tr(s.lang, "Открыто: ${basename_of(path)}", "Opened: ${basename_of(path)}")
 }
 
 priv fn has_reflection_probe(doc: cbrx.schema.RoomDocument) -> bool {
-    for ent in doc.entities {
-        if ent.kind is .ReflectionProbe(_) { return true }
-    }
+    for ent in doc.entities { if ent.kind is .ReflectionProbe(_) { return true } }
     false
 }
 
@@ -1079,8 +1330,10 @@ priv fn build_create_command(s: AppState, elem: CreateElem) -> (str, cbrx.comman
     let doc = s.session.doc
     let seq = s.seq
     let h = if doc.ceiling_height >= 220.0 { doc.ceiling_height } else { 384.0 }
-    let ox = snap_value(((seq % 4).to_f64() - 1.5) * 64.0, s.snap_step)
-    let oz = snap_value((((seq / 4) % 4).to_f64() - 1.5) * 64.0, s.snap_step)
+    // Place new geometry right in front of the camera inside the room so it's immediately visible!
+    let ahead = s.camera.pos.add(s.camera.forward().scale(220.0))
+    let ox = snap_value(std.f64.clamp(ahead.x, -180.0, 180.0), s.snap_step)
+    let oz = snap_value(std.f64.clamp(ahead.z, -760.0, 760.0), s.snap_step)
     let wall_tex = doc.meta.zone.default_wall_tex()
     let floor_tex = doc.meta.zone.default_floor_tex()
     let ceil_tex = doc.meta.zone.default_ceiling_tex()
@@ -1089,26 +1342,18 @@ priv fn build_create_command(s: AppState, elem: CreateElem) -> (str, cbrx.comman
         .Box => (
             "create_box",
             .AddBox {
-                name: "box_${seq}",
-                group: "detail",
+                name: "box_${seq}", group: "detail",
                 min: cbrx.math.Vec3.new(ox - 32.0, 0.0, oz - 32.0),
                 max: cbrx.math.Vec3.new(ox + 32.0, 96.0, oz + 32.0),
-                wall_tex: "metal_darker.jpg",
-                floor_tex,
-                ceil_tex,
-                solid_collision: true,
+                wall_tex: "metal_darker.jpg", floor_tex, ceil_tex, solid_collision: true,
             },
         )
         .Pillar => (
             "create_pillar",
             .AddCylinder {
-                name: "pillar_${seq}",
-                group: "detail",
+                name: "pillar_${seq}", group: "detail",
                 center: cbrx.math.Vec3.new(ox, (h - 8.0) * 0.5, oz),
-                radius: 22.0,
-                height: h - 8.0,
-                sides: 8,
-                tex: wall_tex,
+                radius: 22.0, height: h - 8.0, sides: 8, tex: wall_tex,
             },
         )
         .Pipe => (
@@ -1117,105 +1362,49 @@ priv fn build_create_command(s: AppState, elem: CreateElem) -> (str, cbrx.comman
                 name: "pipe_${seq}",
                 start: cbrx.math.Vec3.new(if seq % 2 == 0 { -200.0 } else { 200.0 }, h - 36.0, -220.0),
                 end: cbrx.math.Vec3.new(if seq % 2 == 0 { -200.0 } else { 200.0 }, h - 36.0, 220.0),
-                radius: 11.0,
-                tex: "metal_darker.jpg",
+                radius: 11.0, tex: "metal_darker.jpg",
             },
         )
         .Trim => (
             "create_trim",
             .AddBox {
-                name: "trim_${seq}",
-                group: "detail",
+                name: "trim_${seq}", group: "detail",
                 min: cbrx.math.Vec3.new(-248.0, 8.0, oz - 64.0),
                 max: cbrx.math.Vec3.new(-236.0, 32.0, oz + 64.0),
-                wall_tex: "metal_darker.jpg",
-                floor_tex,
-                ceil_tex,
-                solid_collision: false,
+                wall_tex: "metal_darker.jpg", floor_tex, ceil_tex, solid_collision: false,
             },
         )
         .Spotlight => (
             "create_spotlight",
             .AddEntity {
-                name: "spot_${seq}",
-                group: "lighting",
+                name: "spot_${seq}", group: "lighting",
                 pos: cbrx.math.Vec3.new(ox, h - 20.0, oz),
-                kind: .Spotlight(cbrx.schema.SpotlightData {
-                    range: 900.0,
-                    color: cbrx.math.ColorRgb.new(235.0, 244.0, 255.0),
-                    intensity: 0.85,
-                    has_sprite: true,
-                    casts_shadows: true,
-                    pitch: -90.0,
-                    yaw: 0.0,
-                    outer_cone_angle: 135.0,
-                    scattering: 0.8,
-                }),
+                kind: .Spotlight(cbrx.schema.SpotlightData { range: 900.0, color: cbrx.math.ColorRgb.new(235.0, 244.0, 255.0), intensity: 0.85, has_sprite: true, casts_shadows: true, pitch: -90.0, yaw: 0.0, outer_cone_angle: 135.0, scattering: 0.8 }),
             },
         )
         .TubeLight => (
             "create_tubelight",
             .AddEntity {
-                name: "tube_${seq}",
-                group: "lighting",
+                name: "tube_${seq}", group: "lighting",
                 pos: cbrx.math.Vec3.new(ox, h - 24.0, oz),
-                kind: .Light(cbrx.schema.PointLightData {
-                    range: 640.0,
-                    color: cbrx.math.ColorRgb.new(220.0, 240.0, 255.0),
-                    intensity: 0.65,
-                    scattering: 0.6,
-                    tube_length: 0.5,
-                }),
+                kind: .Light(cbrx.schema.PointLightData { range: 640.0, color: cbrx.math.ColorRgb.new(220.0, 240.0, 255.0), intensity: 0.65, scattering: 0.6, tube_length: 0.5 }),
             },
         )
         .PointLight => (
             "create_light",
             .AddEntity {
-                name: "light_${seq}",
-                group: "lighting",
+                name: "light_${seq}", group: "lighting",
                 pos: cbrx.math.Vec3.new(ox, h - 48.0, oz),
-                kind: .Light(cbrx.schema.PointLightData {
-                    range: 600.0,
-                    color: cbrx.math.ColorRgb.new(240.0, 236.0, 224.0),
-                    intensity: 0.75,
-                }),
+                kind: .Light(cbrx.schema.PointLightData { range: 600.0, color: cbrx.math.ColorRgb.new(240.0, 236.0, 224.0), intensity: 0.75 }),
             },
         )
         .Probe => {
             let bb = cbrx.csg.document_aabb(doc)
-            let box = if bb.is_empty() {
-                cbrx.math.Aabb.from_min_max(cbrx.math.Vec3.new(-512.0, 0.0, -512.0), cbrx.math.Vec3.new(512.0, h, 512.0))
-            } else {
-                bb
-            }
-            (
-                "create_probe",
-                .AddEntity {
-                    name: "probe_${seq}",
-                    group: "lighting",
-                    pos: box.center(),
-                    kind: .ReflectionProbe(cbrx.schema.ReflectionProbeData { bounds: box }),
-                },
-            )
+            let box = if bb.is_empty() { cbrx.math.Aabb.from_min_max(cbrx.math.Vec3.new(-512.0, 0.0, -512.0), cbrx.math.Vec3.new(512.0, h, 512.0)) } else { bb }
+            ("create_probe", .AddEntity { name: "probe_${seq}", group: "lighting", pos: box.center(), kind: .ReflectionProbe(cbrx.schema.ReflectionProbeData { bounds: box }) })
         }
-        .Waypoint => (
-            "create_waypoint",
-            .AddEntity {
-                name: "wp_${seq}",
-                group: "navigation",
-                pos: cbrx.math.Vec3.new(ox, 32.0, oz),
-                kind: .Waypoint,
-            },
-        )
-        .SoundEmitter => (
-            "create_sound",
-            .AddEntity {
-                name: "snd_${seq}",
-                group: "audio",
-                pos: cbrx.math.Vec3.new(ox, 128.0, oz),
-                kind: .SoundEmitter(cbrx.schema.SoundEmitterData { sound_id: 0, range: 640.0 }),
-            },
-        )
+        .Waypoint => ("create_waypoint", .AddEntity { name: "wp_${seq}", group: "navigation", pos: cbrx.math.Vec3.new(ox, 32.0, oz), kind: .Waypoint })
+        .SoundEmitter => ("create_sound", .AddEntity { name: "snd_${seq}", group: "audio", pos: cbrx.math.Vec3.new(ox, 128.0, oz), kind: .SoundEmitter(cbrx.schema.SoundEmitterData { sound_id: 0, range: 640.0 }) })
     }
 }
 
@@ -1223,13 +1412,16 @@ priv fn spawn_prop_at_pos(mut s: AppState, model_name: str, world_pos: cbrx.math
     let stem = normalize_prop_stem(model_name)
     let loaded = ensure_prop_loaded(mut s, stem)
     let pos = snap_vec3(world_pos, s.snap_step)
+    let size_note = ""
     if loaded {
         let key = std.text.ascii_lower_str(stem)
         let idx = find_cached_prop_idx(s.prop_cache, key)
         if idx >= 0 {
-            let min_y = compute_prop_min_y(s.prop_cache[idx.to_u64()].mesh, 1.0)
-            // Keep bottom flush against the hit surface Y.
+            let mesh = s.prop_cache[idx.to_u64()].mesh
+            let min_y = compute_prop_min_y(mesh, 1.0)
             pos = cbrx.math.Vec3.new(pos.x, world_pos.y - min_y, pos.z)
+            let sz = mesh.bounds.size()
+            size_note = " (${fmt_num_1(sz.x)}x${fmt_num_1(sz.y)}x${fmt_num_1(sz.z)})"
         }
     }
     let seq = s.seq
@@ -1239,23 +1431,20 @@ priv fn spawn_prop_at_pos(mut s: AppState, model_name: str, world_pos: cbrx.math
             name: "prop_${stem}_${seq}",
             group: "props",
             pos,
-            kind: .PropMesh(cbrx.schema.PropMeshData {
-                model_name: stem.clone(),
-                has_collision: true,
-            }),
+            kind: .PropMesh(cbrx.schema.PropMeshData { model_name: stem.clone(), has_collision: true }),
         },
     )
     if res is .Ok(out) {
         s.seq += 1
+        s.dirty = true
         if !out.created_ids.is_empty() {
-            s.selected_id = out.created_ids[0].clone()
-            s.prop_model_input = stem.clone()
+            set_single_selection(mut s, out.created_ids[0].clone())
         }
         s.refresh_audit()
         if loaded {
-            s.status = tr(s.lang, "Проп добавлен: ${stem}", "Spawned prop: ${stem}")
+            s.status = tr(s.lang, "Проп: ${stem}${size_note}", "Spawned: ${stem}${size_note}")
         } else {
-            s.status = tr(s.lang, "Проп добавлен (меш не найден): ${stem}", "Spawned prop (mesh missing): ${stem}")
+            s.status = tr(s.lang, "Ошибка загрузки '${stem}.b3d' (см. Инспектор)", "Failed to load '${stem}.b3d'")
         }
     } else if res is .Err(e) {
         s.status = e.message
@@ -1268,21 +1457,26 @@ priv fn apply_texture_to_id(mut s: AppState, target_id: str, tex_raw: str) needs
         s.status = tr(s.lang, "Выберите браш/поверхность и текстуру", "Select a brush/surface and texture")
         return
     }
+    if is_object_locked(s, target_id) {
+        s.status = tr(s.lang, "Объект заблокирован", "Object is locked")
+        return
+    }
     let _ = ensure_texture_loaded(mut s, tex)
     s.tex_edit_input = tex.clone()
-    s.selected_id = target_id.clone()
+    set_single_selection(mut s, target_id.clone())
     for b in s.session.doc.brushes {
         if b.id == target_id {
+            let fi: i64 = if s.mat_whole_brush { -1 } else { s.mat_face_index }
             let res = try s.session.execute(
                 "apply_material",
-                .ApplyMaterial { target_brush_id: target_id.clone(), texture: tex.clone(), alpha: false, face_index: -1 },
+                .ApplyMaterial { target_brush_id: target_id.clone(), texture: tex.clone(), alpha: false, face_index: fi },
             )
             if res is .Ok(_) {
+                s.dirty = true
                 s.refresh_audit()
-                s.status = tr(s.lang, "Текстура '${tex}' -> ${target_id}", "Texture '${tex}' -> ${target_id}")
-            } else if res is .Err(e) {
-                s.status = e.message
-            }
+                let scope_lbl = if s.mat_whole_brush { tr(s.lang, "весь браш", "whole brush") } else { tr(s.lang, "грань #${fi}", "face #${fi}") }
+                s.status = "${tex} -> ${target_id} (${scope_lbl})"
+            } else if res is .Err(e) { s.status = e.message }
             return
         }
     }
@@ -1292,170 +1486,173 @@ priv fn apply_texture_to_id(mut s: AppState, target_id: str, tex_raw: str) needs
             s.session.doc.raw_surfaces[i].texture = tex.clone()
             push_undo_doc(mut s, "raw_surface_texture", before)
             s.refresh_audit()
-            s.status = tr(s.lang, "Текстура '${tex}' -> ${target_id}", "Texture '${tex}' -> ${target_id}")
+            s.status = "${tex} -> ${target_id}"
             return
         }
     }
     for i in 0u64..s.session.doc.entities.len() {
-        if s.session.doc.entities[i].id == target_id {
-            if s.session.doc.entities[i].kind is .PropMesh(pm) {
-                let before = s.session.doc.clone()
-                let next_pm = pm.clone()
-                next_pm.texture_name = tex.clone()
-                s.session.doc.entities[i].kind = .PropMesh(next_pm)
-                push_undo_doc(mut s, "prop_texture_override", before)
-                s.vp_dirty = true
-                s.status = tr(s.lang, "Текстура пропа: ${tex}", "Prop texture: ${tex}")
-                return
-            }
-        }
-    }
-}
-
-priv fn delete_selected_object(mut s: AppState) {
-    if s.selected_id.is_empty() { return }
-    let target_id = s.selected_id.clone()
-    for i in 0u64..s.session.doc.raw_surfaces.len() {
-        if s.session.doc.raw_surfaces[i].id == target_id {
+        if s.session.doc.entities[i].id == target_id && s.session.doc.entities[i].kind is .PropMesh(pm) {
             let before = s.session.doc.clone()
-            let kept: Vec<cbrx.schema.RawSurface> = []
-            for rs in s.session.doc.raw_surfaces {
-                if rs.id != target_id { kept.push(rs.clone()) }
-            }
-            s.session.doc.raw_surfaces = kept
-            vec_remove_str(mut s.hidden_surface_ids, target_id)
-            push_undo_doc(mut s, "delete_raw_surface", before)
-            s.selected_id = ""
-            s.refresh_audit()
-            s.status = tr(s.lang, "Удалено: ${target_id}", "Deleted: ${target_id}")
+            let n = pm.clone()
+            n.texture_name = tex.clone()
+            s.session.doc.entities[i].kind = .PropMesh(n)
+            push_undo_doc(mut s, "prop_texture_override", before)
+            s.vp_dirty = true
+            s.status = tr(s.lang, "Текстура пропа: ${tex}", "Prop texture: ${tex}")
             return
         }
     }
-    let res = try s.session.execute("delete_object", .DeleteObject { id: target_id.clone() })
-    if res is .Ok(_) {
-        s.selected_id = ""
+}
+
+priv fn translate_doc_object_in_place(mut doc: cbrx.schema.RoomDocument, target_id: str, delta: cbrx.math.Vec3) -> bool {
+    for i in 0u64..doc.raw_surfaces.len() {
+        if doc.raw_surfaces[i].id == target_id {
+            for vi in 0u64..doc.raw_surfaces[i].vertices.len() {
+                doc.raw_surfaces[i].vertices[vi].pos = doc.raw_surfaces[i].vertices[vi].pos.add(delta)
+            }
+            return true
+        }
+    }
+    for i in 0u64..doc.entities.len() {
+        if doc.entities[i].id == target_id {
+            doc.entities[i].pos = doc.entities[i].pos.add(delta)
+            return true
+        }
+    }
+    for i in 0u64..doc.brushes.len() {
+        if doc.brushes[i].id == target_id {
+            for fi in 0u64..doc.brushes[i].faces.len() {
+                let p = doc.brushes[i].faces[fi].plane
+                doc.brushes[i].faces[fi].plane = cbrx.math.Plane {
+                    normal: p.normal,
+                    dist: p.dist + p.normal.dot(delta),
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn translate_selected_group(mut s: AppState, delta: cbrx.math.Vec3) {
+    let sel = get_active_selection(s)
+    if sel.is_empty() { return }
+    let before = s.session.doc.clone()
+    let moved = false
+    for tid in sel {
+        if is_object_locked(s, tid) { continue }
+        if translate_doc_object_in_place(mut s.session.doc, tid, delta) {
+            moved = true
+        }
+    }
+    if moved {
+        push_undo_doc(mut s, "translate_group", before)
+        sync_inspector_inputs_from_selection(mut s)
         s.refresh_audit()
-        s.status = tr(s.lang, "Удалено: ${target_id}", "Deleted: ${target_id}")
-    } else if res is .Err(e) {
-        s.status = e.message
+    } else {
+        s.status = tr(s.lang, "Объект заблокирован", "Selection is locked")
     }
 }
 
-priv fn duplicate_selected_object(mut s: AppState) {
-    if s.selected_id.is_empty() { return }
-    let tid = s.selected_id.clone()
-    let offset = cbrx.math.Vec3.new(if s.snap_step > 0.0 { s.snap_step * 2.0 } else { 32.0 }, 0.0, 0.0)
+priv fn delete_selected_group(mut s: AppState) {
+    let sel = get_active_selection(s)
+    if sel.is_empty() { return }
+    let before = s.session.doc.clone()
+    let removed: u64 = 0
+    let kept_b: Vec<cbrx.schema.Brush> = []
+    for b in s.session.doc.brushes {
+        if vec_contains_str(sel, b.id) && !is_object_locked(s, b.id) { removed += 1 }
+        else { kept_b.push(b.clone()) }
+    }
+    let kept_rs: Vec<cbrx.schema.RawSurface> = []
+    for rs in s.session.doc.raw_surfaces {
+        if vec_contains_str(sel, rs.id) && !is_object_locked(s, rs.id) { removed += 1 }
+        else { kept_rs.push(rs.clone()) }
+    }
+    let kept_e: Vec<cbrx.schema.Entity> = []
     for e in s.session.doc.entities {
-        if e.id == tid {
-            let seq = s.seq
-            let res = try s.session.execute(
-                "duplicate_entity",
-                .AddEntity {
-                    name: "${e.name}_copy_${seq}",
+        if vec_contains_str(sel, e.id) && !is_object_locked(s, e.id) { removed += 1 }
+        else { kept_e.push(e.clone()) }
+    }
+    if removed == 0 {
+        s.status = tr(s.lang, "Нечего удалять (объект заблокирован)", "Nothing deleted (locked)")
+        return
+    }
+    s.session.doc.brushes = kept_b
+    s.session.doc.raw_surfaces = kept_rs
+    s.session.doc.entities = kept_e
+    push_undo_doc(mut s, "delete_group", before)
+    set_single_selection(mut s, "")
+    s.refresh_audit()
+    s.status = tr(s.lang, "Удалено объектов: ${removed}", "Deleted: ${removed}")
+}
+
+priv fn duplicate_selected_group(mut s: AppState) {
+    let sel = get_active_selection(s)
+    if sel.is_empty() { return }
+    let before = s.session.doc.clone()
+    let offset = cbrx.math.Vec3.new(if s.snap_step > 0.0 { s.snap_step * 2.0 } else { 32.0 }, 0.0, 0.0)
+    let new_ids: Vec<str> = []
+    for tid in sel {
+        for e in before.entities {
+            if e.id == tid {
+                let nid = s.session.doc.alloc_id("ent")
+                s.session.doc.entities.push(cbrx.schema.Entity {
+                    id: nid.clone(),
+                    name: "${e.name}_copy_${s.seq}",
                     group: e.group.clone(),
+                    tags: e.tags.clone(),
                     pos: e.pos.add(offset),
                     kind: e.kind.clone(),
-                },
-            )
-            if res is .Ok(out) {
+                })
+                new_ids.push(nid)
                 s.seq += 1
-                if !out.created_ids.is_empty() {
-                    s.selected_id = out.created_ids[0].clone()
+            }
+        }
+        for b in before.brushes {
+            if b.id == tid {
+                let nid = s.session.doc.alloc_id("brush")
+                let copy_b = b.clone()
+                copy_b.id = nid.clone()
+                copy_b.name = "${b.name}_copy_${s.seq}"
+                copy_b.locked = false
+                for fi in 0u64..copy_b.faces.len() {
+                    let p = copy_b.faces[fi].plane
+                    copy_b.faces[fi].plane = cbrx.math.Plane { normal: p.normal, dist: p.dist + p.normal.dot(offset) }
                 }
-                s.refresh_audit()
-                s.status = tr(s.lang, "Дублировано: ${tid}", "Duplicated: ${tid}")
+                s.session.doc.brushes.push(copy_b)
+                new_ids.push(nid)
+                s.seq += 1
             }
-            return
         }
     }
-}
-
-priv fn nudge_selected_object(mut s: AppState, delta: cbrx.math.Vec3) {
-    if s.selected_id.is_empty() { return }
-    let target_id = s.selected_id.clone()
-    for i in 0u64..s.session.doc.raw_surfaces.len() {
-        if s.session.doc.raw_surfaces[i].id == target_id {
-            let before = s.session.doc.clone()
-            for vi in 0u64..s.session.doc.raw_surfaces[i].vertices.len() {
-                s.session.doc.raw_surfaces[i].vertices[vi].pos = s.session.doc.raw_surfaces[i].vertices[vi].pos.add(delta)
-            }
-            push_undo_doc(mut s, "translate_raw_surface", before)
-            s.refresh_audit()
-            return
-        }
-    }
-    let res = try s.session.execute("translate_object", .TranslateObject { id: target_id, delta })
-    if res is .Ok(_) {
-        s.refresh_audit()
-    } else if res is .Err(e) {
-        s.status = e.message
-    }
+    if new_ids.is_empty() { return }
+    push_undo_doc(mut s, "duplicate_group", before)
+    s.selected_id = new_ids[0].clone()
+    s.selected_ids = new_ids
+    sync_inspector_inputs_from_selection(mut s)
+    s.refresh_audit()
+    s.status = tr(s.lang, "Дублировано: ${s.selected_ids.len()}", "Duplicated: ${s.selected_ids.len()}")
 }
 
 priv fn align_selected_to_floor(mut s: AppState) {
     if s.selected_id.is_empty() { return }
     let tid = s.selected_id.clone()
-    for i in 0u64..s.session.doc.brushes.len() {
-        if s.session.doc.brushes[i].id == tid {
-            let bb = cbrx.csg.brush_aabb(s.session.doc.brushes[i])
-            if !bb.is_empty() {
-                nudge_selected_object(mut s, cbrx.math.Vec3.new(0.0, -bb.min.y, 0.0))
-                s.status = tr(s.lang, "Выровнено на пол (Y=0)", "Aligned to floor (Y=0)")
-            }
-            return
-        }
-    }
-    for i in 0u64..s.session.doc.raw_surfaces.len() {
-        if s.session.doc.raw_surfaces[i].id == tid && !s.session.doc.raw_surfaces[i].vertices.is_empty() {
-            let min_y = s.session.doc.raw_surfaces[i].vertices[0].pos.y
-            for v in s.session.doc.raw_surfaces[i].vertices {
-                min_y = std.f64.min(min_y, v.pos.y)
-            }
-            nudge_selected_object(mut s, cbrx.math.Vec3.new(0.0, -min_y, 0.0))
-            s.status = tr(s.lang, "Поверхность на полу (Y=0)", "Surface on floor (Y=0)")
-            return
-        }
-    }
-    for i in 0u64..s.session.doc.entities.len() {
-        if s.session.doc.entities[i].id == tid {
-            let target_y: f64 = 0.0
-            if s.session.doc.entities[i].kind is .PropMesh(pm) {
-                let key = std.text.ascii_lower_str(normalize_prop_stem(pm.model_name))
-                let idx = find_cached_prop_idx(s.prop_cache, key)
-                if idx >= 0 {
-                    target_y = -compute_prop_min_y(s.prop_cache[idx.to_u64()].mesh, pm.scale.y)
-                }
-            }
-            let dy = target_y - s.session.doc.entities[i].pos.y
-            nudge_selected_object(mut s, cbrx.math.Vec3.new(0.0, dy, 0.0))
-            s.status = tr(s.lang, "Объект на полу (Y=0)", "Entity aligned to floor (Y=0)")
-            return
-        }
+    if is_object_locked(s, tid) { return }
+    let (bb, _, _) = object_world_bounds_and_rot(s, tid)
+    if !bb.is_empty() {
+        translate_selected_group(mut s, cbrx.math.Vec3.new(0.0, -bb.min.y, 0.0))
+        s.status = tr(s.lang, "Выровнено на пол (Y=0)", "Aligned to floor (Y=0)")
     }
 }
 
 priv fn snap_selected_to_grid(mut s: AppState) {
     if s.selected_id.is_empty() || s.snap_step <= 0.0 { return }
-    let tid = s.selected_id.clone()
-    for e in s.session.doc.entities {
-        if e.id == tid {
-            let snapped = snap_vec3(e.pos, s.snap_step)
-            nudge_selected_object(mut s, snapped.sub(e.pos))
-            s.status = tr(s.lang, "Выровнено по сетке ${s.snap_step.to_i64()}", "Snapped to grid ${s.snap_step.to_i64()}")
-            return
-        }
-    }
-    for b in s.session.doc.brushes {
-        if b.id == tid {
-            let bb = cbrx.csg.brush_aabb(b)
-            if !bb.is_empty() {
-                let snapped = snap_vec3(bb.min, s.snap_step)
-                nudge_selected_object(mut s, snapped.sub(bb.min))
-                s.status = tr(s.lang, "Браш выровнен по сетке ${s.snap_step.to_i64()}", "Brush snapped to grid ${s.snap_step.to_i64()}")
-            }
-            return
-        }
-    }
+    if is_object_locked(s, s.selected_id) { return }
+    let (_, pivot, _) = object_world_bounds_and_rot(s, s.selected_id)
+    let snapped = snap_vec3(pivot, s.snap_step)
+    translate_selected_group(mut s, snapped.sub(pivot))
+    s.status = tr(s.lang, "Привязано к сетке ${s.snap_step.to_i64()}", "Snapped to grid ${s.snap_step.to_i64()}")
 }
 
 priv fn compile_doc_surfaces(doc: cbrx.schema.RoomDocument) -> (Vec<cbrx.schema.RawSurface>, Vec<cbrx.schema.RawSurface>) {
@@ -1463,8 +1660,7 @@ priv fn compile_doc_surfaces(doc: cbrx.schema.RoomDocument) -> (Vec<cbrx.schema.
     let col: Vec<cbrx.schema.RawSurface> = []
     for b in doc.brushes {
         if b.visible {
-            let built = cbrx.csg.triangulate_brush(b)
-            for sf in move built { vis.push(move sf) }
+            for sf in move cbrx.csg.triangulate_brush(b) { vis.push(move sf) }
         }
         if b.solid_collision {
             let cs = cbrx.csg.triangulate_brush_collision(b)
@@ -1478,13 +1674,11 @@ priv fn compile_doc_surfaces(doc: cbrx.schema.RoomDocument) -> (Vec<cbrx.schema.
     (vis, col)
 }
 
-priv fn do_export_artifact(mut s: AppState, kind: ExportKind) needs { std.sys.Fs } {
+priv fn do_export_artifact(mut s: AppState, kind: ExportKind, force_overwrite: bool) needs { std.sys.Fs } {
     let dir = if s.export_dir.trim().is_empty() { "exports" } else { trim_wrapping_quotes(s.export_dir) }
     if s.policy.is_protected_path(dir) {
-        let msg = tr(s.lang, "БЛОКИРОВКА: путь '${dir}' защищён (CB2 Read-Only)", "BLOCKED: '${dir}' is protected (CB2 Read-Only)")
-        s.last_export_report = msg.clone()
-        s.status = msg
-        return
+        let msg = tr(s.lang, "БЛОКИРОВКА: '${dir}' защищён (CB2 Read-Only)", "BLOCKED: '${dir}' is protected (CB2 Read-Only)")
+        s.last_export_report = msg.clone(); s.status = msg; return
     }
     let stem = sanitize_stem(s.session.doc.meta.section_name)
     let filename = match kind {
@@ -1497,16 +1691,21 @@ priv fn do_export_artifact(mut s: AppState, kind: ExportKind) needs { std.sys.Fs
     let full_path = std.path.join(dir, filename)
     if s.policy.is_protected_path(full_path) {
         let msg = tr(s.lang, "БЛОКИРОВКА: '${full_path}' внутри CB2", "BLOCKED: '${full_path}' is inside CB2")
-        s.last_export_report = msg.clone()
-        s.status = msg
+        s.last_export_report = msg.clone(); s.status = msg; return
+    }
+    if !force_overwrite && fs_file_exists(full_path) {
+        s.pending_overwrite_kind = .Some(kind)
+        s.pending_overwrite_path = full_path.clone()
+        s.status = tr(s.lang, "Файл существует — подтвердите перезапись во вкладке Экспорт", "File exists — confirm overwrite in Export tab")
         return
     }
+    s.pending_overwrite_kind = .None
+    s.pending_overwrite_path = ""
+
     let mk = try std.sys.Fs.make_dir_all(dir)
     if mk is .Err(io_err) {
         let msg = "FS error: ${std.text.show(io_err)}"
-        s.last_export_report = msg.clone()
-        s.status = msg
-        return
+        s.last_export_report = msg.clone(); s.status = msg; return
     }
 
     match kind {
@@ -1516,6 +1715,8 @@ priv fn do_export_artifact(mut s: AppState, kind: ExportKind) needs { std.sys.Fs
             let .Ok(txt) = json_res else { return }
             let wr = try std.sys.write_text(full_path, txt)
             if wr is .Err(e) { s.last_export_report = "Write error: ${std.text.show(e)}"; s.status = s.last_export_report.clone(); return }
+            s.project_file_path = full_path.clone()
+            s.dirty = false
             let rep = tr(s.lang, "Сохранено: ${full_path} (${txt.len()} B)", "Saved: ${full_path} (${txt.len()} B)")
             s.last_export_report = rep.clone(); s.status = rep
         }
@@ -1526,7 +1727,7 @@ priv fn do_export_artifact(mut s: AppState, kind: ExportKind) needs { std.sys.Fs
             let .Ok(bytes) = enc else { return }
             let wr = try std.sys.Fs.write(full_path, bytes)
             if wr is .Err(e) { s.last_export_report = "Write error: ${std.text.show(e)}"; s.status = s.last_export_report.clone(); return }
-            let rep = tr(s.lang, "Экспорт: ${full_path} (${bytes.len()} B, ${rmesh_target_label(s.session.doc.target)})", "Exported: ${full_path} (${bytes.len()} B, ${rmesh_target_label(s.session.doc.target)})")
+            let rep = tr(s.lang, "Экспорт .rmesh: ${full_path} (${bytes.len()} B, ${rmesh_target_label(s.session.doc.target)})", "Exported .rmesh: ${full_path} (${bytes.len()} B, ${rmesh_target_label(s.session.doc.target)})")
             s.last_export_report = rep.clone(); s.status = rep
         }
         .Obj => {
@@ -1534,14 +1735,14 @@ priv fn do_export_artifact(mut s: AppState, kind: ExportKind) needs { std.sys.Fs
             let obj = cbrx.formats.encode_obj(vis)
             let wr = try std.sys.write_text(full_path, obj)
             if wr is .Err(e) { s.last_export_report = "Write error: ${std.text.show(e)}"; s.status = s.last_export_report.clone(); return }
-            let rep = tr(s.lang, "OBJ: ${full_path} (${obj.len()} B)", "OBJ: ${full_path} (${obj.len()} B)")
+            let rep = "OBJ: ${full_path} (${obj.len()} B)"
             s.last_export_report = rep.clone(); s.status = rep
         }
         .AngelScript => {
             let script = cbrx.kb.generate_room_spawner_as(s.session.doc)
             let wr = try std.sys.write_text(full_path, script)
             if wr is .Err(e) { s.last_export_report = "Write error: ${std.text.show(e)}"; s.status = s.last_export_report.clone(); return }
-            let rep = tr(s.lang, "AS: ${full_path} (${script.len()} B)", "AS: ${full_path} (${script.len()} B)")
+            let rep = "AS: ${full_path} (${script.len()} B)"
             s.last_export_report = rep.clone(); s.status = rep
         }
         .ContactSheetPng => {
@@ -1551,7 +1752,7 @@ priv fn do_export_artifact(mut s: AppState, kind: ExportKind) needs { std.sys.Fs
             let .Ok(png) = enc else { return }
             let wr = try std.sys.Fs.write(full_path, png)
             if wr is .Err(e) { s.last_export_report = "Write error: ${std.text.show(e)}"; s.status = s.last_export_report.clone(); return }
-            let rep = tr(s.lang, "PNG: ${full_path} (${png.len()} B)", "PNG: ${full_path} (${png.len()} B)")
+            let rep = "PNG: ${full_path} (${png.len()} B)"
             s.last_export_report = rep.clone(); s.status = rep
         }
     }
@@ -1562,16 +1763,12 @@ priv fn auto_fix_audit_issue(mut s: AppState, code: str) {
     let h = if doc.ceiling_height >= 220.0 { doc.ceiling_height } else { 384.0 }
     if code == "MISSING_REFLECTION_PROBE" {
         let (_, cmd) = build_create_command(s, .Probe)
-        if (try s.session.execute("autofix_probe", cmd)) is .Ok(_) {
-            s.seq += 1; s.refresh_audit(); s.status = tr(s.lang, "Fix: добавлен ReflectionProbe", "Fix: added ReflectionProbe")
-        }
+        if (try s.session.execute("autofix_probe", cmd)) is .Ok(_) { s.seq += 1; s.dirty = true; s.refresh_audit(); s.status = "Fix: ReflectionProbe" }
         return
     }
     if code == "NO_LIGHTS" || code == "OVEREXPOSED" {
         let preset = zone_lighting_preset(doc.meta.zone)
-        if (try s.session.execute("autofix_lighting", .ApplyLightingPreset { preset })) is .Ok(_) {
-            s.refresh_audit(); s.status = tr(s.lang, "Fix: применён базовый свет", "Fix: applied zone lighting")
-        }
+        if (try s.session.execute("autofix_lighting", .ApplyLightingPreset { preset })) is .Ok(_) { s.dirty = true; s.refresh_audit(); s.status = "Fix: lighting" }
         return
     }
     if code == "DARK_CORNERS" {
@@ -1580,49 +1777,28 @@ priv fn auto_fix_audit_issue(mut s: AppState, code: str) {
             .AddEntity { name: "fill_a_${seq}", group: "lighting", pos: cbrx.math.Vec3.new(-150.0, h - 42.0, -140.0), kind: .Light(cbrx.schema.PointLightData { range: 720.0, color: cbrx.math.ColorRgb.new(210.0, 226.0, 245.0), intensity: 0.42, scattering: 0.55 }) },
             .AddEntity { name: "fill_b_${seq}", group: "lighting", pos: cbrx.math.Vec3.new(150.0, h - 42.0, 140.0), kind: .Light(cbrx.schema.PointLightData { range: 720.0, color: cbrx.math.ColorRgb.new(210.0, 226.0, 245.0), intensity: 0.42, scattering: 0.55 }) },
         ]
-        if (try s.session.execute_batch("autofix_dark_corners", cmds)) is .Ok(_) {
-            s.seq += 1; s.refresh_audit(); s.status = tr(s.lang, "Fix: добавлен fill light", "Fix: added corner fill lights")
-        }
+        if (try s.session.execute_batch("autofix_dark_corners", cmds)) is .Ok(_) { s.seq += 1; s.dirty = true; s.refresh_audit(); s.status = "Fix: fill lights" }
         return
     }
     if code == "FLAT_LIGHTING" {
         let (_, cmd) = build_create_command(s, .Spotlight)
-        if (try s.session.execute("autofix_spot", cmd)) is .Ok(_) {
-            s.seq += 1; s.refresh_audit(); s.status = tr(s.lang, "Fix: добавлен спотлайт", "Fix: added spotlight")
-        }
+        if (try s.session.execute("autofix_spot", cmd)) is .Ok(_) { s.seq += 1; s.dirty = true; s.refresh_audit(); s.status = "Fix: spotlight" }
         return
     }
     if code == "LOW_VISUAL_DETAIL" {
         let (_, p) = build_create_command(s, .Pipe)
         let (_, t) = build_create_command(s, .Trim)
-        if (try s.session.execute_batch("autofix_detail", [p, t])) is .Ok(_) {
-            s.seq += 2; s.refresh_audit(); s.status = tr(s.lang, "Fix: добавлены труба и плинтус", "Fix: added pipe & trim")
-        }
+        if (try s.session.execute_batch("autofix_detail", [p, t])) is .Ok(_) { s.seq += 2; s.dirty = true; s.refresh_audit(); s.status = "Fix: pipe & trim" }
         return
     }
     if code == "MISSING_CENTER_WAYPOINT" {
-        if (try s.session.execute("autofix_center_wp", .AddEntity { name: "wp_center", group: "navigation", pos: cbrx.math.Vec3.new(0.0, 32.0, 0.0), kind: .Waypoint })) is .Ok(_) {
-            s.refresh_audit(); s.status = tr(s.lang, "Fix: добавлен центральный вейпоинт", "Fix: added center waypoint")
-        }
-        return
-    }
-    if code == "EMPTY_ROOM" {
-        let preset = zone_lighting_preset(doc.meta.zone)
-        let cmds: Vec<cbrx.commands.Command> = [
-            .BuildRoomShell { wall_thickness: 32.0, corridor_half_width: 256.0, clear_existing: true },
-            .ApplyLightingPreset { preset },
-        ]
-        if (try s.session.execute_batch("autofix_empty", cmds)) is .Ok(_) {
-            s.refresh_audit(); s.status = tr(s.lang, "Fix: создан каркас комнаты", "Fix: rebuilt room shell")
-        }
+        if (try s.session.execute("autofix_center_wp", .AddEntity { name: "wp_center", group: "navigation", pos: cbrx.math.Vec3.new(0.0, 32.0, 0.0), kind: .Waypoint })) is .Ok(_) { s.dirty = true; s.refresh_audit(); s.status = "Fix: waypoint" }
         return
     }
     if code == "BAD_SECTION_NAME" {
         let meta = doc.meta.clone()
         meta.section_name = sanitize_stem(meta.section_name)
-        if (try s.session.execute("autofix_name", .SetRoomMeta { meta, ceiling_height: doc.ceiling_height })) is .Ok(_) {
-            s.refresh_audit(); s.status = tr(s.lang, "Fix: имя секции исправлено", "Fix: sanitized section name")
-        }
+        if (try s.session.execute("autofix_name", .SetRoomMeta { meta, ceiling_height: doc.ceiling_height })) is .Ok(_) { s.dirty = true; s.refresh_audit(); s.status = "Fix: section name" }
     }
 }
 
@@ -1630,72 +1806,257 @@ priv fn push_log(mut s: AppState, line: str) {
     s.acp_log.push(line.clone())
     if s.acp_log.len() > 24 {
         let trimmed: Vec<str> = []
-        for i in (s.acp_log.len() - 24)..s.acp_log.len() {
-            trimmed.push(s.acp_log[i].clone())
-        }
+        for i in (s.acp_log.len() - 24)..s.acp_log.len() { trimmed.push(s.acp_log[i].clone()) }
         s.acp_log = trimmed
     }
 }
 
-priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
-    if ev.rect.w > 10.0 && ev.rect.h > 10.0 {
-        s.vp_rect = ev.rect
+priv fn cancel_active_gizmo_drag(mut s: AppState) {
+    if s.gizmo_before_doc is .Some(before) {
+        let snap = before.clone()
+        s.session.doc = snap
+        s.gizmo_before_doc = .None
+        sync_inspector_inputs_from_selection(mut s)
+        s.refresh_audit()
     }
+    s.drag_mode = .None
+    s.active_axis = .None
+    s.vp_interactive = false
+    s.vp_dirty = true
+}
+
+priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
+    if ev.rect.w > 10.0 && ev.rect.h > 10.0 { s.vp_rect = ev.rect }
+    let vw = std.f64.max(s.vp_w.to_f64(), 1.0)
+    let vh = std.f64.max(s.vp_h.to_f64(), 1.0)
+    let lx = (ev.x - ev.rect.x).to_f64()
+    let ly = (ev.y - ev.rect.y).to_f64()
+
     match ev.kind {
         .Down { button, clicks: _ } => {
-            s.down_ptr_x = ev.x
-            s.down_ptr_y = ev.y
-            s.last_ptr_x = ev.x
-            s.last_ptr_y = ev.y
-            s.drag_mode = match button {
-                .Right => .Look
-                .Middle => if ev.mods.shift { DragMode.Pan } else { DragMode.Orbit }
-                .Left => if ev.mods.opt { DragMode.Orbit } else { DragMode.None }
+            s.down_ptr_x = ev.x; s.down_ptr_y = ev.y
+            s.last_ptr_x = ev.x; s.last_ptr_y = ev.y
+            if button == .Right {
+                s.rmb_held = true
+                s.drag_mode = .Look
+                return
             }
+            if button == .Middle {
+                s.drag_mode = match s.nav_preset {
+                    .Unity => if ev.mods.opt { DragMode.Orbit } else { DragMode.Pan }
+                    .Blender => if ev.mods.shift { DragMode.Pan } else { DragMode.Orbit }
+                }
+                return
+            }
+            // Left button: Alt+LMB orbits; else check active 3D gizmo axis BEFORE picking.
+            if ev.mods.opt {
+                s.drag_mode = .Orbit
+                return
+            }
+            if !s.selected_id.is_empty() && !is_object_locked(s, s.selected_id) && s.tool != .Select {
+                let (_, pivot, rot) = object_world_bounds_and_rot(s, s.selected_id)
+                let hit_ax = pick_gizmo_axis(s.camera, vw, vh, lx, ly, pivot, s.tool, s.gizmo_space, rot)
+                if hit_ax != .None {
+                    s.active_axis = hit_ax
+                    s.drag_mode = .Gizmo
+                    s.gizmo_pivot = pivot
+                    s.gizmo_axis_dir_cur = gizmo_axis_dir(hit_ax, s.gizmo_space, rot)
+                    let ray = camera_screen_ray(s.camera, lx, ly, vw, vh)
+                    s.gizmo_start_param = ray_axis_param(ray, pivot, s.gizmo_axis_dir_cur)
+                    s.gizmo_start_ptr_x = ev.x
+                    s.gizmo_start_ptr_y = ev.y
+                    s.gizmo_before_doc = .Some(s.session.doc.clone())
+                    s.vp_interactive = true
+                    s.vp_dirty = true
+                    return
+                }
+            }
+            s.drag_mode = .None
         }
         .Move => {
-            let dx = (ev.x - s.last_ptr_x).to_f64()
-            let dy = (ev.y - s.last_ptr_y).to_f64()
-            s.last_ptr_x = ev.x
-            s.last_ptr_y = ev.y
+            let dx = (ev.x - s.last_ptr_x).to_f64() * s.cam_sensitivity
+            let dy = (ev.y - s.last_ptr_y).to_f64() * s.cam_sensitivity
+            s.last_ptr_x = ev.x; s.last_ptr_y = ev.y
+
             if s.drag_mode == .Orbit {
-                s.camera.orbit(dx, dy); s.vp_interactive = true; s.vp_dirty = true
-            } else if s.drag_mode == .Look {
-                s.camera.look(dx, dy); s.vp_interactive = true; s.vp_dirty = true
-            } else if s.drag_mode == .Pan {
-                s.camera.pan(dx, dy); s.vp_interactive = true; s.vp_dirty = true
+                s.camera.orbit(dx, dy); s.vp_interactive = true; s.vp_dirty = true; return
+            }
+            if s.drag_mode == .Look {
+                s.camera.look(dx, dy); s.vp_interactive = true; s.vp_dirty = true; return
+            }
+            if s.drag_mode == .Pan {
+                s.camera.pan(dx, dy); s.vp_interactive = true; s.vp_dirty = true; return
+            }
+            if s.drag_mode == .Gizmo && s.gizmo_before_doc is .Some(before) {
+                let start_doc = before.clone()
+                if s.tool == .Move {
+                    let ray = camera_screen_ray(s.camera, lx, ly, vw, vh)
+                    let cur_t = ray_axis_param(ray, s.gizmo_pivot, s.gizmo_axis_dir_cur)
+                    let raw_delta = cur_t - s.gizmo_start_param
+                    let step_delta = if ev.mods.ctrl { raw_delta } else { snap_value(raw_delta, s.snap_step) }
+                    let delta = s.gizmo_axis_dir_cur.scale(step_delta)
+                    s.session.doc = start_doc
+                    let _ = translate_doc_object_in_place(mut s.session.doc, s.selected_id, delta)
+                    sync_inspector_inputs_from_selection(mut s)
+                    s.vp_interactive = true; s.vp_dirty = true
+                } else if s.tool == .Rotate {
+                    let deg_raw = (ev.x - s.gizmo_start_ptr_x).to_f64() * 0.65
+                    let deg = if ev.mods.ctrl { deg_raw } else { snap_value(deg_raw, s.angle_step) }
+                    s.session.doc = start_doc
+                    for i in 0u64..s.session.doc.entities.len() {
+                        if s.session.doc.entities[i].id == s.selected_id {
+                            if s.session.doc.entities[i].kind is .PropMesh(pm) {
+                                let n = pm.clone()
+                                match s.active_axis {
+                                    .X => { n.rotation = cbrx.math.Vec3.new(n.rotation.x + deg, n.rotation.y, n.rotation.z) }
+                                    .Y => { n.rotation = cbrx.math.Vec3.new(n.rotation.x, n.rotation.y + deg, n.rotation.z) }
+                                    .Z => { n.rotation = cbrx.math.Vec3.new(n.rotation.x, n.rotation.y, n.rotation.z + deg) }
+                                    .None => {}
+                                }
+                                s.session.doc.entities[i].kind = .PropMesh(n)
+                            }
+                        }
+                    }
+                    sync_inspector_inputs_from_selection(mut s)
+                    s.vp_interactive = true; s.vp_dirty = true
+                } else if s.tool == .Scale {
+                    let mul_delta = (ev.x - s.gizmo_start_ptr_x).to_f64() * 0.01
+                    let factor = std.f64.clamp(1.0 + mul_delta, 0.05, 16.0)
+                    s.session.doc = start_doc
+                    let scaled_any = false
+                    for i in 0u64..s.session.doc.entities.len() {
+                        if s.session.doc.entities[i].id == s.selected_id {
+                            if s.session.doc.entities[i].kind is .PropMesh(pm) {
+                                let n = pm.clone()
+                                match s.active_axis {
+                                    .X => { n.scale = cbrx.math.Vec3.new(std.f64.clamp(n.scale.x * factor, 0.05, 64.0), n.scale.y, n.scale.z) }
+                                    .Y => { n.scale = cbrx.math.Vec3.new(n.scale.x, std.f64.clamp(n.scale.y * factor, 0.05, 64.0), n.scale.z) }
+                                    .Z => { n.scale = cbrx.math.Vec3.new(n.scale.x, n.scale.y, std.f64.clamp(n.scale.z * factor, 0.05, 64.0)) }
+                                    .None => {}
+                                }
+                                s.session.doc.entities[i].kind = .PropMesh(n)
+                                scaled_any = true
+                            }
+                        }
+                    }
+                    if !scaled_any {
+                        for i in 0u64..s.session.doc.brushes.len() {
+                            if s.session.doc.brushes[i].id == s.selected_id {
+                                let bb = cbrx.csg.brush_aabb(s.session.doc.brushes[i])
+                                let c = bb.center()
+                                let sz = bb.size()
+                                let nw = if s.active_axis == .X { std.f64.clamp(sz.x * factor, 4.0, 2048.0) } else { sz.x }
+                                let nh = if s.active_axis == .Y { std.f64.clamp(sz.y * factor, 4.0, 2048.0) } else { sz.y }
+                                let nd = if s.active_axis == .Z { std.f64.clamp(sz.z * factor, 4.0, 2048.0) } else { sz.z }
+                                let nmin = cbrx.math.Vec3.new(c.x - nw * 0.5, bb.min.y, c.z - nd * 0.5)
+                                let nmax = cbrx.math.Vec3.new(c.x + nw * 0.5, bb.min.y + nh, c.z + nd * 0.5)
+                                let mat0 = if s.session.doc.brushes[i].faces.is_empty() { cbrx.schema.FaceMaterial {} } else { s.session.doc.brushes[i].faces[0].material.clone() }
+                                let resized = cbrx.csg.make_box(s.session.doc.brushes[i].id.clone(), nmin, nmax, mat0.texture, mat0.texture, mat0.texture)
+                                resized.name = s.session.doc.brushes[i].name.clone()
+                                resized.group = s.session.doc.brushes[i].group.clone()
+                                resized.visible = s.session.doc.brushes[i].visible
+                                resized.solid_collision = s.session.doc.brushes[i].solid_collision
+                                if resized.faces.len() == s.session.doc.brushes[i].faces.len() {
+                                    for fi in 0u64..resized.faces.len() {
+                                        resized.faces[fi].material = s.session.doc.brushes[i].faces[fi].material.clone()
+                                    }
+                                }
+                                s.session.doc.brushes[i] = resized
+                            }
+                        }
+                    }
+                    sync_inspector_inputs_from_selection(mut s)
+                    s.vp_interactive = true; s.vp_dirty = true
+                }
+                return
+            }
+
+            // Idle hover: highlight gizmo axis first, else scene object under cursor.
+            if !s.selected_id.is_empty() && !is_object_locked(s, s.selected_id) && s.tool != .Select {
+                let (_, pivot, rot) = object_world_bounds_and_rot(s, s.selected_id)
+                let new_hot = pick_gizmo_axis(s.camera, vw, vh, lx, ly, pivot, s.tool, s.gizmo_space, rot)
+                if new_hot != s.hot_axis {
+                    s.hot_axis = new_hot
+                    s.vp_dirty = true
+                }
+            }
+            let hover_hits = pick_all_scene_hits(s.session.doc, s.camera, lx, ly, vw, vh, s.hidden_ids, s.prop_cache)
+            let next_hid = if hover_hits.is_empty() { "" } else { hover_hits[0].id.clone() }
+            if next_hid != s.hovered_id {
+                s.hovered_id = next_hid.clone()
+                s.hover_label = if next_hid.is_empty() { "" } else { object_display_label(s, next_hid) }
+                s.vp_dirty = true
             }
         }
         .Up { button } => {
+            if button == .Right { s.rmb_held = false }
+            if s.drag_mode == .Gizmo {
+                if s.gizmo_before_doc is .Some(before) {
+                    let snap = before.clone()
+                    push_undo_doc(mut s, "gizmo_transform", snap)
+                    s.gizmo_before_doc = .None
+                }
+                s.drag_mode = .None
+                s.active_axis = .None
+                s.vp_interactive = false
+                s.refresh_audit()
+                return
+            }
             let was_none = s.drag_mode == .None
             s.drag_mode = .None
             if s.vp_interactive { s.vp_interactive = false; s.vp_dirty = true }
             if button == .Left && was_none {
                 let moved = std.f32.abs(ev.x - s.down_ptr_x) + std.f32.abs(ev.y - s.down_ptr_y)
                 if moved < 6.0 {
-                    let vw = if ev.rect.w > 1.0 { ev.rect.w.to_f64() } else { s.vp_w.to_f64() }
-                    let vh = if ev.rect.h > 1.0 { ev.rect.h.to_f64() } else { s.vp_h.to_f64() }
-                    let lx = (ev.x - ev.rect.x).to_f64()
-                    let ly = (ev.y - ev.rect.y).to_f64()
-                    if pick_scene_object(s.session.doc, s.camera, lx, ly, vw, vh) is .Some(id) {
-                        s.selected_id = id.clone()
-                        sync_inspector_inputs_from_selection(mut s)
-                        s.status = tr(s.lang, "Выбрано: ${id}", "Selected: ${id}")
+                    let hits = pick_all_scene_hits(s.session.doc, s.camera, lx, ly, vw, vh, s.hidden_ids, s.prop_cache)
+                    if hits.is_empty() {
+                        if !ev.mods.ctrl && !ev.mods.shift { set_single_selection(mut s, "") }
+                        return
+                    }
+                    // Overlapping object cycling when clicking the same pixel repeatedly.
+                    let same_spot = std.f32.abs(ev.x - s.last_pick_x) + std.f32.abs(ev.y - s.last_pick_y) < 5.0
+                    let chosen_i: u64 = if same_spot && hits.len() > 1u64 {
+                        (s.pick_cycle_idx + 1u64) % hits.len()
+                    } else { 0u64 }
+                    s.last_pick_x = ev.x; s.last_pick_y = ev.y
+                    s.pick_cycle_idx = chosen_i
+                    let pick_id = hits[chosen_i].id.clone()
+                    if ev.mods.ctrl || ev.mods.shift {
+                        toggle_select_object(mut s, pick_id)
                     } else {
-                        s.selected_id = ""
+                        set_single_selection(mut s, pick_id.clone())
+                        let overlap_note = if hits.len() > 1u64 { " [${chosen_i + 1}/${hits.len()}]" } else { "" }
+                        s.status = "${object_display_label(s, pick_id)}${overlap_note}"
                     }
                 }
             }
         }
-        .Cancel => { s.drag_mode = .None; if s.vp_interactive { s.vp_interactive = false; s.vp_dirty = true } }
-        .Leave => { s.drag_mode = .None; if s.vp_interactive { s.vp_interactive = false; s.vp_dirty = true } }
+        .Cancel => {
+            s.rmb_held = false
+            if s.drag_mode == .Gizmo { cancel_active_gizmo_drag(mut s) }
+            else { s.drag_mode = .None; if s.vp_interactive { s.vp_interactive = false; s.vp_dirty = true } }
+        }
+        .Leave => {
+            s.rmb_held = false
+            if s.drag_mode == .Gizmo {
+                if s.gizmo_before_doc is .Some(before) {
+                    let snap = before.clone()
+                    push_undo_doc(mut s, "gizmo_transform", snap)
+                    s.gizmo_before_doc = .None
+                }
+                s.active_axis = .None
+            }
+            s.drag_mode = .None
+            if s.vp_interactive { s.vp_interactive = false; s.vp_dirty = true }
+            if !s.hovered_id.is_empty() { s.hovered_id = ""; s.hover_label = ""; s.vp_dirty = true }
+        }
         .Wheel { dx: _, dy, precise: _ } => {
             if std.f32.abs(dy) > 0.001 {
-                s.camera.zoom(dy.to_f64()); s.vp_interactive = false; s.vp_dirty = true
+                s.camera.zoom(dy.to_f64() * s.cam_sensitivity); s.vp_interactive = false; s.vp_dirty = true
             }
         }
         .Key { key, repeat: _ } => {
-            let step = if ev.mods.shift { 96.0 } else { 32.0 }
+            let step = (if ev.mods.shift { 96.0 } else { 32.0 }) * s.cam_sensitivity
             match key {
                 .Char { ch } => {
                     if (ch == 122u32 || ch == 90u32) && (ev.mods.ctrl || ev.mods.cmd) {
@@ -1704,20 +2065,27 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
                         return
                     }
                     if (ch == 121u32 || ch == 89u32) && (ev.mods.ctrl || ev.mods.cmd) {
-                        if s.session.redo() { s.refresh_audit() }
-                        return
+                        if s.session.redo() { s.refresh_audit() }; return
                     }
                     if (ch == 100u32 || ch == 68u32) && (ev.mods.ctrl || ev.mods.cmd) {
-                        duplicate_selected_object(mut s)
+                        duplicate_selected_group(mut s); return
+                    }
+                    // When holding RMB, WASD/QE flies; otherwise Q/W/E/R switch Unity Transform Tools!
+                    if s.rmb_held {
+                        if ch == 119u32 || ch == 87u32 { s.camera.fly_move(step, 0.0, 0.0); s.vp_dirty = true }
+                        else if ch == 115u32 || ch == 83u32 { s.camera.fly_move(-step, 0.0, 0.0); s.vp_dirty = true }
+                        else if ch == 97u32 || ch == 65u32 { s.camera.fly_move(0.0, -step, 0.0); s.vp_dirty = true }
+                        else if ch == 100u32 || ch == 68u32 { s.camera.fly_move(0.0, step, 0.0); s.vp_dirty = true }
+                        else if ch == 113u32 || ch == 81u32 { s.camera.fly_move(0.0, 0.0, -step); s.vp_dirty = true }
+                        else if ch == 101u32 || ch == 69u32 { s.camera.fly_move(0.0, 0.0, step); s.vp_dirty = true }
                         return
                     }
-                    if ch == 119u32 || ch == 87u32 { s.camera.fly_move(step, 0.0, 0.0); s.vp_dirty = true }
-                    else if ch == 115u32 || ch == 83u32 { s.camera.fly_move(-step, 0.0, 0.0); s.vp_dirty = true }
-                    else if ch == 97u32 || ch == 65u32 { s.camera.fly_move(0.0, -step, 0.0); s.vp_dirty = true }
-                    else if ch == 100u32 || ch == 68u32 { s.camera.fly_move(0.0, step, 0.0); s.vp_dirty = true }
-                    else if ch == 113u32 || ch == 81u32 { s.camera.fly_move(0.0, 0.0, -step); s.vp_dirty = true }
-                    else if ch == 101u32 || ch == 69u32 { s.camera.fly_move(0.0, 0.0, step); s.vp_dirty = true }
+                    if ch == 113u32 || ch == 81u32 { s.tool = .Select; s.vp_dirty = true }
+                    else if ch == 119u32 || ch == 87u32 { s.tool = .Move; s.vp_dirty = true }
+                    else if ch == 101u32 || ch == 69u32 { s.tool = .Rotate; s.vp_dirty = true }
+                    else if ch == 114u32 || ch == 82u32 { s.tool = .Scale; s.vp_dirty = true }
                     else if ch == 102u32 || ch == 70u32 { focus_selected_or_room(mut s) }
+                    else if ch == 103u32 || ch == 71u32 { s.gizmo_space = if s.gizmo_space == .World { .Local } else { .World }; s.vp_dirty = true }
                     else if ch == 49u32 { s.vp_pass = .Lit; s.vp_dirty = true }
                     else if ch == 50u32 { s.vp_pass = .Normals; s.vp_dirty = true }
                     else if ch == 51u32 { s.vp_pass = .LuxHeatmap; s.vp_dirty = true }
@@ -1728,9 +2096,9 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
                 .Down => { s.camera.fly_move(-step, 0.0, 0.0); s.vp_dirty = true }
                 .Left => { s.camera.fly_move(0.0, -step, 0.0); s.vp_dirty = true }
                 .Right => { s.camera.fly_move(0.0, step, 0.0); s.vp_dirty = true }
-                .Delete => delete_selected_object(mut s)
-                .Backspace => delete_selected_object(mut s)
-                .Escape => { if s.show_splash { s.show_splash = false } else if s.library_open { s.library_open = false; update_viewport_dimensions(mut s, s.win_w, s.win_h) } }
+                .Delete => delete_selected_group(mut s)
+                .Backspace => delete_selected_group(mut s)
+                .Escape => handle_escape_action(mut s)
                 _ => {}
             }
         }
@@ -1747,18 +2115,12 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
             let cols = if ev.rect.w > 100.0 {
                 let cf = std.f64.floor((ev.rect.w.to_f64() + LIB_CARD_GAP.to_f64()) / (LIB_CARD_W + LIB_CARD_GAP).to_f64())
                 if cf < 1.0 { 1u64 } else { std.num.min(cf.to_u64(), 12u64) }
-            } else if s.last_lib_cols > 0 {
-                s.last_lib_cols
-            } else {
-                5u64
-            }
+            } else if s.last_lib_cols > 0 { s.last_lib_cols } else { 5u64 }
             let lx = ev.start_x - ev.rect.x
             let ly = ev.start_y - ev.rect.y
             if lx < 0.0 || ly < 0.0 { return }
-            let stride_x = (LIB_CARD_W + LIB_CARD_GAP).to_f64()
-            let stride_y = (LIB_CARD_H + LIB_CARD_GAP).to_f64()
-            let col = std.f64.floor(lx.to_f64() / stride_x).to_u64()
-            let row = std.f64.floor(ly.to_f64() / stride_y).to_u64()
+            let col = std.f64.floor(lx.to_f64() / (LIB_CARD_W + LIB_CARD_GAP).to_f64()).to_u64()
+            let row = std.f64.floor(ly.to_f64() / (LIB_CARD_H + LIB_CARD_GAP).to_f64()).to_u64()
             if col >= cols { return }
             let rel_idx = row * cols + col
             let abs_idx = start + rel_idx
@@ -1771,19 +2133,27 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
             s.drag_full_path = item.full_path.clone()
             s.drag_rel_path = item.rel_path.clone()
             s.drag_thumb_id = lookup_thumb_id(s, item.thumb_key)
-            s.drag_start_x = ev.start_x
-            s.drag_start_y = ev.start_y
-            s.drag_x = ev.x
-            s.drag_y = ev.y
+            s.last_lib_fav_key = item.fav_key.clone()
+            s.last_lib_name = item.name.clone()
+            s.drag_start_x = ev.start_x; s.drag_start_y = ev.start_y
+            s.drag_x = ev.x; s.drag_y = ev.y
+            s.drag_preview_pos = .None
             s.status = tr(s.lang, "Тяните во вьюпорт: ${item.name}", "Drag to viewport: ${item.name}")
         }
         .Move => {
             if !s.drag_armed { return }
-            s.drag_x = ev.x
-            s.drag_y = ev.y
+            s.drag_x = ev.x; s.drag_y = ev.y
             let dist = std.f32.abs(ev.x - s.drag_start_x) + std.f32.abs(ev.y - s.drag_start_y)
-            if dist >= 5.0 {
-                s.drag_active = true
+            if dist >= 5.0 { s.drag_active = true }
+            if s.drag_active && s.drag_kind == .Prop && pt_in_rect(ev.x, ev.y, s.vp_rect) {
+                let lx = (ev.x - s.vp_rect.x).to_f64()
+                let ly = (ev.y - s.vp_rect.y).to_f64()
+                let (hp, _) = pick_world_surface_hit(s.session.doc, s.camera, lx, ly, std.f64.max(s.vp_rect.w.to_f64(), 1.0), std.f64.max(s.vp_rect.h.to_f64(), 1.0))
+                s.drag_preview_pos = .Some(snap_vec3(hp, s.snap_step))
+                s.vp_dirty = true
+            } else if s.drag_preview_pos is .Some(_) {
+                s.drag_preview_pos = .None
+                s.vp_dirty = true
             }
         }
         .End => {
@@ -1793,9 +2163,9 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
             let name = s.drag_name.clone()
             let full_path = s.drag_full_path.clone()
             let rel_path = s.drag_rel_path.clone()
-            s.drag_armed = false
-            s.drag_active = false
+            s.drag_armed = false; s.drag_active = false
             s.drag_thumb_id = ui.ImageId.none()
+            s.drag_preview_pos = .None
 
             if was_drag {
                 if pt_in_rect(ev.x, ev.y, s.vp_rect) {
@@ -1805,27 +2175,19 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
                     let vh = std.f64.max(s.vp_rect.h.to_f64(), 1.0)
                     match kind {
                         .Prop => {
-                            let (hit_pos, _hit_nrm) = pick_world_surface_hit(s.session.doc, s.camera, lx, ly, vw, vh)
+                            let (hit_pos, _) = pick_world_surface_hit(s.session.doc, s.camera, lx, ly, vw, vh)
                             spawn_prop_at_pos(mut s, name, hit_pos)
                         }
                         .Texture => {
-                            if pick_scene_object(s.session.doc, s.camera, lx, ly, vw, vh) is .Some(obj_id) {
-                                apply_texture_to_id(mut s, obj_id, rel_path)
-                            } else if !s.selected_id.is_empty() {
-                                let tid = s.selected_id.clone()
-                                apply_texture_to_id(mut s, tid, rel_path)
-                            } else {
-                                let _ = ensure_texture_loaded(mut s, rel_path)
-                                s.tex_edit_input = basename_of(rel_path)
-                                s.status = tr(s.lang, "Отпустите текстуру на стену/пол", "Drop texture onto a wall/floor")
-                            }
+                            let hits = pick_all_scene_hits(s.session.doc, s.camera, lx, ly, vw, vh, s.hidden_ids, s.prop_cache)
+                            if !hits.is_empty() { apply_texture_to_id(mut s, hits[0].id.clone(), rel_path) }
+                            else if !s.selected_id.is_empty() { let tid = s.selected_id.clone(); apply_texture_to_id(mut s, tid, rel_path) }
                         }
-                        .Room => {
-                            load_room_file(mut s, full_path)
-                        }
+                        .Room => { load_room_file(mut s, full_path) }
                     }
                 } else {
-                    s.status = tr(s.lang, "Отменено (отпущено вне вьюпорта)", "Canceled (dropped outside viewport)")
+                    s.vp_dirty = true
+                    s.status = tr(s.lang, "Отменено (вне вьюпорта)", "Canceled (outside viewport)")
                 }
             } else {
                 match kind {
@@ -1836,23 +2198,16 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
                     .Texture => {
                         let _ = ensure_texture_loaded(mut s, rel_path)
                         s.tex_edit_input = basename_of(rel_path)
-                        if !s.selected_id.is_empty() {
-                            let tid = s.selected_id.clone()
-                            apply_texture_to_id(mut s, tid, rel_path)
-                        } else {
-                            s.status = tr(s.lang, "Загружено: ${basename_of(rel_path)} (перетащите на стену)", "Loaded: ${basename_of(rel_path)} (drag onto a wall)")
-                        }
+                        if !s.selected_id.is_empty() { let tid = s.selected_id.clone(); apply_texture_to_id(mut s, tid, rel_path) }
+                        else { s.status = tr(s.lang, "Текстура загружена: ${basename_of(rel_path)}", "Loaded texture: ${basename_of(rel_path)}") }
                     }
-                    .Room => {
-                        load_room_file(mut s, full_path)
-                    }
+                    .Room => { load_room_file(mut s, full_path) }
                 }
             }
         }
         .Cancel => {
-            s.drag_armed = false
-            s.drag_active = false
-            s.drag_thumb_id = ui.ImageId.none()
+            s.drag_armed = false; s.drag_active = false
+            s.drag_thumb_id = ui.ImageId.none(); s.drag_preview_pos = .None; s.vp_dirty = true
         }
     }
 }
@@ -1860,12 +2215,12 @@ priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs {
 pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs } {
     match move msg {
         .ToggleLang => { s.lang = if s.lang == .Ru { Lang.En } else { Lang.Ru } }
-        .OpenSplash => { s.show_splash = true }
+        .OpenSplash => { s.show_splash = true; s.has_autosave = fs_file_exists(AUTOSAVE_PATH) }
         .CloseSplash => { s.show_splash = false; s.vp_dirty = true }
-        .ToggleLibrary => {
-            s.library_open = !s.library_open
-            update_viewport_dimensions(mut s, s.win_w, s.win_h)
-        }
+        .ToggleLibrary => { s.library_open = !s.library_open; update_viewport_dimensions(mut s, s.win_w, s.win_h) }
+        .ToggleHelp => { s.show_help = !s.show_help }
+        .ToggleOutlinerGrouped => { s.outliner_grouped = !s.outliner_grouped }
+        .ToggleFontScale => { s.large_font = !s.large_font }
         .SetRightTab(t) => { s.right_tab = t }
         .SetLibraryTab(t) => { s.library_tab = t; s.library_page = 0 }
         .SetPropCat(c) => { s.prop_cat = c; s.library_page = 0 }
@@ -1874,61 +2229,200 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
         .LibraryPrevPage => { if s.library_page > 0 { s.library_page -= 1 } }
         .LibraryNextPage => {
             let items = build_filtered_library_items(s)
-            if (s.library_page + 1) * LIB_PAGE_SIZE < items.len() {
-                s.library_page += 1
-            }
+            if (s.library_page + 1) * LIB_PAGE_SIZE < items.len() { s.library_page += 1 }
+        }
+        .ToggleFavorite(fk) => {
+            if vec_contains_str(s.fav_keys, fk) { vec_remove_str(mut s.fav_keys, fk) }
+            else { s.fav_keys.push(fk) }
         }
         .WindowResized(info) => {
-            if info.w > 100.0 && info.h > 100.0 {
-                update_viewport_dimensions(mut s, info.w, info.h)
-            }
+            if info.w > 100.0 && info.h > 100.0 { update_viewport_dimensions(mut s, info.w, info.h) }
         }
 
         .SetCb2GameInput(txt) => { s.cb2_game_input = txt }
-        .DetectCb2 => {
-            let override_dir = s.cb2_game_input.clone()
-            refresh_cb2_discovery(mut s, override_dir)
-        }
+        .DetectCb2 => { let d = s.cb2_game_input.clone(); refresh_cb2_discovery(mut s, d) }
         .SetOpenPathInput(txt) => { s.open_path_input = txt }
-        .OpenRoomFromInput => {
-            let p = s.open_path_input.clone()
-            load_room_file(mut s, p)
-        }
+        .OpenRoomFromInput => { let p = s.open_path_input.clone(); load_room_file(mut s, p) }
         .OpenRoomPath(p) => { load_room_file(mut s, p) }
+        .RestoreAutosave => { load_room_file(mut s, AUTOSAVE_PATH) }
         .SetOutlinerFilter(txt) => { s.outliner_filter = txt }
         .SetAssetFilter(txt) => { s.asset_filter = txt; s.library_page = 0 }
-        .SetExportDir(txt) => { s.export_dir = txt }
+        .SetExportDir(txt) => { s.export_dir = txt; s.pending_overwrite_kind = .None }
         .SetTexEditInput(txt) => { s.tex_edit_input = txt }
         .SetPropModelInput(txt) => { s.prop_model_input = txt }
+        .SetNameEditInput(txt) => { s.name_edit_input = txt }
+        .SetPosXInput(txt) => { s.pos_x_in = txt }
+        .SetPosYInput(txt) => { s.pos_y_in = txt }
+        .SetPosZInput(txt) => { s.pos_z_in = txt }
+        .SetRotXInput(txt) => { s.rot_x_in = txt }
+        .SetRotYInput(txt) => { s.rot_y_in = txt }
+        .SetRotZInput(txt) => { s.rot_z_in = txt }
+        .SetScaleXInput(txt) => { s.scl_x_in = txt }
+        .SetScaleYInput(txt) => { s.scl_y_in = txt }
+        .SetScaleZInput(txt) => { s.scl_z_in = txt }
+        .SetSizeXInput(txt) => { s.size_x_in = txt }
+        .SetSizeYInput(txt) => { s.size_y_in = txt }
+        .SetSizeZInput(txt) => { s.size_z_in = txt }
+
+        .ApplyRename => {
+            if s.selected_id.is_empty() || s.name_edit_input.trim().is_empty() { return }
+            let tid = s.selected_id.clone()
+            let nm = s.name_edit_input.trim()
+            let before = s.session.doc.clone()
+            for i in 0u64..s.session.doc.brushes.len() {
+                if s.session.doc.brushes[i].id == tid { s.session.doc.brushes[i].name = nm; push_undo_doc(mut s, "rename", before); return }
+            }
+            for i in 0u64..s.session.doc.raw_surfaces.len() {
+                if s.session.doc.raw_surfaces[i].id == tid { s.session.doc.raw_surfaces[i].name = nm; push_undo_doc(mut s, "rename", before); return }
+            }
+            for i in 0u64..s.session.doc.entities.len() {
+                if s.session.doc.entities[i].id == tid { s.session.doc.entities[i].name = nm; push_undo_doc(mut s, "rename", before); return }
+            }
+        }
+        .ApplyNumericPos => {
+            if s.selected_id.is_empty() || is_object_locked(s, s.selected_id) { return }
+            let px = parse_f64_str(s.pos_x_in)
+            let py = parse_f64_str(s.pos_y_in)
+            let pz = parse_f64_str(s.pos_z_in)
+            if px is .Some(nx) && py is .Some(ny) && pz is .Some(nz) {
+                let (_, pivot, _) = object_world_bounds_and_rot(s, s.selected_id)
+                translate_selected_group(mut s, cbrx.math.Vec3.new(nx - pivot.x, ny - pivot.y, nz - pivot.z))
+            } else { s.status = tr(s.lang, "Неверное число в Position", "Invalid Position number") }
+        }
+        .ApplyNumericRot => {
+            if s.selected_id.is_empty() || is_object_locked(s, s.selected_id) { return }
+            let rx = parse_f64_str(s.rot_x_in)
+            let ry = parse_f64_str(s.rot_y_in)
+            let rz = parse_f64_str(s.rot_z_in)
+            if rx is .Some(nrx) && ry is .Some(nry) && rz is .Some(nrz) {
+                for i in 0u64..s.session.doc.entities.len() {
+                    if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .PropMesh(pm) {
+                        let before = s.session.doc.clone()
+                        let n = pm.clone()
+                        n.rotation = cbrx.math.Vec3.new(nrx, nry, nrz)
+                        s.session.doc.entities[i].kind = .PropMesh(n)
+                        push_undo_doc(mut s, "set_rot", before); s.vp_dirty = true; return
+                    }
+                }
+            }
+        }
+        .ResetRot => {
+            s.rot_x_in = "0.0"; s.rot_y_in = "0.0"; s.rot_z_in = "0.0"
+            apply_msg(mut s, .ApplyNumericRot)
+        }
+        .ApplyNumericScale => {
+            if s.selected_id.is_empty() || is_object_locked(s, s.selected_id) { return }
+            let sx = parse_f64_str(s.scl_x_in)
+            let sy = parse_f64_str(s.scl_y_in)
+            let sz = parse_f64_str(s.scl_z_in)
+            if sx is .Some(nsx) && sy is .Some(nsy) && sz is .Some(nsz) {
+                for i in 0u64..s.session.doc.entities.len() {
+                    if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .PropMesh(pm) {
+                        let before = s.session.doc.clone()
+                        let n = pm.clone()
+                        n.scale = cbrx.math.Vec3.new(std.f64.clamp(nsx, 0.05, 100.0), std.f64.clamp(nsy, 0.05, 100.0), std.f64.clamp(nsz, 0.05, 100.0))
+                        s.session.doc.entities[i].kind = .PropMesh(n)
+                        push_undo_doc(mut s, "set_scale", before)
+                        sync_inspector_inputs_from_selection(mut s); s.vp_dirty = true; return
+                    }
+                }
+            }
+        }
+        .ResetScale => {
+            s.scl_x_in = "1.0"; s.scl_y_in = "1.0"; s.scl_z_in = "1.0"
+            apply_msg(mut s, .ApplyNumericScale)
+        }
+        .SetPropScaleUniformVal(v) => {
+            let txt = fmt_num_2(v)
+            s.scl_x_in = txt.clone(); s.scl_y_in = txt.clone(); s.scl_z_in = txt
+            apply_msg(mut s, .ApplyNumericScale)
+        }
+        .FitPropHeight(target_h) => {
+            for i in 0u64..s.session.doc.entities.len() {
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .PropMesh(pm) {
+                    let key = std.text.ascii_lower_str(normalize_prop_stem(pm.model_name))
+                    let idx = find_cached_prop_idx(s.prop_cache, key)
+                    if idx >= 0 {
+                        let raw_h = s.prop_cache[idx.to_u64()].mesh.bounds.size().y
+                        if raw_h > 0.01 {
+                            let mult = std.f64.clamp(target_h / raw_h, 0.05, 100.0)
+                            apply_msg(mut s, .SetPropScaleUniformVal(mult))
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        .ApplyBrushSize => {
+            if s.selected_id.is_empty() || is_object_locked(s, s.selected_id) { return }
+            let sx = parse_f64_str(s.size_x_in)
+            let sy = parse_f64_str(s.size_y_in)
+            let sz = parse_f64_str(s.size_z_in)
+            if sx is .Some(nw) && sy is .Some(nh) && sz is .Some(nd) {
+                let w = std.f64.clamp(nw, 4.0, 2048.0)
+                let h = std.f64.clamp(nh, 4.0, 2048.0)
+                let d = std.f64.clamp(nd, 4.0, 2048.0)
+                for i in 0u64..s.session.doc.brushes.len() {
+                    if s.session.doc.brushes[i].id == s.selected_id {
+                        let before = s.session.doc.clone()
+                        let bb = cbrx.csg.brush_aabb(s.session.doc.brushes[i])
+                        let c = bb.center()
+                        let nmin = cbrx.math.Vec3.new(c.x - w * 0.5, bb.min.y, c.z - d * 0.5)
+                        let nmax = cbrx.math.Vec3.new(c.x + w * 0.5, bb.min.y + h, c.z + d * 0.5)
+                        let mat0 = if s.session.doc.brushes[i].faces.is_empty() { cbrx.schema.FaceMaterial {} } else { s.session.doc.brushes[i].faces[0].material.clone() }
+                        let resized = cbrx.csg.make_box(s.session.doc.brushes[i].id.clone(), nmin, nmax, mat0.texture, mat0.texture, mat0.texture)
+                        resized.name = s.session.doc.brushes[i].name.clone()
+                        resized.group = s.session.doc.brushes[i].group.clone()
+                        resized.visible = s.session.doc.brushes[i].visible
+                        resized.solid_collision = s.session.doc.brushes[i].solid_collision
+                        if resized.faces.len() == s.session.doc.brushes[i].faces.len() {
+                            for fi in 0u64..resized.faces.len() {
+                                resized.faces[fi].material = s.session.doc.brushes[i].faces[fi].material.clone()
+                            }
+                        }
+                        s.session.doc.brushes[i] = resized
+                        push_undo_doc(mut s, "resize_brush", before)
+                        sync_inspector_inputs_from_selection(mut s); s.refresh_audit()
+                        return
+                    }
+                }
+            }
+        }
+        .ToggleMaterialWholeBrush => { s.mat_whole_brush = !s.mat_whole_brush }
+        .StepMaterialFace(d) => {
+            let next = s.mat_face_index + d
+            s.mat_face_index = if next < 0 { 0 } else if next > 5 { 5 } else { next }
+            sync_inspector_inputs_from_selection(mut s)
+        }
+
+        .SetTransformTool(t) => { s.tool = t; s.vp_dirty = true }
+        .ToggleGizmoSpace => { s.gizmo_space = if s.gizmo_space == .World { .Local } else { .World }; s.vp_dirty = true }
+        .CycleSnapStep => {
+            s.snap_step = if s.snap_step == 0.0 { 8.0 } else if s.snap_step == 8.0 { 16.0 } else if s.snap_step == 16.0 { 32.0 } else if s.snap_step == 32.0 { 64.0 } else { 0.0 }
+        }
+        .CycleAngleStep => {
+            s.angle_step = if s.angle_step == 0.0 { 5.0 } else if s.angle_step == 5.0 { 15.0 } else if s.angle_step == 15.0 { 45.0 } else if s.angle_step == 45.0 { 90.0 } else { 0.0 }
+        }
+        .CycleNavPreset => {
+            s.nav_preset = if s.nav_preset == .Unity { .Blender } else { .Unity }
+        }
+        .CycleCamSensitivity => {
+            s.cam_sensitivity = if s.cam_sensitivity < 0.75 { 1.0 } else if s.cam_sensitivity < 1.25 { 1.5 } else if s.cam_sensitivity < 1.75 { 2.0 } else { 0.5 }
+        }
 
         .SetNewRoomZone(z) => { s.new_room_zone = z }
         .SetNewRoomShape(sh) => { s.new_room_shape = sh }
         .CreateNewRoom { zone, shape, close_splash } => {
-            s.new_room_zone = zone
-            s.new_room_shape = shape
-            let meta = cbrx.schema.RoomIniMeta {
-                section_name: "${zone_tag(zone)}_${shape_tag(shape)}_01",
-                descr: "CBRE-EX room",
-                shape,
-                zone,
-                commonness: 30,
-                addon_name: s.session.doc.meta.addon_name.clone(),
-            }
+            s.new_room_zone = zone; s.new_room_shape = shape
+            let meta = cbrx.schema.RoomIniMeta { section_name: "${zone_tag(zone)}_${shape_tag(shape)}_01", descr: "CBRE-EX room", shape, zone, commonness: 30, addon_name: s.session.doc.meta.addon_name.clone() }
             let preset = zone_lighting_preset(zone)
-            let cmds: Vec<cbrx.commands.Command> = [
-                .SetRoomMeta { meta, ceiling_height: zone.default_ceiling() },
-                .BuildRoomShell { wall_thickness: 32.0, corridor_half_width: 256.0, clear_existing: true },
-                .ApplyLightingPreset { preset },
-            ]
+            let cmds: Vec<cbrx.commands.Command> = [.SetRoomMeta { meta, ceiling_height: zone.default_ceiling() }, .BuildRoomShell { wall_thickness: 32.0, corridor_half_width: 256.0, clear_existing: true }, .ApplyLightingPreset { preset }]
             if (try s.session.execute_batch("new_room", cmds)) is .Ok(_) {
                 if close_splash { s.show_splash = false }
-                s.selected_id = ""
-                s.hidden_surface_ids.clear()
-                s.active_room_dir = ""
-                s.seq = 0
-                preload_scene_assets(mut s)
-                frame_document_camera(mut s)
-                s.refresh_audit()
+                s.dirty = false; s.project_file_path = ""
+                set_single_selection(mut s, "")
+                s.hidden_ids.clear(); s.locked_ids.clear(); s.active_room_dir = ""; s.seq = 0
+                preload_scene_assets(mut s); frame_document_camera(mut s); s.refresh_audit()
                 s.status = tr(s.lang, "Создана ${zone_short(zone)} / ${shape_short(s.lang, shape)}", "Created ${zone_short(zone)} / ${shape_short(s.lang, shape)}")
             }
         }
@@ -1936,54 +2430,25 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
             let doc = cbrx.schema.RoomDocument.new("empty_scene", .Lcz, .Custom)
             doc.ceiling_height = 400.0
             let sess = cbrx.commands.EditorSession.new(doc)
-            let floor_res = try sess.execute("empty_floor", .AddBox {
-                name: "floor_base",
-                group: "architecture",
-                min: cbrx.math.Vec3.new(-512.0, -32.0, -512.0),
-                max: cbrx.math.Vec3.new(512.0, 0.0, 512.0),
-                wall_tex: "concretefloor.jpg",
-                floor_tex: "concretefloor.jpg",
-                ceil_tex: "concretefloor.jpg",
-                solid_collision: true,
-            })
-            if floor_res is .Err(e) {
-                s.status = e.message
-                return
-            }
-            let light_res = try sess.execute("empty_light", .AddEntity {
-                name: "key_light",
-                group: "lighting",
-                pos: cbrx.math.Vec3.new(0.0, 320.0, 0.0),
-                kind: .Light(cbrx.schema.PointLightData { range: 1200.0, intensity: 1.0 }),
-            })
-            if light_res is .Err(e) {
-                s.status = e.message
-                return
-            }
-            s.session = sess
-            s.show_splash = false
-            s.selected_id = ""
-            s.hidden_surface_ids.clear()
+            let fr = try sess.execute("empty_floor", .AddBox { name: "floor_base", group: "architecture", min: cbrx.math.Vec3.new(-512.0, -32.0, -512.0), max: cbrx.math.Vec3.new(512.0, 0.0, 512.0), wall_tex: "concretefloor.jpg", floor_tex: "concretefloor.jpg", ceil_tex: "concretefloor.jpg", solid_collision: true })
+            if fr is .Err(e) { s.status = e.message; return }
+            let lr = try sess.execute("empty_light", .AddEntity { name: "key_light", group: "lighting", pos: cbrx.math.Vec3.new(0.0, 320.0, 0.0), kind: .Light(cbrx.schema.PointLightData { range: 1200.0, intensity: 1.0 }) })
+            if lr is .Err(e) { s.status = e.message; return }
+            s.session = sess; s.show_splash = false; s.dirty = false; s.project_file_path = ""
+            set_single_selection(mut s, ""); s.hidden_ids.clear(); s.locked_ids.clear()
             s.camera.set_pose(cbrx.math.Vec3.new(-320.0, 260.0, -480.0), cbrx.math.Vec3.new(0.0, 64.0, 0.0))
-            preload_scene_assets(mut s)
-            s.refresh_audit()
+            preload_scene_assets(mut s); s.refresh_audit()
             s.status = tr(s.lang, "Создана пустая сцена", "Created empty scene")
         }
         .CreateElement(elem) => {
             let (label, cmd) = build_create_command(s, elem)
             let res = try s.session.execute(label, cmd)
             if res is .Ok(out) {
-                s.seq += 1
-                if !out.created_ids.is_empty() {
-                    s.selected_id = out.created_ids[0].clone()
-                    sync_inspector_inputs_from_selection(mut s)
-                }
-                preload_scene_assets(mut s)
-                s.refresh_audit()
-                s.status = tr(s.lang, "Добавлено: ${label}", "Added: ${label}")
-            } else if res is .Err(e) {
-                s.status = e.message
-            }
+                s.seq += 1; s.dirty = true
+                if !out.created_ids.is_empty() { set_single_selection(mut s, out.created_ids[0].clone()) }
+                preload_scene_assets(mut s); s.refresh_audit()
+                s.status = tr(s.lang, "Создано перед камерой: ${label}", "Created ahead of camera: ${label}")
+            } else if res is .Err(e) { s.status = e.message }
         }
         .SpawnPropAsset(model_name) => {
             let (hit_pos, _) = pick_world_surface_hit(s.session.doc, s.camera, (s.vp_w * 0.5).to_f64(), (s.vp_h * 0.62).to_f64(), s.vp_w.to_f64(), s.vp_h.to_f64())
@@ -1992,34 +2457,32 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
         .ApplyTextureAsset(tex_name) => {
             let _ = ensure_texture_loaded(mut s, tex_name)
             s.tex_edit_input = basename_of(tex_name)
-            if !s.selected_id.is_empty() {
-                let tid = s.selected_id.clone()
-                apply_texture_to_id(mut s, tid, tex_name)
-            }
+            if !s.selected_id.is_empty() { let tid = s.selected_id.clone(); apply_texture_to_id(mut s, tid, tex_name) }
         }
         .ApplyLightingPreset(preset) => {
             if (try s.session.execute("lighting_preset", .ApplyLightingPreset { preset: preset.clone() })) is .Ok(_) {
-                s.refresh_audit()
-                s.status = tr(s.lang, "Свет: ${preset}", "Lighting: ${preset}")
+                s.dirty = true; s.refresh_audit(); s.status = "Lighting: ${preset}"
             }
         }
 
-        .Undo => { if s.session.undo() { s.refresh_audit(); s.status = "Undo" } }
-        .Redo => { if s.session.redo() { s.refresh_audit(); s.status = "Redo" } }
-        .SelectObject(id) => { s.selected_id = id; sync_inspector_inputs_from_selection(mut s) }
-        .ClearSelection => { s.selected_id = "" }
-        .DuplicateSelected => { duplicate_selected_object(mut s) }
-        .DeleteSelected => { delete_selected_object(mut s) }
-        .NudgeSelected(delta) => { nudge_selected_object(mut s, delta) }
+        .Undo => {
+            if s.session.undo() {
+                s.dirty = true; sync_inspector_inputs_from_selection(mut s); s.refresh_audit(); s.status = "Undo"
+            }
+        }
+        .Redo => {
+            if s.session.redo() {
+                s.dirty = true; sync_inspector_inputs_from_selection(mut s); s.refresh_audit(); s.status = "Redo"
+            }
+        }
+        .SelectObject(id) => { set_single_selection(mut s, id) }
+        .ToggleSelectObject(id) => { toggle_select_object(mut s, id) }
+        .ClearSelection => { set_single_selection(mut s, "") }
+        .DuplicateSelected => { duplicate_selected_group(mut s) }
+        .DeleteSelected => { delete_selected_group(mut s) }
+        .NudgeSelected(delta) => { translate_selected_group(mut s, delta) }
         .AlignSelectedToFloor => { align_selected_to_floor(mut s) }
         .SnapSelectedToGrid => { snap_selected_to_grid(mut s) }
-        .CycleSnapStep => {
-            s.snap_step = if s.snap_step == 0.0 { 8.0 }
-                else if s.snap_step == 8.0 { 16.0 }
-                else if s.snap_step == 16.0 { 32.0 }
-                else if s.snap_step == 32.0 { 64.0 }
-                else { 0.0 }
-        }
         .ToggleSelectedVisibility => {
             let tid = s.selected_id.clone()
             if tid.is_empty() { return }
@@ -2027,99 +2490,78 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
                 if s.session.doc.brushes[i].id == tid {
                     let before = s.session.doc.clone()
                     s.session.doc.brushes[i].visible = !s.session.doc.brushes[i].visible
-                    push_undo_doc(mut s, "toggle_brush_vis", before)
-                    s.vp_dirty = true
-                    return
+                    push_undo_doc(mut s, "toggle_vis", before); s.vp_dirty = true; return
                 }
             }
-            for rs in s.session.doc.raw_surfaces {
-                if rs.id == tid {
-                    if vec_contains_str(s.hidden_surface_ids, tid) { vec_remove_str(mut s.hidden_surface_ids, tid) }
-                    else { s.hidden_surface_ids.push(tid) }
-                    s.vp_dirty = true
-                    return
-                }
-            }
+            if vec_contains_str(s.hidden_ids, tid) { vec_remove_str(mut s.hidden_ids, tid) } else { s.hidden_ids.push(tid) }
+            s.vp_dirty = true
         }
-        .ToggleSelectedCollision => {
+        .ToggleSelectedLock => {
             let tid = s.selected_id.clone()
             if tid.is_empty() { return }
             for i in 0u64..s.session.doc.brushes.len() {
                 if s.session.doc.brushes[i].id == tid {
                     let before = s.session.doc.clone()
+                    s.session.doc.brushes[i].locked = !s.session.doc.brushes[i].locked
+                    push_undo_doc(mut s, "toggle_lock", before); s.vp_dirty = true; return
+                }
+            }
+            if vec_contains_str(s.locked_ids, tid) { vec_remove_str(mut s.locked_ids, tid) } else { s.locked_ids.push(tid) }
+            s.vp_dirty = true
+        }
+        .ToggleSelectedCollision => {
+            let tid = s.selected_id.clone()
+            if tid.is_empty() || is_object_locked(s, tid) { return }
+            for i in 0u64..s.session.doc.brushes.len() {
+                if s.session.doc.brushes[i].id == tid {
+                    let before = s.session.doc.clone()
                     s.session.doc.brushes[i].solid_collision = !s.session.doc.brushes[i].solid_collision
-                    push_undo_doc(mut s, "toggle_brush_col", before)
-                    s.refresh_audit(); return
+                    push_undo_doc(mut s, "toggle_col", before); s.refresh_audit(); return
                 }
             }
             for i in 0u64..s.session.doc.raw_surfaces.len() {
                 if s.session.doc.raw_surfaces[i].id == tid {
                     let before = s.session.doc.clone()
                     s.session.doc.raw_surfaces[i].collision = !s.session.doc.raw_surfaces[i].collision
-                    push_undo_doc(mut s, "toggle_surface_col", before)
-                    s.refresh_audit(); return
+                    push_undo_doc(mut s, "toggle_col", before); s.refresh_audit(); return
                 }
             }
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid {
-                    if s.session.doc.entities[i].kind is .PropMesh(pm) {
-                        let before = s.session.doc.clone()
-                        let next_pm = pm.clone()
-                        next_pm.has_collision = !next_pm.has_collision
-                        s.session.doc.entities[i].kind = .PropMesh(next_pm)
-                        push_undo_doc(mut s, "toggle_prop_col", before)
-                        s.vp_dirty = true; return
-                    }
+                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .PropMesh(pm) {
+                    let before = s.session.doc.clone()
+                    let n = pm.clone()
+                    n.has_collision = !n.has_collision
+                    s.session.doc.entities[i].kind = .PropMesh(n)
+                    push_undo_doc(mut s, "toggle_col", before); s.vp_dirty = true; return
                 }
             }
         }
         .ToggleSelectedAlpha => {
             let tid = s.selected_id.clone()
-            if tid.is_empty() { return }
+            if tid.is_empty() || is_object_locked(s, tid) { return }
             for i in 0u64..s.session.doc.raw_surfaces.len() {
                 if s.session.doc.raw_surfaces[i].id == tid {
                     let before = s.session.doc.clone()
                     s.session.doc.raw_surfaces[i].alpha = !s.session.doc.raw_surfaces[i].alpha
-                    push_undo_doc(mut s, "toggle_surface_alpha", before)
-                    s.vp_dirty = true; return
+                    push_undo_doc(mut s, "toggle_alpha", before); s.vp_dirty = true; return
                 }
             }
             for i in 0u64..s.session.doc.brushes.len() {
                 if s.session.doc.brushes[i].id == tid && !s.session.doc.brushes[i].faces.is_empty() {
                     let before = s.session.doc.clone()
                     let next_a = !s.session.doc.brushes[i].faces[0].material.alpha
-                    for fi in 0u64..s.session.doc.brushes[i].faces.len() {
-                        s.session.doc.brushes[i].faces[fi].material.alpha = next_a
-                    }
-                    push_undo_doc(mut s, "toggle_brush_alpha", before)
-                    s.vp_dirty = true; return
+                    for fi in 0u64..s.session.doc.brushes[i].faces.len() { s.session.doc.brushes[i].faces[fi].material.alpha = next_a }
+                    push_undo_doc(mut s, "toggle_alpha", before); s.vp_dirty = true; return
                 }
             }
         }
-        .ApplyTextureToSelected => {
-            let tid = s.selected_id.clone()
-            let t = s.tex_edit_input.clone()
-            apply_texture_to_id(mut s, tid, t)
-        }
+        .ApplyTextureToSelected => { let tid = s.selected_id.clone(); let t = s.tex_edit_input.clone(); apply_texture_to_id(mut s, tid, t) }
         .AdjustLightIntensity(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid {
+                if s.session.doc.entities[i].id == s.selected_id && !is_object_locked(s, s.selected_id) {
                     match s.session.doc.entities[i].kind {
-                        .Light(l) => {
-                            let before = s.session.doc.clone()
-                            let n = l.clone()
-                            n.intensity = std.f64.clamp(n.intensity + delta, 0.05, 5.0)
-                            s.session.doc.entities[i].kind = .Light(n)
-                            push_undo_doc(mut s, "light_intensity", before); s.refresh_audit()
-                        }
-                        .Spotlight(sp) => {
-                            let before = s.session.doc.clone()
-                            let n = sp.clone()
-                            n.intensity = std.f64.clamp(n.intensity + delta, 0.05, 5.0)
-                            s.session.doc.entities[i].kind = .Spotlight(n)
-                            push_undo_doc(mut s, "spot_intensity", before); s.refresh_audit()
-                        }
+                        .Light(l) => { let before = s.session.doc.clone(); let n = l.clone(); n.intensity = std.f64.clamp(n.intensity + delta, 0.05, 5.0); s.session.doc.entities[i].kind = .Light(n); push_undo_doc(mut s, "light_int", before); s.refresh_audit() }
+                        .Spotlight(sp) => { let before = s.session.doc.clone(); let n = sp.clone(); n.intensity = std.f64.clamp(n.intensity + delta, 0.05, 5.0); s.session.doc.entities[i].kind = .Spotlight(n); push_undo_doc(mut s, "spot_int", before); s.refresh_audit() }
                         _ => {}
                     }
                     return
@@ -2127,24 +2569,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
             }
         }
         .AdjustLightRange(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid {
+                if s.session.doc.entities[i].id == s.selected_id && !is_object_locked(s, s.selected_id) {
                     match s.session.doc.entities[i].kind {
-                        .Light(l) => {
-                            let before = s.session.doc.clone()
-                            let n = l.clone()
-                            n.range = std.f64.clamp(n.range + delta, 64.0, 2400.0)
-                            s.session.doc.entities[i].kind = .Light(n)
-                            push_undo_doc(mut s, "light_range", before); s.refresh_audit()
-                        }
-                        .Spotlight(sp) => {
-                            let before = s.session.doc.clone()
-                            let n = sp.clone()
-                            n.range = std.f64.clamp(n.range + delta, 64.0, 2400.0)
-                            s.session.doc.entities[i].kind = .Spotlight(n)
-                            push_undo_doc(mut s, "spot_range", before); s.refresh_audit()
-                        }
+                        .Light(l) => { let before = s.session.doc.clone(); let n = l.clone(); n.range = std.f64.clamp(n.range + delta, 64.0, 2400.0); s.session.doc.entities[i].kind = .Light(n); push_undo_doc(mut s, "light_rng", before); s.refresh_audit() }
+                        .Spotlight(sp) => { let before = s.session.doc.clone(); let n = sp.clone(); n.range = std.f64.clamp(n.range + delta, 64.0, 2400.0); s.session.doc.entities[i].kind = .Spotlight(n); push_undo_doc(mut s, "spot_rng", before); s.refresh_audit() }
                         _ => {}
                     }
                     return
@@ -2152,60 +2581,35 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
             }
         }
         .AdjustTubeLength(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .Light(l) {
-                    let before = s.session.doc.clone()
-                    let n = l.clone()
-                    n.tube_length = std.f64.clamp(n.tube_length + delta, 0.0, 4.0)
-                    s.session.doc.entities[i].kind = .Light(n)
-                    push_undo_doc(mut s, "tube_length", before); s.vp_dirty = true; return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .Light(l) {
+                    let before = s.session.doc.clone(); let n = l.clone(); n.tube_length = std.f64.clamp(n.tube_length + delta, 0.0, 4.0)
+                    s.session.doc.entities[i].kind = .Light(n); push_undo_doc(mut s, "tube_len", before); s.vp_dirty = true; return
                 }
             }
         }
         .AdjustSpotCone(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .Spotlight(sp) {
-                    let before = s.session.doc.clone()
-                    let n = sp.clone()
-                    n.outer_cone_angle = std.f64.clamp(n.outer_cone_angle + delta, 15.0, 175.0)
-                    s.session.doc.entities[i].kind = .Spotlight(n)
-                    push_undo_doc(mut s, "spot_cone", before); s.refresh_audit(); return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .Spotlight(sp) {
+                    let before = s.session.doc.clone(); let n = sp.clone(); n.outer_cone_angle = std.f64.clamp(n.outer_cone_angle + delta, 15.0, 175.0)
+                    s.session.doc.entities[i].kind = .Spotlight(n); push_undo_doc(mut s, "spot_cone", before); s.refresh_audit(); return
                 }
             }
         }
         .AdjustSpotPitch(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .Spotlight(sp) {
-                    let before = s.session.doc.clone()
-                    let n = sp.clone()
-                    n.pitch = std.f64.clamp(n.pitch + delta, -90.0, 90.0)
-                    s.session.doc.entities[i].kind = .Spotlight(n)
-                    push_undo_doc(mut s, "spot_pitch", before); s.refresh_audit(); return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .Spotlight(sp) {
+                    let before = s.session.doc.clone(); let n = sp.clone(); n.pitch = std.f64.clamp(n.pitch + delta, -90.0, 90.0)
+                    s.session.doc.entities[i].kind = .Spotlight(n); push_undo_doc(mut s, "spot_pitch", before); s.refresh_audit(); return
                 }
             }
         }
         .ToggleLightShadows => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid {
+                if s.session.doc.entities[i].id == s.selected_id {
                     match s.session.doc.entities[i].kind {
-                        .Light(l) => {
-                            let before = s.session.doc.clone()
-                            let n = l.clone()
-                            n.casts_shadows = !n.casts_shadows
-                            s.session.doc.entities[i].kind = .Light(n)
-                            push_undo_doc(mut s, "light_shadows", before); s.vp_dirty = true
-                        }
-                        .Spotlight(sp) => {
-                            let before = s.session.doc.clone()
-                            let n = sp.clone()
-                            n.casts_shadows = !n.casts_shadows
-                            s.session.doc.entities[i].kind = .Spotlight(n)
-                            push_undo_doc(mut s, "spot_shadows", before); s.vp_dirty = true
-                        }
+                        .Light(l) => { let before = s.session.doc.clone(); let n = l.clone(); n.casts_shadows = !n.casts_shadows; s.session.doc.entities[i].kind = .Light(n); push_undo_doc(mut s, "light_shd", before); s.vp_dirty = true }
+                        .Spotlight(sp) => { let before = s.session.doc.clone(); let n = sp.clone(); n.casts_shadows = !n.casts_shadows; s.session.doc.entities[i].kind = .Spotlight(n); push_undo_doc(mut s, "spot_shd", before); s.vp_dirty = true }
                         _ => {}
                     }
                     return
@@ -2216,116 +2620,81 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
             let stem = normalize_prop_stem(s.prop_model_input)
             if stem.is_empty() || s.selected_id.is_empty() { return }
             let _ = ensure_prop_loaded(mut s, stem)
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .PropMesh(pm) {
-                    let before = s.session.doc.clone()
-                    let n = pm.clone()
-                    n.model_name = stem.clone()
-                    s.session.doc.entities[i].kind = .PropMesh(n)
-                    push_undo_doc(mut s, "prop_model", before); s.vp_dirty = true; return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .PropMesh(pm) {
+                    let before = s.session.doc.clone(); let n = pm.clone(); n.model_name = stem.clone()
+                    s.session.doc.entities[i].kind = .PropMesh(n); push_undo_doc(mut s, "prop_model", before); s.vp_dirty = true; return
                 }
             }
         }
         .RotatePropYaw(dyaw) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .PropMesh(pm) {
-                    let before = s.session.doc.clone()
-                    let n = pm.clone()
+                if s.session.doc.entities[i].id == s.selected_id && !is_object_locked(s, s.selected_id) && s.session.doc.entities[i].kind is .PropMesh(pm) {
+                    let before = s.session.doc.clone(); let n = pm.clone()
                     n.rotation = cbrx.math.Vec3.new(n.rotation.x, n.rotation.y + dyaw, n.rotation.z)
-                    s.session.doc.entities[i].kind = .PropMesh(n)
-                    push_undo_doc(mut s, "prop_rotate", before); s.vp_dirty = true; return
+                    s.session.doc.entities[i].kind = .PropMesh(n); push_undo_doc(mut s, "prop_rot", before); sync_inspector_inputs_from_selection(mut s); s.vp_dirty = true; return
                 }
             }
         }
         .ScalePropUniform(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .PropMesh(pm) {
-                    let before = s.session.doc.clone()
-                    let n = pm.clone()
-                    let sc = std.f64.clamp(n.scale.x + delta, 0.1, 8.0)
-                    n.scale = cbrx.math.Vec3.new(sc, sc, sc)
-                    s.session.doc.entities[i].kind = .PropMesh(n)
-                    push_undo_doc(mut s, "prop_scale", before); s.vp_dirty = true; return
+                if s.session.doc.entities[i].id == s.selected_id && !is_object_locked(s, s.selected_id) && s.session.doc.entities[i].kind is .PropMesh(pm) {
+                    let before = s.session.doc.clone(); let n = pm.clone(); let sc = std.f64.clamp(n.scale.x + delta, 0.05, 100.0)
+                    n.scale = cbrx.math.Vec3.new(sc, sc, sc); s.session.doc.entities[i].kind = .PropMesh(n)
+                    push_undo_doc(mut s, "prop_scale", before); sync_inspector_inputs_from_selection(mut s); s.vp_dirty = true; return
                 }
             }
         }
         .AdjustSoundId(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .SoundEmitter(se) {
-                    let before = s.session.doc.clone()
-                    let n = se
-                    n.sound_id = std.num.clamp(n.sound_id + delta, 0i32, 11i32)
-                    s.session.doc.entities[i].kind = .SoundEmitter(n)
-                    push_undo_doc(mut s, "sound_id", before); s.refresh_audit(); return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .SoundEmitter(se) {
+                    let before = s.session.doc.clone(); let n = se; n.sound_id = std.num.clamp(n.sound_id + delta, 0i32, 11i32)
+                    s.session.doc.entities[i].kind = .SoundEmitter(n); push_undo_doc(mut s, "snd_id", before); s.refresh_audit(); return
                 }
             }
         }
         .AdjustSoundRange(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .SoundEmitter(se) {
-                    let before = s.session.doc.clone()
-                    let n = se
-                    n.range = std.f64.clamp(n.range + delta, 64.0, 2048.0)
-                    s.session.doc.entities[i].kind = .SoundEmitter(n)
-                    push_undo_doc(mut s, "sound_range", before); return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .SoundEmitter(se) {
+                    let before = s.session.doc.clone(); let n = se; n.range = std.f64.clamp(n.range + delta, 64.0, 2048.0)
+                    s.session.doc.entities[i].kind = .SoundEmitter(n); push_undo_doc(mut s, "snd_rng", before); return
                 }
             }
         }
         .AdjustDoorType(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .Door(dd) {
-                    let before = s.session.doc.clone()
-                    let n = dd
-                    n.door_type = std.num.clamp(n.door_type + delta, 0i32, 8i32)
-                    s.session.doc.entities[i].kind = .Door(n)
-                    push_undo_doc(mut s, "door_type", before); return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .Door(dd) {
+                    let before = s.session.doc.clone(); let n = dd; n.door_type = std.num.clamp(n.door_type + delta, 0i32, 8i32)
+                    s.session.doc.entities[i].kind = .Door(n); push_undo_doc(mut s, "door_t", before); return
                 }
             }
         }
         .AdjustDoorKeycard(delta) => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .Door(dd) {
-                    let before = s.session.doc.clone()
-                    let n = dd
-                    n.keycard = std.num.clamp(n.keycard + delta, 0i32, 8i32)
-                    s.session.doc.entities[i].kind = .Door(n)
-                    push_undo_doc(mut s, "door_keycard", before); return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .Door(dd) {
+                    let before = s.session.doc.clone(); let n = dd; n.keycard = std.num.clamp(n.keycard + delta, 0i32, 8i32)
+                    s.session.doc.entities[i].kind = .Door(n); push_undo_doc(mut s, "door_k", before); return
                 }
             }
         }
         .ToggleDoorStartOpen => {
-            let tid = s.selected_id.clone()
             for i in 0u64..s.session.doc.entities.len() {
-                if s.session.doc.entities[i].id == tid && s.session.doc.entities[i].kind is .Door(dd) {
-                    let before = s.session.doc.clone()
-                    let n = dd
-                    n.start_open = !n.start_open
-                    s.session.doc.entities[i].kind = .Door(n)
-                    push_undo_doc(mut s, "door_open", before); return
+                if s.session.doc.entities[i].id == s.selected_id && s.session.doc.entities[i].kind is .Door(dd) {
+                    let before = s.session.doc.clone(); let n = dd; n.start_open = !n.start_open
+                    s.session.doc.entities[i].kind = .Door(n); push_undo_doc(mut s, "door_o", before); return
                 }
             }
         }
 
         .ToggleRmeshTarget => {
-            s.session.doc.target = match s.session.doc.target {
-                .RoomMesh21 => .RoomMesh2
-                .RoomMesh2 => .LegacyRoomMesh
-                .LegacyRoomMesh => .RoomMesh21
-            }
-            s.refresh_audit()
+            s.session.doc.target = match s.session.doc.target { .RoomMesh21 => .RoomMesh2, .RoomMesh2 => .LegacyRoomMesh, .LegacyRoomMesh => .RoomMesh21 }
+            s.dirty = true; s.refresh_audit()
         }
         .AdjustCommonness(delta) => {
             let meta = s.session.doc.meta.clone()
             meta.commonness = std.num.clamp(meta.commonness + delta, 1i32, 100i32)
             if (try s.session.execute("set_commonness", .SetRoomMeta { meta, ceiling_height: s.session.doc.ceiling_height })) is .Ok(_) {
-                s.refresh_audit()
+                s.dirty = true; s.refresh_audit()
             }
         }
 
@@ -2333,25 +2702,26 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
         .ToggleOverlayGrid => { s.overlays.show_grid = !s.overlays.show_grid; s.vp_dirty = true }
         .ToggleOverlayDoorways => { s.overlays.show_doorways = !s.overlays.show_doorways; s.vp_dirty = true }
         .ToggleOverlayGizmos => { s.overlays.show_gizmos = !s.overlays.show_gizmos; s.vp_dirty = true }
-        .ResetCamera => { frame_document_camera(mut s); s.vp_dirty = true }
+        .SetCamView(v) => { set_camera_view(mut s, v) }
+        .ReturnPrevCamera => {
+            let p = s.camera.pos; let t = s.camera.target
+            s.camera.set_pose(s.prev_cam_pos, s.prev_cam_target)
+            s.prev_cam_pos = p; s.prev_cam_target = t
+            s.vp_dirty = true
+        }
+        .ResetCamera => { save_prev_camera(mut s); frame_document_camera(mut s); s.vp_dirty = true }
         .FocusCamera => { focus_selected_or_room(mut s) }
         .ViewportInput(ev) => { handle_viewport_input(mut s, move ev) }
         .LibraryGridDrag(ev) => { handle_library_grid_drag(mut s, move ev) }
-        .HandleEscape => {
-            if s.show_splash { s.show_splash = false; s.vp_dirty = true }
-            else if s.drag_active || s.drag_armed { s.drag_active = false; s.drag_armed = false }
-            else if s.library_open { s.library_open = false; update_viewport_dimensions(mut s, s.win_w, s.win_h) }
-        }
+        .HandleEscape => { handle_escape_action(mut s) }
 
         .InspectAuditIssue(idx) => {
             if idx < s.audit.issues.len() {
                 let iss = s.audit.issues[idx]
+                save_prev_camera(mut s)
                 s.camera.set_pose(iss.inspect_camera.pos, iss.inspect_camera.target)
+                if !iss.object_ids.is_empty() { set_single_selection(mut s, iss.object_ids[0].clone()) }
                 s.vp_dirty = true
-                if !iss.object_ids.is_empty() {
-                    s.selected_id = iss.object_ids[0].clone()
-                    sync_inspector_inputs_from_selection(mut s)
-                }
             }
         }
         .AutoFixAuditIssue(code) => { auto_fix_audit_issue(mut s, code) }
@@ -2361,19 +2731,12 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
             if idx == 0 {
                 let (_, p) = build_create_command(s, .Pipe)
                 let (_, t) = build_create_command(s, .Trim)
-                if (try s.session.execute_batch("agent_detail", [p, t])) is .Ok(_) {
-                    s.seq += 2; s.refresh_audit(); push_log(mut s, tr(s.lang, "OK: трубы и плинтус", "OK: pipe & trim"))
-                }
+                if (try s.session.execute_batch("agent_detail", [p, t])) is .Ok(_) { s.seq += 2; s.dirty = true; s.refresh_audit(); push_log(mut s, tr(s.lang, "OK: трубы и плинтус", "OK: pipe & trim")) }
             } else if idx == 1 {
                 let preset = zone_lighting_preset(s.session.doc.meta.zone)
                 let cmds: Vec<cbrx.commands.Command> = [.ApplyLightingPreset { preset: preset.clone() }]
-                if !has_reflection_probe(s.session.doc) {
-                    let (_, probe_cmd) = build_create_command(s, .Probe)
-                    cmds.push(probe_cmd)
-                }
-                if (try s.session.execute_batch("agent_light", cmds)) is .Ok(_) {
-                    s.seq += 1; s.refresh_audit(); push_log(mut s, tr(s.lang, "OK: свет (${preset})", "OK: lighting (${preset})"))
-                }
+                if !has_reflection_probe(s.session.doc) { let (_, pc) = build_create_command(s, .Probe); cmds.push(pc) }
+                if (try s.session.execute_batch("agent_light", cmds)) is .Ok(_) { s.seq += 1; s.dirty = true; s.refresh_audit(); push_log(mut s, "OK: ${preset}") }
             } else {
                 s.refresh_audit()
                 push_log(mut s, "Audit: err=${s.audit.error_count} warn=${s.audit.warning_count} hint=${s.audit.aesthetic_count}")
@@ -2382,15 +2745,21 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
         .SubmitAcpPrompt => {
             let txt = s.acp_prompt_input.trim()
             if txt.is_empty() { return }
-            push_log(mut s, "> ${txt}")
-            s.acp_prompt_input = ""
+            push_log(mut s, "> ${txt}"); s.acp_prompt_input = ""
             let lower = std.text.ascii_lower_str(txt)
             if lower.contains("pipe") || lower.contains("труб") || lower.contains("detail") { apply_msg(mut s, .RunAcpQuick(0)) }
             else if lower.contains("light") || lower.contains("свет") { apply_msg(mut s, .RunAcpQuick(1)) }
             else { apply_msg(mut s, .RunAcpQuick(2)) }
         }
 
-        .ExportArtifact(kind) => { do_export_artifact(mut s, kind) }
+        .ExportArtifact(kind) => { do_export_artifact(mut s, kind, false); try_autosave(mut s) }
+        .ConfirmOverwriteExport => {
+            if s.pending_overwrite_kind is .Some(k) {
+                do_export_artifact(mut s, k, true)
+            }
+        }
+        .CancelOverwriteExport => { s.pending_overwrite_kind = .None; s.pending_overwrite_path = "" }
+        .ClearAssetErrors => { s.asset_errors.clear() }
         .NoOp => {}
     }
 }
