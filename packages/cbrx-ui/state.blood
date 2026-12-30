@@ -613,7 +613,7 @@ pub fn viewport_image_display_size(s: AppState) -> (f32, f32) {
     }
 }
 
-/// Maps a window-space pointer coordinate into normalized local image coordinates `(lx, ly, vw, vh, inside)`.
+/// Maps a window-space pointer coordinate (from `on_drag`) into local image coordinates `(lx, ly, vw, vh, inside)`.
 priv fn map_ptr_to_vp_image(s: AppState, ev_x: f32, ev_y: f32, container: ui.Rect) -> (f64, f64, f64, f64, bool) {
     let (iw, ih) = viewport_image_display_size(s)
     let ix = container.x + (container.w - iw) * 0.5
@@ -623,6 +623,20 @@ priv fn map_ptr_to_vp_image(s: AppState, ev_x: f32, ev_y: f32, container: ui.Rec
     let ly = (ev_y - iy).to_f64()
     let vw = std.f64.max(iw.to_f64(), 1.0)
     let vh = std.f64.max(ih.to_f64(), 1.0)
+    (lx, ly, vw, vh, inside)
+}
+
+/// Maps an element-local pointer coordinate (from `ui.View.on_input`, where `ev.x/y` are already relative
+/// to `ev.rect`) into local image coordinates `(lx, ly, vw, vh, inside)`.
+priv fn map_local_to_vp_image(s: AppState, ev_x: f32, ev_y: f32, container: ui.Rect) -> (f64, f64, f64, f64, bool) {
+    let (iw, ih) = viewport_image_display_size(s)
+    let ox = (container.w - iw) * 0.5
+    let oy = (container.h - ih) * 0.5
+    let lx = (ev_x - ox).to_f64()
+    let ly = (ev_y - oy).to_f64()
+    let vw = std.f64.max(iw.to_f64(), 1.0)
+    let vh = std.f64.max(ih.to_f64(), 1.0)
+    let inside = lx >= 0.0 && lx <= vw && ly >= 0.0 && ly <= vh
     (lx, ly, vw, vh, inside)
 }
 
@@ -1894,7 +1908,7 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
             s.vp_dirty = true
         }
     }
-    let (lx, ly, vw, vh, inside_img) = map_ptr_to_vp_image(s, ev.x, ev.y, ev.rect)
+    let (lx, ly, vw, vh, inside_img) = map_local_to_vp_image(s, ev.x, ev.y, ev.rect)
 
     match ev.kind {
         .Down { button, clicks: _ } => {

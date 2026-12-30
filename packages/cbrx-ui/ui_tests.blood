@@ -62,10 +62,10 @@ test "P0 create box focus and click at center selects box not wall behind" {
             assert hits[i].distance >= hits[i - 1u64].distance
         }
 
-        // Simulate clicking twice at the same spot to cycle behind the box when overlap exists.
+        // Simulate clicking twice at the same element-local spot (`ui.View.on_input` sends rect-local x/y).
         apply_msg(mut s, .SetTransformTool(.Select))
-        let cx = s.vp_rect.x + s.vp_rect.w * 0.5
-        let cy = s.vp_rect.y + s.vp_rect.h * 0.5
+        let cx = s.vp_rect.w * 0.5
+        let cy = s.vp_rect.h * 0.5
         apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: cx, y: cy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 10u64 }))
         apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Up { button: .Left }, x: cx, y: cy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 11u64 }))
         assert s.selected_id == box_id
@@ -109,8 +109,8 @@ test "gizmo hit testing drag move esc cancel and single-step undo" {
         assert picked_ax == .X
 
         let undo_before = s.session.undo_stack.len()
-        let gx = s.vp_rect.x + sx.to_f32()
-        let gy = s.vp_rect.y + sy.to_f32()
+        let gx = sx.to_f32()
+        let gy = sy.to_f32()
         apply_msg(mut s, .ViewportInput(ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: gx, y: gy, rect: s.vp_rect, mods: ui.Mods {}, time_ns: 1u64 }))
         assert s.drag_mode == .Gizmo
         assert s.active_axis == .X
@@ -400,7 +400,7 @@ test "viewport resize toggle library aspect ratio and hover clear" {
         s.hover_label = "Brush · test"
         apply_msg(mut s, .ViewportInput(ui.InputEvent {
             kind: .Down { button: .Left, clicks: 1u32 },
-            x: s.vp_rect.x + 200.0, y: s.vp_rect.y + 200.0,
+            x: 200.0, y: 200.0,
             rect: s.vp_rect, mods: ui.Mods { opt: true }, time_ns: 20u64,
         }))
         assert s.drag_mode == .Orbit
