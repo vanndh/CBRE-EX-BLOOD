@@ -1,6 +1,6 @@
 namespace cbrx.ui
 
-// Strict flat graphite Blender / Unity palette (no AI slop, no red CTAs, 2px radius, 1px borders).
+// Strict flat graphite Blender / Unity palette (2px radius, 1px borders, single #3B7DD8 accent).
 priv fn c_root() -> ui.Color { ui.Color.srgb(20u8, 20u8, 20u8, 1.0) }        // #141414
 priv fn c_panel() -> ui.Color { ui.Color.srgb(30u8, 30u8, 30u8, 1.0) }       // #1E1E1E
 priv fn c_header() -> ui.Color { ui.Color.srgb(37u8, 37u8, 37u8, 1.0) }      // #252525
@@ -8,15 +8,17 @@ priv fn c_ctrl() -> ui.Color { ui.Color.srgb(45u8, 45u8, 45u8, 1.0) }        // 
 priv fn c_hover() -> ui.Color { ui.Color.srgb(56u8, 56u8, 56u8, 1.0) }       // #383838
 priv fn c_border() -> ui.Color { ui.Color.srgb(50u8, 50u8, 50u8, 1.0) }      // #323232
 priv fn c_gutter() -> ui.Color { ui.Color.srgb(16u8, 16u8, 16u8, 1.0) }      // #101010
+priv fn c_card() -> ui.Color { ui.Color.srgb(34u8, 36u8, 40u8, 1.0) }
 priv fn c_text() -> ui.Color { ui.Color.srgb(220u8, 220u8, 220u8, 1.0) }     // #DCDCDC
 priv fn c_muted() -> ui.Color { ui.Color.srgb(154u8, 154u8, 154u8, 1.0) }    // #9A9A9A
+priv fn c_dim() -> ui.Color { ui.Color.srgb(120u8, 124u8, 132u8, 1.0) }
 priv fn c_accent() -> ui.Color { ui.Color.srgb(59u8, 125u8, 216u8, 1.0) }    // #3B7DD8
-priv fn c_accent_bg() -> ui.Color { ui.Color.srgb(44u8, 76u8, 118u8, 1.0) }
+priv fn c_accent_bg() -> ui.Color { ui.Color.srgb(40u8, 70u8, 110u8, 1.0) }
 priv fn c_ok() -> ui.Color { ui.Color.srgb(96u8, 182u8, 122u8, 1.0) }
 priv fn c_warn() -> ui.Color { ui.Color.srgb(208u8, 164u8, 78u8, 1.0) }
 priv fn c_err() -> ui.Color { ui.Color.srgb(212u8, 92u8, 92u8, 1.0) }
 
-priv fn truncate_ascii(raw: str, max_chars: u64) -> str {
+priv fn truncate_utf8(raw: str, max_chars: u64) -> str {
     let n = raw.len()
     if n <= max_chars || max_chars < 3u64 {
         return raw.clone()
@@ -27,15 +29,11 @@ priv fn truncate_ascii(raw: str, max_chars: u64) -> str {
     while cut < n && chars < limit {
         let b = raw.byte(cut)
         let step: u64 = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
-        if cut + step > n {
-            break
-        }
+        if cut + step > n { break }
         cut += step
         chars += 1u64
     }
-    if cut >= n {
-        return raw.clone()
-    }
+    if cut >= n { return raw.clone() }
     "${raw[0..cut]}.."
 }
 
@@ -58,24 +56,9 @@ priv fn fmt_f64_2(val: f64) -> str {
     if neg { "-${whole}.${pad}" } else { "${whole}.${pad}" }
 }
 
-priv fn fmt_i64_pos(val: f64) -> i64 {
-    std.f64.round(val).to_i64()
-}
+priv fn fmt_i64(val: f64) -> i64 { std.f64.round(val).to_i64() }
 
-priv fn contains_ci(hay: str, needle: str) -> bool {
-    if needle.is_empty() {
-        return true
-    }
-    std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(needle))
-}
-
-priv fn flat_btn(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    active: bool,
-    move msg: Msg,
-) {
+priv fn flat_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
     let bg = if active { c_accent_bg() } else { c_ctrl() }
     let hov = if active { c_accent() } else { c_hover() }
     let bd = if active { c_accent() } else { c_border() }
@@ -89,18 +72,12 @@ priv fn flat_btn(
         color: .Some(fg),
         font: ui.Font.sized(11.0, ui.FACE_REGULAR),
         radius: 2.0,
-        pad: ui.Insets.xy(6.0, 2.0),
+        pad: ui.Insets.xy(7.0, 2.0),
     })
     v.button_styled(key, label, st, move msg)
 }
 
-priv fn flat_btn_fill(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    active: bool,
-    move msg: Msg,
-) {
+priv fn flat_btn_fill(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
     let bg = if active { c_accent_bg() } else { c_ctrl() }
     let hov = if active { c_accent() } else { c_hover() }
     let bd = if active { c_accent() } else { c_border() }
@@ -114,7 +91,7 @@ priv fn flat_btn_fill(
         color: .Some(fg),
         font: ui.Font.sized(11.0, ui.FACE_REGULAR),
         radius: 2.0,
-        pad: ui.Insets.xy(6.0, 3.0),
+        pad: ui.Insets.xy(7.0, 3.0),
         text_align: .Some(.Left),
     })
     v.row(key, ui.Box { w: .Fill, h: .Hug }, { mut v =>
@@ -140,12 +117,12 @@ priv fn tab_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, move ms
     v.button_styled(key, label, st, move msg)
 }
 
-priv fn v_divider(mut v: ui.View<Msg>, key: str) {
+priv fn v_div(mut v: ui.View<Msg>, key: str) {
     let div_st = v.style(ui.Style { bg: .Some(c_border()) })
     v.row(key, ui.Box { style: div_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 } }, { mut _v => })
 }
 
-priv fn h_divider(mut v: ui.View<Msg>, key: str) {
+priv fn h_div(mut v: ui.View<Msg>, key: str) {
     let div_st = v.style(ui.Style { bg: .Some(c_border()) })
     v.row(key, ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } }, { mut _v => })
 }
@@ -159,14 +136,7 @@ priv fn prop_row(mut v: ui.View<Msg>, key: str, lbl: str, val: str) {
     })
 }
 
-priv fn compact_field(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    value: str,
-    width: ui.Sizing,
-    send: (move str) -> Msg,
-) {
+priv fn compact_field(mut v: ui.View<Msg>, key: str, label: str, value: str, width: ui.Sizing, send: (move str) -> Msg) {
     let fld_st = v.style(ui.Style {
         bg: .Some(c_root()),
         border: .Some(c_border()),
@@ -201,46 +171,40 @@ priv fn msg_viewport_input(move ev: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
-priv fn draw_top_bar(s: AppState, mut v: ui.View<Msg>) {
-    let bar_st = v.style(ui.Style {
-        bg: .Some(c_header()),
-        border: .Some(c_gutter()),
-        border_w: 1.0,
-        pad: ui.Insets.xy(6.0, 2.0),
-    })
-    let title_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_BOLD),
-        color: .Some(c_text()),
-    })
-    let room_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_MONO),
-        color: .Some(c_muted()),
-    })
+priv fn msg_lib_grid_input(move ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down { .. } => .Send(.LibraryGridInput(move ev))
+        .Move => .Send(.LibraryGridInput(move ev))
+        .Up { .. } => .Send(.LibraryGridInput(move ev))
+        .Cancel => .Send(.LibraryGridInput(move ev))
+        _ => .Pass
+    }
+}
 
-    v.row("top_bar", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: 30.0 }, gap: 4.0, align: .Center }, { mut v =>
+priv fn draw_top_bar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style { bg: .Some(c_header()), border: .Some(c_gutter()), border_w: 1.0, pad: ui.Insets.xy(6.0, 3.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_BOLD), color: .Some(c_text()) })
+    let room_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(c_muted()) })
+
+    v.row("top_bar", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: TOP_BAR_H }, gap: 5.0, align: .Center }, { mut v =>
+        flat_btn(mut v, "hub_btn", tr(s.lang, "Проект", "Project"), s.show_splash, .OpenSplash)
         v.text("app", "CBRE-EX", title_st)
-        v.text("rm", "${truncate_ascii(s.session.doc.meta.section_name, 18u64)} [${zone_short(s.session.doc.meta.zone)}]", room_st)
-        v_divider(mut v, "d1")
-        flat_btn(mut v, "n_lcz", "LCZ", false, .CreateNewRoom(.Lcz, s.new_room_shape))
-        flat_btn(mut v, "n_hcz", "HCZ", false, .CreateNewRoom(.Hcz, s.new_room_shape))
-        flat_btn(mut v, "n_ez", "EZ", false, .CreateNewRoom(.Ez, s.new_room_shape))
-        v_divider(mut v, "d2")
-        compact_field(mut v, "open_in", tr(s.lang, "Путь .rmesh / .cbrx.json", "Path .rmesh / .cbrx.json"), s.open_path_input, .Fixed { pt: 210.0 }, msg_open_input)
-        flat_btn(mut v, "open_btn", tr(s.lang, "Открыть", "Open"), false, .OpenRoomFromInput)
+        v.text("rm", "${truncate_utf8(s.session.doc.meta.section_name, 20u64)} [${zone_short(s.session.doc.meta.zone)}]", room_st)
+        v_div(mut v, "d1")
         flat_btn(mut v, "save_btn", tr(s.lang, "Сохр.", "Save"), false, .ExportArtifact(.CbrxJson))
-        flat_btn(mut v, "exp_btn", tr(s.lang, "Экспорт", "Export"), false, .ExportArtifact(.Rmesh))
-        v_divider(mut v, "d3")
-        flat_btn(mut v, "undo_btn", tr(s.lang, "Undo", "Undo"), !s.session.undo_stack.is_empty(), .Undo)
-        flat_btn(mut v, "redo_btn", tr(s.lang, "Redo", "Redo"), !s.session.redo_stack.is_empty(), .Redo)
+        flat_btn(mut v, "exp_btn", tr(s.lang, "Экспорт .rmesh", "Export .rmesh"), false, .ExportArtifact(.Rmesh))
+        v_div(mut v, "d2")
+        flat_btn(mut v, "undo_btn", "Undo", !s.session.undo_stack.is_empty(), .Undo)
+        flat_btn(mut v, "redo_btn", "Redo", !s.session.redo_stack.is_empty(), .Redo)
         v.space()
-        compact_field(mut v, "cb2_in", tr(s.lang, "Папка CB2...", "CB2 folder..."), s.cb2_game_input, .Fixed { pt: 175.0 }, msg_cb2_input)
+        compact_field(mut v, "cb2_in", tr(s.lang, "Папка CB2...", "CB2 folder..."), s.cb2_game_input, .Fixed { pt: 190.0 }, msg_cb2_input)
         flat_btn(mut v, "cb2_det", tr(s.lang, "Авто", "Detect"), false, .DetectCb2)
         let cb2_col = if s.cb2_install.game_dir.is_empty() { c_warn() } else { c_ok() }
         let cb2_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(cb2_col) })
         let cb2_lbl = if s.cb2_install.game_dir.is_empty() {
             tr(s.lang, "нет CB2", "no CB2")
         } else {
-            "${s.props_catalog.len()}p ${s.rooms_catalog.len()}r ${s.textures_catalog.len()}t"
+            "${s.props_catalog.len()}p · ${s.rooms_catalog.len()}r · ${s.textures_catalog.len()}t"
         }
         v.text("cb2_st", cb2_lbl, cb2_st)
         flat_btn(mut v, "lang", if s.lang == .Ru { "RU" } else { "EN" }, false, .ToggleLang)
@@ -271,7 +235,7 @@ priv fn draw_outliner(s: AppState, mut v: ui.View<Msg>) {
         text_align: .Some(.Left),
     })
 
-    v.col("outliner", ui.Box { style: panel_st, w: .Fixed { pt: 232.0 }, h: .Fill, gap: 0.0 }, { mut v =>
+    v.col("outliner", ui.Box { style: panel_st, w: .Fixed { pt: OUTLINER_W }, h: .Fill, gap: 0.0 }, { mut v =>
         v.row("o_hdr", ui.Box { style: hdr_st, w: .Fill, justify: .SpaceBetween, align: .Center }, { mut v =>
             v.text("t", tr(s.lang, "Сцена", "Outliner"), htxt_st)
             v.text("c", "B:${s.session.doc.brushes.len()} S:${s.session.doc.raw_surfaces.len()} E:${s.session.doc.entities.len()}", cnt_st)
@@ -279,26 +243,27 @@ priv fn draw_outliner(s: AppState, mut v: ui.View<Msg>) {
         v.row("o_flt", ui.Box { w: .Fill, pad: ui.Insets.all(4.0) }, { mut v =>
             compact_field(mut v, "flt", tr(s.lang, "Фильтр...", "Filter..."), s.outliner_filter, .Fill, msg_outliner_filter)
         })
-        h_divider(mut v, "o_div1")
+        h_div(mut v, "o_div1")
         v.scroll("o_list", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets.xy(2.0, 2.0) }, { mut v =>
             let shown: u64 = 0
-            let cap: u64 = 140
+            let cap: u64 = 160
+            let flt_l = std.text.ascii_lower_str(s.outliner_filter)
             for b in s.session.doc.brushes {
                 if shown >= cap { break }
                 let label_raw = if b.name.is_empty() { b.id.clone() } else { b.name.clone() }
-                if !contains_ci(label_raw, s.outliner_filter) && !contains_ci(b.id, s.outliner_filter) {
+                if !flt_l.is_empty() && !std.text.ascii_lower_str(label_raw).contains(flt_l) && !std.text.ascii_lower_str(b.id).contains(flt_l) {
                     continue
                 }
                 let vis_tag = if b.visible { "" } else { " [H]" }
-                let line = truncate_ascii("[B] ${label_raw}${vis_tag}", 28u64)
+                let line = truncate_utf8("[B] ${label_raw}${vis_tag}", 27u64)
                 let sel = s.selected_id == b.id
                 v.button_styled("ob_${b.id}", line, if sel { row_sel_st } else { row_st }, .SelectObject(b.id.clone()))
                 shown += 1
             }
             for rs in s.session.doc.raw_surfaces {
                 if shown >= cap { break }
-                let label_raw = if rs.name.is_empty() { "${rs.texture}" } else { "${rs.name} (${rs.texture})" }
-                if !contains_ci(label_raw, s.outliner_filter) && !contains_ci(rs.id, s.outliner_filter) {
+                let label_raw = if rs.name.is_empty() { rs.texture.clone() } else { "${rs.name} (${rs.texture})" }
+                if !flt_l.is_empty() && !std.text.ascii_lower_str(label_raw).contains(flt_l) && !std.text.ascii_lower_str(rs.id).contains(flt_l) {
                     continue
                 }
                 let hidden = for hid in s.hidden_surface_ids {
@@ -307,7 +272,7 @@ priv fn draw_outliner(s: AppState, mut v: ui.View<Msg>) {
                     false
                 }
                 let vis_tag = if hidden { " [H]" } else { "" }
-                let line = truncate_ascii("[S] ${label_raw}${vis_tag}", 28u64)
+                let line = truncate_utf8("[S] ${label_raw}${vis_tag}", 27u64)
                 let sel = s.selected_id == rs.id
                 v.button_styled("os_${rs.id}", line, if sel { row_sel_st } else { row_st }, .SelectObject(rs.id.clone()))
                 shown += 1
@@ -327,10 +292,10 @@ priv fn draw_outliner(s: AppState, mut v: ui.View<Msg>) {
                     .Custom(_) => "[E]"
                 }
                 let label_raw = if e.name.is_empty() { e.id.clone() } else { e.name.clone() }
-                if !contains_ci(label_raw, s.outliner_filter) && !contains_ci(e.id, s.outliner_filter) {
+                if !flt_l.is_empty() && !std.text.ascii_lower_str(label_raw).contains(flt_l) && !std.text.ascii_lower_str(e.id).contains(flt_l) {
                     continue
                 }
-                let line = truncate_ascii("${tag} ${label_raw}", 28u64)
+                let line = truncate_utf8("${tag} ${label_raw}", 27u64)
                 let sel = s.selected_id == e.id
                 v.button_styled("oe_${e.id}", line, if sel { row_sel_st } else { row_st }, .SelectObject(e.id.clone()))
                 shown += 1
@@ -339,70 +304,93 @@ priv fn draw_outliner(s: AppState, mut v: ui.View<Msg>) {
                 v.text("o_more", tr(s.lang, "...уточните фильтр", "...narrow filter"), cnt_st)
             }
         })
-        h_divider(mut v, "o_div2")
-        v.row("o_foot", ui.Box { style: hdr_st, w: .Fill, gap: 4.0, align: .Center }, { mut v =>
-            flat_btn(mut v, "o_foc", tr(s.lang, "Фокус (F)", "Focus (F)"), false, .FocusCamera)
-            flat_btn(mut v, "o_del", tr(s.lang, "Удалить", "Delete"), false, .DeleteSelected)
-            flat_btn(mut v, "o_clr", tr(s.lang, "Снять", "Clear"), false, .ClearSelection)
+        h_div(mut v, "o_div2")
+        v.row("o_foot", ui.Box { style: hdr_st, w: .Fill, gap: 3.0, align: .Center }, { mut v =>
+            flat_btn(mut v, "o_foc", tr(s.lang, "Фокус", "Focus"), false, .FocusCamera)
+            flat_btn(mut v, "o_dup", tr(s.lang, "Дубл.", "Dup"), false, .DuplicateSelected)
+            flat_btn(mut v, "o_del", tr(s.lang, "Удал.", "Del"), false, .DeleteSelected)
         })
     })
 }
 
 priv fn draw_viewport(s: AppState, mut v: ui.View<Msg>) {
-    let vp_outer = v.style(ui.Style { bg: .Some(c_root()), border: .Some(c_gutter()), border_w: 1.0 })
-    let hdr_st = v.style(ui.Style { bg: .Some(c_header()), pad: ui.Insets.xy(6.0, 2.0) })
-    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(c_muted()) })
+    let drop_hover = s.drag_active && pt_in_rect(s.drag_x, s.drag_y, s.vp_rect)
+    let vp_bd = if drop_hover { c_accent() } else { c_gutter() }
+    let vp_outer = v.style(ui.Style { bg: .Some(c_root()), border: .Some(vp_bd), border_w: if drop_hover { 2.0 } else { 1.0 } })
+    let hdr_st = v.style(ui.Style { bg: .Some(c_header()), pad: ui.Insets.xy(5.0, 2.0) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MONO), color: .Some(c_muted()) })
     let ftr_st = v.style(ui.Style { bg: .Some(c_header()), pad: ui.Insets.xy(6.0, 2.0) })
 
     v.col("viewport", ui.Box { style: vp_outer, w: .Fill, h: .Fill, gap: 0.0 }, { mut v =>
-        // 26pt Shading + Overlays + Camera Bar
-        v.row("vp_bar", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 26.0 }, gap: 3.0, align: .Center }, { mut v =>
+        // 28pt Shading + Overlays + Snap & Align Toolbar
+        v.row("vp_bar", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: VP_BAR_H }, gap: 3.0, align: .Center }, { mut v =>
             flat_btn(mut v, "p_lit", pass_label(s.lang, .Lit), s.vp_pass == .Lit, .SetViewportPass(.Lit))
             flat_btn(mut v, "p_nrm", pass_label(s.lang, .Normals), s.vp_pass == .Normals, .SetViewportPass(.Normals))
             flat_btn(mut v, "p_lux", pass_label(s.lang, .LuxHeatmap), s.vp_pass == .LuxHeatmap, .SetViewportPass(.LuxHeatmap))
             flat_btn(mut v, "p_wir", pass_label(s.lang, .Wireframe), s.vp_pass == .Wireframe, .SetViewportPass(.Wireframe))
             flat_btn(mut v, "p_col", pass_label(s.lang, .Collision), s.vp_pass == .Collision, .SetViewportPass(.Collision))
-            v_divider(mut v, "vd1")
+            v_div(mut v, "vd1")
             flat_btn(mut v, "ov_g", tr(s.lang, "Сетка", "Grid"), s.overlays.show_grid, .ToggleOverlayGrid)
             flat_btn(mut v, "ov_d", tr(s.lang, "Проёмы", "Doors"), s.overlays.show_doorways, .ToggleOverlayDoorways)
             flat_btn(mut v, "ov_z", tr(s.lang, "Гизмо", "Gizmos"), s.overlays.show_gizmos, .ToggleOverlayGizmos)
             v.space()
+            let snap_lbl = if s.snap_step <= 0.0 {
+                tr(s.lang, "Шаг: выкл", "Snap: off")
+            } else {
+                "${tr(s.lang, "Шаг", "Snap")}: ${s.snap_step.to_i64()}"
+            }
+            flat_btn(mut v, "sn_cyc", snap_lbl, s.snap_step > 0.0, .CycleSnapStep)
+            flat_btn(mut v, "al_fl", tr(s.lang, "На пол", "Floor"), false, .AlignSelectedToFloor)
+            flat_btn(mut v, "al_gr", tr(s.lang, "К сетке", "Snap"), false, .SnapSelectedToGrid)
+            flat_btn(mut v, "al_rt", "90°", false, .RotatePropYaw(90.0))
             flat_btn(mut v, "vp_foc", tr(s.lang, "Фокус", "Focus"), false, .FocusCamera)
             flat_btn(mut v, "vp_rst", tr(s.lang, "Сброс", "Reset"), false, .ResetCamera)
         })
 
-        // Interactive live-textured 3D image viewport
-        let hit_st = v.style(ui.Style { bg: .Some(c_root()) })
+        // Interactive live-textured 3D image viewport (uploaded via win.upload_image / replace_image)
+        let hit_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 22u8, 1.0)) })
         v.col("vp_hit", ui.Box { style: hit_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
-            v.image("vp_img", ui.Size.new(s.vp_w, s.vp_h), s.vp_image_id)
+            if !s.vp_image_id.is_none() {
+                v.image("vp_img", ui.Size.new(s.vp_w, s.vp_h), s.vp_image_id)
+            } else {
+                let wait_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(c_muted()) })
+                v.text("vp_wait", tr(s.lang, "Рендер 3D-сцены...", "Rendering 3D viewport..."), wait_st)
+            }
             v.on_input(msg_viewport_input)
+            v.key(.Escape, ui.Mods {}, .HandleEscape)
             v.key(.Char { ch: 102u32 }, ui.Mods {}, .FocusCamera)
             v.key(.Delete, ui.Mods {}, .DeleteSelected)
             v.key(.Backspace, ui.Mods {}, .DeleteSelected)
             v.key(.Char { ch: 122u32 }, ui.Mods { ctrl: true }, .Undo)
             v.key(.Char { ch: 121u32 }, ui.Mods { ctrl: true }, .Redo)
+            v.key(.Char { ch: 100u32 }, ui.Mods { ctrl: true }, .DuplicateSelected)
         })
 
-        // 18pt Navigation Hint + Camera Coords + Status Strip
-        v.row("vp_ftr", ui.Box { style: ftr_st, w: .Fill, h: .Fixed { pt: 18.0 }, justify: .SpaceBetween, align: .Center }, { mut v =>
+        // 18pt Navigation Hint + Camera Position
+        v.row("vp_ftr", ui.Box { style: ftr_st, w: .Fill, h: .Fixed { pt: VP_FTR_H }, justify: .SpaceBetween, align: .Center }, { mut v =>
             v.text(
                 "nav",
                 tr(
                     s.lang,
-                    "RMB+WASD/QE: полёт | MMB/Alt+LMB: орбита | Shift+MMB: пан | колесо: зум | LMB: выбор | F: фокус",
-                    "RMB+WASD/QE: fly | MMB/Alt+LMB: orbit | Shift+MMB: pan | wheel: zoom | LMB: pick | F: focus",
+                    "RMB+WASD/QE: полёт · MMB/Alt+LMB: орбита · Shift+MMB: пан · колесо: зум · LMB: выбор · F: фокус · Ctrl+D: дубл.",
+                    "RMB+WASD/QE: fly · MMB/Alt+LMB: orbit · Shift+MMB: pan · wheel: zoom · LMB: pick · F: focus · Ctrl+D: dup",
                 ),
                 hint_st,
             )
             let p = s.camera.pos
-            v.text("cam", "(${fmt_i64_pos(p.x)},${fmt_i64_pos(p.y)},${fmt_i64_pos(p.z)})", hint_st)
+            v.text("cam", "(${fmt_i64(p.x)},${fmt_i64(p.y)},${fmt_i64(p.z)})", hint_st)
         })
     })
 }
 
 priv fn draw_nudge_pad(s: AppState, mut v: ui.View<Msg>) {
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted()) })
-    v.text("nl", tr(s.lang, "Сдвиг (единицы CB2):", "Translate (CB2 units):"), lbl_st)
+    v.text("nl", tr(s.lang, "Выравнивание и сдвиг:", "Align & Translate:"), lbl_st)
+    v.row("al_row", ui.Box { gap: 3.0 }, { mut v =>
+        flat_btn(mut v, "af", tr(s.lang, "На пол", "To Floor"), false, .AlignSelectedToFloor)
+        flat_btn(mut v, "sg", tr(s.lang, "К сетке", "Snap Grid"), false, .SnapSelectedToGrid)
+        flat_btn(mut v, "dp", tr(s.lang, "Дубл.", "Dup"), false, .DuplicateSelected)
+    })
     v.row("nx1", ui.Box { gap: 3.0 }, { mut v =>
         flat_btn(mut v, "x_m64", "-64X", false, .NudgeSelected(cbrx.math.Vec3.new(-64.0, 0.0, 0.0)))
         flat_btn(mut v, "x_m16", "-16X", false, .NudgeSelected(cbrx.math.Vec3.new(-16.0, 0.0, 0.0)))
@@ -428,32 +416,29 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
     let muted_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(c_muted()) })
 
     if !s.selected_id.is_empty() {
-        // 1. Check Brush
         for b in s.session.doc.brushes {
             if b.id == s.selected_id {
                 v.text("sh", "Brush · ${b.id}", sec_st)
                 prop_row(mut v, "pn", tr(s.lang, "Имя", "Name"), b.name)
-                prop_row(mut v, "pg", tr(s.lang, "Группа", "Group"), b.group)
                 prop_row(mut v, "pf", tr(s.lang, "Граней", "Faces"), "${b.faces.len()}")
                 let tex0 = if b.faces.is_empty() { "" } else { b.faces[0].material.texture.clone() }
                 let alpha0 = !b.faces.is_empty() && b.faces[0].material.alpha
                 prop_row(mut v, "pt", tr(s.lang, "Текстура", "Texture"), tex0)
-                h_divider(mut v, "bd1")
+                h_div(mut v, "bd1")
                 v.row("b_flags", ui.Box { gap: 4.0 }, { mut v =>
-                    flat_btn(mut v, "bv", tr(s.lang, "Видимость", "Visible"), b.visible, .ToggleSelectedVisibility)
-                    flat_btn(mut v, "bc", tr(s.lang, "Коллизия", "Collision"), b.solid_collision, .ToggleSelectedCollision)
+                    flat_btn(mut v, "bv", tr(s.lang, "Видим.", "Vis"), b.visible, .ToggleSelectedVisibility)
+                    flat_btn(mut v, "bc", tr(s.lang, "Колл.", "Coll"), b.solid_collision, .ToggleSelectedCollision)
                     flat_btn(mut v, "ba", "Alpha", alpha0, .ToggleSelectedAlpha)
                 })
-                compact_field(mut v, "tx_f", tr(s.lang, "Имя текстуры...", "Texture file..."), s.tex_edit_input, .Fill, msg_tex_input)
+                compact_field(mut v, "tx_f", tr(s.lang, "Текстура .png/.jpg", "Texture .png/.jpg"), s.tex_edit_input, .Fill, msg_tex_input)
                 flat_btn_fill(mut v, "tx_ap", tr(s.lang, "Применить текстуру", "Apply Texture"), false, .ApplyTextureToSelected)
-                h_divider(mut v, "bd2")
+                h_div(mut v, "bd2")
                 draw_nudge_pad(s, mut v)
-                h_divider(mut v, "bd3")
+                h_div(mut v, "bd3")
                 flat_btn_fill(mut v, "del", tr(s.lang, "Удалить браш", "Delete Brush"), false, .DeleteSelected)
                 return
             }
         }
-        // 2. Check RawSurface (.rmesh)
         for rs in s.session.doc.raw_surfaces {
             if rs.id == s.selected_id {
                 let hidden = for hid in s.hidden_surface_ids {
@@ -464,30 +449,28 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
                 v.text("sh", "RawSurface · ${rs.id}", sec_st)
                 prop_row(mut v, "pn", tr(s.lang, "Имя", "Name"), if rs.name.is_empty() { "-" } else { rs.name.clone() })
                 prop_row(mut v, "pt", tr(s.lang, "Текстура", "Texture"), rs.texture)
-                prop_row(mut v, "pv", tr(s.lang, "Вершины", "Vertices"), "${rs.vertices.len()}")
-                prop_row(mut v, "pi", tr(s.lang, "Треуг.", "Triangles"), "${rs.indices.len() / 3}")
-                h_divider(mut v, "rd1")
+                prop_row(mut v, "pv", tr(s.lang, "Треуг.", "Tris"), "${rs.indices.len() / 3}")
+                h_div(mut v, "rd1")
                 v.row("r_flags", ui.Box { gap: 4.0 }, { mut v =>
-                    flat_btn(mut v, "rv", tr(s.lang, "Видимость", "Visible"), !hidden, .ToggleSelectedVisibility)
+                    flat_btn(mut v, "rv", tr(s.lang, "Видим.", "Vis"), !hidden, .ToggleSelectedVisibility)
                     flat_btn(mut v, "ra", "Alpha", rs.alpha, .ToggleSelectedAlpha)
-                    flat_btn(mut v, "rc", tr(s.lang, "Коллизия", "Collision"), rs.collision, .ToggleSelectedCollision)
+                    flat_btn(mut v, "rc", tr(s.lang, "Колл.", "Coll"), rs.collision, .ToggleSelectedCollision)
                 })
                 compact_field(mut v, "tx_f", tr(s.lang, "Текстура .png/.jpg", "Texture .png/.jpg"), s.tex_edit_input, .Fill, msg_tex_input)
                 flat_btn_fill(mut v, "tx_ap", tr(s.lang, "Применить текстуру", "Apply Texture"), false, .ApplyTextureToSelected)
-                h_divider(mut v, "rd2")
+                h_div(mut v, "rd2")
                 draw_nudge_pad(s, mut v)
-                h_divider(mut v, "rd3")
+                h_div(mut v, "rd3")
                 flat_btn_fill(mut v, "del", tr(s.lang, "Удалить поверхность", "Delete Surface"), false, .DeleteSelected)
                 return
             }
         }
-        // 3. Check Entity
         for e in s.session.doc.entities {
             if e.id == s.selected_id {
                 v.text("sh", "Entity · ${e.id}", sec_st)
                 prop_row(mut v, "pn", tr(s.lang, "Имя", "Name"), if e.name.is_empty() { "-" } else { e.name.clone() })
                 prop_row(mut v, "pp", "Pos", "${fmt_f64_1(e.pos.x)}, ${fmt_f64_1(e.pos.y)}, ${fmt_f64_1(e.pos.z)}")
-                h_divider(mut v, "ed1")
+                h_div(mut v, "ed1")
                 match e.kind {
                     .Light(l) => {
                         prop_row(mut v, "li", tr(s.lang, "Яркость", "Intensity"), fmt_f64_2(l.intensity))
@@ -502,7 +485,7 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
                             flat_btn(mut v, "rm", "-128", false, .AdjustLightRange(-128.0))
                             flat_btn(mut v, "rp", "+128", false, .AdjustLightRange(128.0))
                         })
-                        prop_row(mut v, "lt", "Tube len", fmt_f64_2(l.tube_length))
+                        prop_row(mut v, "lt", "Tube", fmt_f64_2(l.tube_length))
                         v.row("lt_r", ui.Box { gap: 3.0 }, { mut v =>
                             flat_btn(mut v, "tm", "-0.2", false, .AdjustTubeLength(-0.2))
                             flat_btn(mut v, "tp", "+0.2", false, .AdjustTubeLength(0.2))
@@ -524,15 +507,15 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
                         v.row("sc_r", ui.Box { gap: 3.0 }, { mut v =>
                             flat_btn(mut v, "cm", "-15", false, .AdjustSpotCone(-15.0))
                             flat_btn(mut v, "cp", "+15", false, .AdjustSpotCone(15.0))
-                            flat_btn(mut v, "pm", "Pitch-", false, .AdjustSpotPitch(-15.0))
-                            flat_btn(mut v, "pp", "Pitch+", false, .AdjustSpotPitch(15.0))
+                            flat_btn(mut v, "pm", "P-", false, .AdjustSpotPitch(-15.0))
+                            flat_btn(mut v, "pp", "P+", false, .AdjustSpotPitch(15.0))
                         })
                         flat_btn(mut v, "shd", tr(s.lang, "Тени", "Shadows"), sp.casts_shadows, .ToggleLightShadows)
                     }
                     .PropMesh(pm) => {
-                        prop_row(mut v, "pm_l", ".b3d", pm.model_name)
+                        prop_row(mut v, "pm_l", ".b3d ID", pm.model_name)
                         compact_field(mut v, "pm_in", "model_name", s.prop_model_input, .Fill, msg_prop_model)
-                        flat_btn_fill(mut v, "pm_ap", tr(s.lang, "Сменить модель .b3d", "Apply .b3d Model"), false, .ApplyPropModelToSelected)
+                        flat_btn_fill(mut v, "pm_ap", tr(s.lang, "Сменить модель", "Apply Model"), false, .ApplyPropModelToSelected)
                         prop_row(mut v, "pr_l", "Yaw° / Scale", "${fmt_f64_1(pm.rotation.y)} / ${fmt_f64_2(pm.scale.x)}")
                         v.row("pr_r", ui.Box { gap: 3.0 }, { mut v =>
                             flat_btn(mut v, "ry_m", "-45°", false, .RotatePropYaw(-45.0))
@@ -542,7 +525,7 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
                         v.row("ps_r", ui.Box { gap: 3.0 }, { mut v =>
                             flat_btn(mut v, "sc_m", "Scale-", false, .ScalePropUniform(-0.25))
                             flat_btn(mut v, "sc_p", "Scale+", false, .ScalePropUniform(0.25))
-                            flat_btn(mut v, "p_col", tr(s.lang, "Колл.", "Coll."), pm.has_collision, .ToggleSelectedCollision)
+                            flat_btn(mut v, "p_col", tr(s.lang, "Колл.", "Coll"), pm.has_collision, .ToggleSelectedCollision)
                         })
                         compact_field(mut v, "tx_f", tr(s.lang, "Override текстура...", "Override texture..."), s.tex_edit_input, .Fill, msg_tex_input)
                         flat_btn_fill(mut v, "tx_ap", tr(s.lang, "Применить текстуру", "Apply Texture"), false, .ApplyTextureToSelected)
@@ -552,8 +535,8 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
                         v.row("si_r", ui.Box { gap: 3.0 }, { mut v =>
                             flat_btn(mut v, "sm", "-1", false, .AdjustSoundId(-1i32))
                             flat_btn(mut v, "sp", "+1", false, .AdjustSoundId(1i32))
-                            flat_btn(mut v, "rm", "Rng-", false, .AdjustSoundRange(-128.0))
-                            flat_btn(mut v, "rp", "Rng+", false, .AdjustSoundRange(128.0))
+                            flat_btn(mut v, "rm", "R-", false, .AdjustSoundRange(-128.0))
+                            flat_btn(mut v, "rp", "R+", false, .AdjustSoundRange(128.0))
                         })
                         prop_row(mut v, "srng", "range", fmt_f64_1(se.range))
                     }
@@ -569,19 +552,18 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
                         flat_btn(mut v, "do", tr(s.lang, "Открыта при старте", "Start Open"), dd.start_open, .ToggleDoorStartOpen)
                     }
                     _ => {
-                        v.text("et", tr(s.lang, "Редактирование позиции и удаление", "Position edit & delete"), muted_st)
+                        v.text("et", tr(s.lang, "Позиция и удаление", "Position & delete"), muted_st)
                     }
                 }
-                h_divider(mut v, "ed2")
+                h_div(mut v, "ed2")
                 draw_nudge_pad(s, mut v)
-                h_divider(mut v, "ed3")
+                h_div(mut v, "ed3")
                 flat_btn_fill(mut v, "del", tr(s.lang, "Удалить объект", "Delete Entity"), false, .DeleteSelected)
                 return
             }
         }
     }
 
-    // Room Summary when nothing selected
     let doc = s.session.doc
     v.text("rh", tr(s.lang, "Комната (CB2)", "Room Properties"), sec_st)
     prop_row(mut v, "r_n", tr(s.lang, "Секция", "Section"), doc.meta.section_name)
@@ -589,21 +571,22 @@ priv fn draw_inspector_tab(s: AppState, mut v: ui.View<Msg>) {
     prop_row(mut v, "r_s", tr(s.lang, "Форма", "Shape"), shape_short(s.lang, doc.meta.shape))
     prop_row(mut v, "r_h", tr(s.lang, "Потолок", "Ceiling"), fmt_f64_1(doc.ceiling_height))
     prop_row(mut v, "r_t", tr(s.lang, "Формат", "Target"), rmesh_target_label(doc.target))
-    flat_btn_fill(mut v, "tg_btn", tr(s.lang, "Переключить формат (.rmesh)", "Cycle .rmesh Target"), false, .ToggleRmeshTarget)
+    flat_btn_fill(mut v, "tg_btn", tr(s.lang, "Сменить формат .rmesh", "Cycle .rmesh Target"), false, .ToggleRmeshTarget)
     let share = cbrx.kb.estimate_spawn_share(doc.meta.zone, doc.meta.shape, doc.meta.commonness)
-    let share_pct = std.f64.round(share * 100.0).to_i64()
-    prop_row(mut v, "r_c", "Commonness", "${doc.meta.commonness} (~${share_pct}%)")
+    let pct = std.f64.round(share * 100.0).to_i64()
+    prop_row(mut v, "r_c", "Commonness", "${doc.meta.commonness} (~${pct}%)")
     v.row("c_r", ui.Box { gap: 4.0 }, { mut v =>
         flat_btn(mut v, "cm", "-10", false, .AdjustCommonness(-10i32))
         flat_btn(mut v, "cp", "+10", false, .AdjustCommonness(10i32))
     })
-    h_divider(mut v, "rd_s")
+    h_div(mut v, "rd_s")
     prop_row(mut v, "r_b", "Brushes", "${doc.brushes.len()}")
     prop_row(mut v, "r_rs", "RawSurfaces", "${doc.raw_surfaces.len()}")
     prop_row(mut v, "r_e", "Entities", "${doc.entities.len()}")
     let sz = s.audit.bounds.size()
-    prop_row(mut v, "r_sz", "Bounds", "${fmt_i64_pos(sz.x)}x${fmt_i64_pos(sz.y)}x${fmt_i64_pos(sz.z)}")
-    v.text("r_tip", tr(s.lang, "Клик LMB во вьюпорте или в Сцене для выбора объекта.", "Click LMB in viewport or Outliner to inspect an object."), muted_st)
+    prop_row(mut v, "r_sz", "Bounds", "${fmt_i64(sz.x)}x${fmt_i64(sz.y)}x${fmt_i64(sz.z)}")
+    h_div(mut v, "rd_tip")
+    v.text("tip", tr(s.lang, "Откройте «Библиотека» снизу и перетаскивайте пропы / текстуры прямо во вьюпорт.", "Open Library below and drag props or textures right into the viewport."), muted_st)
 }
 
 priv fn draw_audit_tab(s: AppState, mut v: ui.View<Msg>) {
@@ -613,9 +596,9 @@ priv fn draw_audit_tab(s: AppState, mut v: ui.View<Msg>) {
 
     v.text("ah", tr(s.lang, "Сводка проверки", "Validation Summary"), sec_st)
     prop_row(mut v, "a_r", "CB2 Ready", if s.audit.ready_for_cb2 { "YES" } else { "NO" })
-    prop_row(mut v, "a_e", "Errors / Warn / Hint", "${s.audit.error_count} / ${s.audit.warning_count} / ${s.audit.aesthetic_count}")
+    prop_row(mut v, "a_e", "Err / Warn / Tip", "${s.audit.error_count} / ${s.audit.warning_count} / ${s.audit.aesthetic_count}")
     prop_row(mut v, "a_s", "Geo / Light / Detail", "${s.audit.geometry_score} / ${s.audit.lighting_score} / ${s.audit.detail_score}")
-    h_divider(mut v, "ad1")
+    h_div(mut v, "ad1")
 
     if s.audit.issues.is_empty() {
         let ok_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_ok()) })
@@ -625,16 +608,8 @@ priv fn draw_audit_tab(s: AppState, mut v: ui.View<Msg>) {
     let cap = std.num.min(s.audit.issues.len(), 32u64)
     for i in 0u64..cap {
         let iss = s.audit.issues[i]
-        let sev_col = match iss.severity {
-            .Error => c_err()
-            .Warning => c_warn()
-            .Aesthetic => c_muted()
-        }
-        let sev_tag = match iss.severity {
-            .Error => "ERR"
-            .Warning => "WRN"
-            .Aesthetic => "TIP"
-        }
+        let sev_col = match iss.severity { .Error => c_err(), .Warning => c_warn(), .Aesthetic => c_muted() }
+        let sev_tag = match iss.severity { .Error => "ERR", .Warning => "WRN", .Aesthetic => "TIP" }
         let sev_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(sev_col) })
         let msg_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text()) })
         let fixable = is_auto_fixable_issue(iss.code)
@@ -643,17 +618,13 @@ priv fn draw_audit_tab(s: AppState, mut v: ui.View<Msg>) {
                 v.text("c", "${sev_tag} ${iss.code}", sev_st)
                 v.row("btns", ui.Box { gap: 3.0 }, { mut v =>
                     flat_btn(mut v, "f", tr(s.lang, "Камера", "Cam"), false, .InspectAuditIssue(i))
-                    if fixable {
-                        flat_btn(mut v, "x", "Fix", false, .AutoFixAuditIssue(iss.code.clone()))
-                    }
+                    if fixable { flat_btn(mut v, "x", "Fix", false, .AutoFixAuditIssue(iss.code.clone())) }
                 })
             })
             v.text("m", audit_issue_label(s.lang, iss.code, iss.message), msg_st)
         })
     }
-    if s.audit.issues.len() > cap {
-        v.text("more", "+${s.audit.issues.len() - cap} ...", mono_st)
-    }
+    if s.audit.issues.len() > cap { v.text("more", "+${s.audit.issues.len() - cap} ...", mono_st) }
 }
 
 priv fn draw_ai_export_tab(s: AppState, mut v: ui.View<Msg>) {
@@ -662,7 +633,7 @@ priv fn draw_ai_export_tab(s: AppState, mut v: ui.View<Msg>) {
 
     v.text("eh", tr(s.lang, "Экспорт", "Export"), sec_st)
     compact_field(mut v, "exp_dir", tr(s.lang, "Папка экспорта...", "Export directory..."), s.export_dir, .Fill, msg_export_dir)
-    prop_row(mut v, "etgt", tr(s.lang, "Формат .rmesh", ".rmesh Target"), rmesh_target_label(s.session.doc.target))
+    prop_row(mut v, "etgt", tr(s.lang, "Формат", "Target"), rmesh_target_label(s.session.doc.target))
     flat_btn_fill(mut v, "et_btn", tr(s.lang, "Сменить формат", "Cycle Target"), false, .ToggleRmeshTarget)
     v.row("ex_r1", ui.Box { gap: 3.0 }, { mut v =>
         flat_btn(mut v, "ex_j", ".cbrx.json", false, .ExportArtifact(.CbrxJson))
@@ -673,21 +644,19 @@ priv fn draw_ai_export_tab(s: AppState, mut v: ui.View<Msg>) {
         flat_btn(mut v, "ex_a", ".as", false, .ExportArtifact(.AngelScript))
         flat_btn(mut v, "ex_p", "sheet.png", false, .ExportArtifact(.ContactSheetPng))
     })
-    if !s.last_export_report.is_empty() {
-        v.text("ex_rep", s.last_export_report, mono_st)
-    }
+    if !s.last_export_report.is_empty() { v.text("ex_rep", s.last_export_report, mono_st) }
 
-    h_divider(mut v, "ae_d1")
+    h_div(mut v, "ae_d1")
     v.text("ro_h", tr(s.lang, "Защита CB2 (Read-Only):", "Protected Roots (Read-Only):"), sec_st)
     if s.policy.readonly_game_roots.is_empty() {
-        v.text("ro_0", tr(s.lang, "(пусто — CB2 не найден)", "(none — CB2 not detected)"), mono_st)
+        v.text("ro_0", tr(s.lang, "(пусто)", "(none)"), mono_st)
     } else {
         for i in 0u64..s.policy.readonly_game_roots.len() {
-            v.text("ro_${i}", truncate_ascii(s.policy.readonly_game_roots[i], 38u64), mono_st)
+            v.text("ro_${i}", truncate_utf8(s.policy.readonly_game_roots[i], 36u64), mono_st)
         }
     }
 
-    h_divider(mut v, "ae_d2")
+    h_div(mut v, "ae_d2")
     v.text("ah", tr(s.lang, "Быстрые команды (Агент)", "Quick Actions (Agent)"), sec_st)
     flat_btn_fill(mut v, "aq0", tr(s.lang, "+ Трубы и плинтус", "+ Pipes & Trim"), false, .RunAcpQuick(0))
     flat_btn_fill(mut v, "aq1", tr(s.lang, "Настроить свет + Probe", "Tune Lighting + Probe"), false, .RunAcpQuick(1))
@@ -696,21 +665,19 @@ priv fn draw_ai_export_tab(s: AppState, mut v: ui.View<Msg>) {
         compact_field(mut v, "ap", tr(s.lang, "Команда...", "Command..."), s.acp_prompt_input, .Fill, msg_acp_prompt)
         flat_btn(mut v, "asend", "Run", false, .SubmitAcpPrompt)
     })
-    for i in 0u64..s.acp_log.len() {
-        v.text("log_${i}", s.acp_log[i], mono_st)
-    }
+    for i in 0u64..s.acp_log.len() { v.text("log_${i}", s.acp_log[i], mono_st) }
 }
 
 priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
     let panel_st = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_gutter()), border_w: 1.0 })
     let hdr_st = v.style(ui.Style { bg: .Some(c_header()), pad: ui.Insets.xy(4.0, 3.0) })
-    v.col("inspector", ui.Box { style: panel_st, w: .Fixed { pt: 284.0 }, h: .Fill, gap: 0.0 }, { mut v =>
+    v.col("inspector", ui.Box { style: panel_st, w: .Fixed { pt: INSPECTOR_W }, h: .Fill, gap: 0.0 }, { mut v =>
         v.row("rtabs", ui.Box { style: hdr_st, w: .Fill, gap: 2.0 }, { mut v =>
             tab_btn(mut v, "t_i", tr(s.lang, "Инспектор", "Inspector"), s.right_tab == .Inspector, .SetRightTab(.Inspector))
             tab_btn(mut v, "t_a", tr(s.lang, "Аудит (${s.audit.error_count}/${s.audit.warning_count})", "Audit (${s.audit.error_count}/${s.audit.warning_count})"), s.right_tab == .Audit, .SetRightTab(.Audit))
-            tab_btn(mut v, "t_e", tr(s.lang, "ИИ/Экспорт", "AI/Export"), s.right_tab == .AiExport, .SetRightTab(.AiExport))
+            tab_btn(mut v, "t_e", tr(s.lang, "ИИ/Эксп.", "AI/Exp"), s.right_tab == .AiExport, .SetRightTab(.AiExport))
         })
-        h_divider(mut v, "i_div")
+        h_div(mut v, "i_div")
         v.scroll("r_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0, pad: ui.Insets.all(6.0) }, { mut v =>
             match s.right_tab {
                 .Inspector => draw_inspector_tab(s, mut v)
@@ -721,186 +688,412 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
     })
 }
 
-priv fn draw_asset_grid(
-    s: AppState,
-    mut v: ui.View<Msg>,
-    entries: Vec<cbrx.formats.AssetEntry>,
-    kind_tag: str,
-) {
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(c_muted()) })
-    let tile_st = v.style(ui.Style {
-        bg: .Some(c_header()),
-        hover_bg: .Some(c_hover()),
-        pressed_bg: .Some(c_accent_bg()),
-        border: .Some(c_border()),
-        border_w: 1.0,
-        color: .Some(c_text()),
-        font: ui.Font.sized(10.5, ui.FACE_MONO),
-        radius: 2.0,
-        pad: ui.Insets.xy(6.0, 4.0),
-        text_align: .Some(.Left),
-    })
-
-    if entries.is_empty() {
-        v.text("empty", tr(s.lang, "Нет файлов — укажите папку CB2 сверху и нажмите «Авто».", "No assets found — set CB2 folder in top bar and click Detect."), muted_st)
-        return
-    }
-
-    let matched: Vec<cbrx.formats.AssetEntry> = []
-    let cap: u64 = 96
-    let total_match: u64 = 0
-    for e in entries {
-        if contains_ci(e.name, s.asset_filter) || contains_ci(e.rel_path, s.asset_filter) || contains_ci(e.category, s.asset_filter) {
-            total_match += 1
-            if matched.len() < cap {
-                matched.push(e.clone())
+priv fn draw_library_categories(s: AppState, mut v: ui.View<Msg>) {
+    let rail_st = v.style(ui.Style { bg: .Some(c_header()), border: .Some(c_border()), border_w: 1.0, pad: ui.Insets.all(4.0) })
+    v.scroll("lib_cats", ui.Box { style: rail_st, w: .Fixed { pt: 162.0 }, h: .Fill, gap: 2.0 }, { mut v =>
+        match s.library_tab {
+            .Props => {
+                flat_btn_fill(mut v, "pc_all", "${prop_cat_label(s.lang, .All)} (${count_props_in_cat(s, .All)})", s.prop_cat == .All, .SetPropCat(.All))
+                flat_btn_fill(mut v, "pc_lgt", "${prop_cat_label(s.lang, .Lights)} (${count_props_in_cat(s, .Lights)})", s.prop_cat == .Lights, .SetPropCat(.Lights))
+                flat_btn_fill(mut v, "pc_frn", "${prop_cat_label(s.lang, .Furniture)} (${count_props_in_cat(s, .Furniture)})", s.prop_cat == .Furniture, .SetPropCat(.Furniture))
+                flat_btn_fill(mut v, "pc_tch", "${prop_cat_label(s.lang, .Tech)} (${count_props_in_cat(s, .Tech)})", s.prop_cat == .Tech, .SetPropCat(.Tech))
+                flat_btn_fill(mut v, "pc_pip", "${prop_cat_label(s.lang, .Pipes)} (${count_props_in_cat(s, .Pipes)})", s.prop_cat == .Pipes, .SetPropCat(.Pipes))
+                flat_btn_fill(mut v, "pc_env", "${prop_cat_label(s.lang, .Environment)} (${count_props_in_cat(s, .Environment)})", s.prop_cat == .Environment, .SetPropCat(.Environment))
+                flat_btn_fill(mut v, "pc_scp", "${prop_cat_label(s.lang, .ScpOther)} (${count_props_in_cat(s, .ScpOther)})", s.prop_cat == .ScpOther, .SetPropCat(.ScpOther))
+            }
+            .Textures => {
+                flat_btn_fill(mut v, "tc_all", "${tex_cat_label(s.lang, .All)} (${count_textures_in_cat(s, .All)})", s.tex_cat == .All, .SetTexCat(.All))
+                flat_btn_fill(mut v, "tc_w", "${tex_cat_label(s.lang, .Walls)} (${count_textures_in_cat(s, .Walls)})", s.tex_cat == .Walls, .SetTexCat(.Walls))
+                flat_btn_fill(mut v, "tc_f", "${tex_cat_label(s.lang, .Floors)} (${count_textures_in_cat(s, .Floors)})", s.tex_cat == .Floors, .SetTexCat(.Floors))
+                flat_btn_fill(mut v, "tc_c", "${tex_cat_label(s.lang, .Ceilings)} (${count_textures_in_cat(s, .Ceilings)})", s.tex_cat == .Ceilings, .SetTexCat(.Ceilings))
+                flat_btn_fill(mut v, "tc_m", "${tex_cat_label(s.lang, .Metal)} (${count_textures_in_cat(s, .Metal)})", s.tex_cat == .Metal, .SetTexCat(.Metal))
+                flat_btn_fill(mut v, "tc_d", "${tex_cat_label(s.lang, .DoorsSigns)} (${count_textures_in_cat(s, .DoorsSigns)})", s.tex_cat == .DoorsSigns, .SetTexCat(.DoorsSigns))
+                flat_btn_fill(mut v, "tc_o", "${tex_cat_label(s.lang, .Other)} (${count_textures_in_cat(s, .Other)})", s.tex_cat == .Other, .SetTexCat(.Other))
+            }
+            .Rooms => {
+                flat_btn_fill(mut v, "rc_all", "${room_cat_label(s.lang, .All)} (${count_rooms_in_cat(s, .All)})", s.room_cat == .All, .SetRoomCat(.All))
+                flat_btn_fill(mut v, "rc_l", "${room_cat_label(s.lang, .Lcz)} (${count_rooms_in_cat(s, .Lcz)})", s.room_cat == .Lcz, .SetRoomCat(.Lcz))
+                flat_btn_fill(mut v, "rc_h", "${room_cat_label(s.lang, .Hcz)} (${count_rooms_in_cat(s, .Hcz)})", s.room_cat == .Hcz, .SetRoomCat(.Hcz))
+                flat_btn_fill(mut v, "rc_e", "${room_cat_label(s.lang, .Ez)} (${count_rooms_in_cat(s, .Ez)})", s.room_cat == .Ez, .SetRoomCat(.Ez))
+                flat_btn_fill(mut v, "rc_c", "${room_cat_label(s.lang, .Cont)} (${count_rooms_in_cat(s, .Cont)})", s.room_cat == .Cont, .SetRoomCat(.Cont))
+                flat_btn_fill(mut v, "rc_o", "${room_cat_label(s.lang, .Other)} (${count_rooms_in_cat(s, .Other)})", s.room_cat == .Other, .SetRoomCat(.Other))
+            }
+            .Create => {
+                let lbl_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(c_muted()) })
+                v.text("ct", tr(s.lang, "Базовые элементы, свет и комнаты.", "Primitives, lights & room shells."), lbl_st)
             }
         }
-    }
-    if matched.is_empty() {
-        v.text("nomatch", tr(s.lang, "Совпадений нет.", "No matches."), muted_st)
-        return
-    }
-
-    let cols: u64 = 5
-    let rows = (matched.len() + cols - 1) / cols
-    for r in 0u64..rows {
-        v.row("gr_${r}", ui.Box { w: .Fill, gap: 3.0 }, { mut v =>
-            let base = r * cols
-            for c in 0u64..cols {
-                let idx = base + c
-                if idx >= matched.len() {
-                    v.space()
-                } else {
-                    let e = matched[idx]
-                    let lbl = truncate_ascii("[${e.category}] ${e.name}", 24u64)
-                    if kind_tag == "prop" {
-                        v.button_styled("ag_${idx}", lbl, tile_st, .SpawnPropAsset(e.name.clone()))
-                    } else if kind_tag == "room" {
-                        v.button_styled("ag_${idx}", lbl, tile_st, .OpenRoomPath(e.full_path.clone()))
-                    } else {
-                        v.button_styled("ag_${idx}", lbl, tile_st, .ApplyTextureAsset(e.rel_path.clone()))
-                    }
-                }
-            }
-        })
-    }
-    if total_match > cap {
-        v.text("more_a", tr(s.lang, "Показано ${cap} из ${total_match} (уточните поиск)", "Showing ${cap} of ${total_match} (filter to narrow)"), muted_st)
-    }
+    })
 }
 
-priv fn draw_create_tab(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_create_in_library(s: AppState, mut v: ui.View<Msg>) {
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(c_muted()) })
-    v.row("cr_r1", ui.Box { gap: 4.0, align: .Center }, { mut v =>
-        v.text("l", tr(s.lang, "Геометрия:", "Geometry:"), lbl_st)
-        flat_btn(mut v, "c_box", "Box", false, .CreateElement(.Box))
-        flat_btn(mut v, "c_pil", "Pillar", false, .CreateElement(.Pillar))
-        flat_btn(mut v, "c_pip", "Pipe", false, .CreateElement(.Pipe))
-        flat_btn(mut v, "c_trm", "Trim", false, .CreateElement(.Trim))
-        v_divider(mut v, "cd1")
-        v.text("l2", tr(s.lang, "Энтити:", "Entities:"), lbl_st)
-        flat_btn(mut v, "c_spt", "Spotlight", false, .CreateElement(.Spotlight))
-        flat_btn(mut v, "c_tub", "TubeLight", false, .CreateElement(.TubeLight))
-        flat_btn(mut v, "c_ptl", "PointLight", false, .CreateElement(.PointLight))
-        flat_btn(mut v, "c_prb", "Probe", false, .CreateElement(.Probe))
-        flat_btn(mut v, "c_wp", "Waypoint", false, .CreateElement(.Waypoint))
-        flat_btn(mut v, "c_snd", "Sound", false, .CreateElement(.SoundEmitter))
-    })
-    v.row("cr_r2", ui.Box { gap: 4.0, align: .Center }, { mut v =>
-        v.text("lp", tr(s.lang, "Пресет света:", "Lighting:"), lbl_st)
-        flat_btn(mut v, "l1", "LCZ Sterile", false, .ApplyLightingPreset("lcz_sterile"))
-        flat_btn(mut v, "l2", "HCZ Red", false, .ApplyLightingPreset("hcz_emergency_red"))
-        flat_btn(mut v, "l3", "EZ Office", false, .ApplyLightingPreset("ez_dim_office"))
-        flat_btn(mut v, "l4", "Blackout", false, .ApplyLightingPreset("breach_blackout"))
-    })
-    v.row("cr_r3", ui.Box { gap: 4.0, align: .Center }, { mut v =>
-        v.text("lr", tr(s.lang, "Новая комната:", "New Shell:"), lbl_st)
-        flat_btn(mut v, "z1", "LCZ", s.new_room_zone == .Lcz, .SetNewRoomZone(.Lcz))
-        flat_btn(mut v, "z2", "HCZ", s.new_room_zone == .Hcz, .SetNewRoomZone(.Hcz))
-        flat_btn(mut v, "z3", "EZ", s.new_room_zone == .Ez, .SetNewRoomZone(.Ez))
-        v_divider(mut v, "cd2")
-        flat_btn(mut v, "s1", shape_short(s.lang, .DeadEnd), s.new_room_shape == .DeadEnd, .SetNewRoomShape(.DeadEnd))
-        flat_btn(mut v, "s2", shape_short(s.lang, .Hallway), s.new_room_shape == .Hallway, .SetNewRoomShape(.Hallway))
-        flat_btn(mut v, "s3", shape_short(s.lang, .Corner), s.new_room_shape == .Corner, .SetNewRoomShape(.Corner))
-        flat_btn(mut v, "s4", shape_short(s.lang, .TJunction), s.new_room_shape == .TJunction, .SetNewRoomShape(.TJunction))
-        flat_btn(mut v, "s5", shape_short(s.lang, .Cross), s.new_room_shape == .Cross, .SetNewRoomShape(.Cross))
-        flat_btn(mut v, "mk", tr(s.lang, "Создать", "Build"), true, .CreateNewRoom(s.new_room_zone, s.new_room_shape))
+    v.col("cr_box", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(6.0) }, { mut v =>
+        v.row("cr_r1", ui.Box { gap: 4.0, align: .Center }, { mut v =>
+            v.text("l", tr(s.lang, "Геометрия:", "Geometry:"), lbl_st)
+            flat_btn(mut v, "c_box", "Box", false, .CreateElement(.Box))
+            flat_btn(mut v, "c_pil", "Pillar", false, .CreateElement(.Pillar))
+            flat_btn(mut v, "c_pip", "Pipe", false, .CreateElement(.Pipe))
+            flat_btn(mut v, "c_trm", "Trim", false, .CreateElement(.Trim))
+        })
+        v.row("cr_r2", ui.Box { gap: 4.0, align: .Center }, { mut v =>
+            v.text("l2", tr(s.lang, "Свет / Энтити:", "Lights / Entities:"), lbl_st)
+            flat_btn(mut v, "c_spt", "Spotlight", false, .CreateElement(.Spotlight))
+            flat_btn(mut v, "c_tub", "TubeLight", false, .CreateElement(.TubeLight))
+            flat_btn(mut v, "c_ptl", "PointLight", false, .CreateElement(.PointLight))
+            flat_btn(mut v, "c_prb", "ReflectionProbe", false, .CreateElement(.Probe))
+            flat_btn(mut v, "c_wp", "Waypoint", false, .CreateElement(.Waypoint))
+            flat_btn(mut v, "c_snd", "Sound", false, .CreateElement(.SoundEmitter))
+        })
+        v.row("cr_r3", ui.Box { gap: 4.0, align: .Center }, { mut v =>
+            v.text("lp", tr(s.lang, "Атмосфера:", "Lighting Preset:"), lbl_st)
+            flat_btn(mut v, "l1", "LCZ Sterile", false, .ApplyLightingPreset("lcz_sterile"))
+            flat_btn(mut v, "l2", "HCZ Red", false, .ApplyLightingPreset("hcz_emergency_red"))
+            flat_btn(mut v, "l3", "EZ Office", false, .ApplyLightingPreset("ez_dim_office"))
+            flat_btn(mut v, "l4", "Blackout", false, .ApplyLightingPreset("breach_blackout"))
+        })
+        v.row("cr_r4", ui.Box { gap: 4.0, align: .Center }, { mut v =>
+            v.text("lr", tr(s.lang, "Новый шаблон:", "New Shell:"), lbl_st)
+            flat_btn(mut v, "z1", "LCZ", s.new_room_zone == .Lcz, .SetNewRoomZone(.Lcz))
+            flat_btn(mut v, "z2", "HCZ", s.new_room_zone == .Hcz, .SetNewRoomZone(.Hcz))
+            flat_btn(mut v, "z3", "EZ", s.new_room_zone == .Ez, .SetNewRoomZone(.Ez))
+            v_div(mut v, "cd2")
+            flat_btn(mut v, "s1", shape_short(s.lang, .DeadEnd), s.new_room_shape == .DeadEnd, .SetNewRoomShape(.DeadEnd))
+            flat_btn(mut v, "s2", shape_short(s.lang, .Hallway), s.new_room_shape == .Hallway, .SetNewRoomShape(.Hallway))
+            flat_btn(mut v, "s3", shape_short(s.lang, .Corner), s.new_room_shape == .Corner, .SetNewRoomShape(.Corner))
+            flat_btn(mut v, "s4", shape_short(s.lang, .TJunction), s.new_room_shape == .TJunction, .SetNewRoomShape(.TJunction))
+            flat_btn(mut v, "s5", shape_short(s.lang, .Cross), s.new_room_shape == .Cross, .SetNewRoomShape(.Cross))
+            flat_btn(mut v, "mk", tr(s.lang, "Создать", "Build"), true, .CreateNewRoom { zone: s.new_room_zone, shape: s.new_room_shape, close_splash: true })
+        })
     })
 }
 
-priv fn draw_asset_browser(s: AppState, mut v: ui.View<Msg>) {
-    let panel_st = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_gutter()), border_w: 1.0 })
-    let hdr_st = v.style(ui.Style { bg: .Some(c_header()), pad: ui.Insets.xy(6.0, 2.0) })
-    let st_txt = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(c_muted()) })
+priv fn draw_library_drawer(s: AppState, mut v: ui.View<Msg>) {
+    let drawer_st = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0 })
+    let hdr_st = v.style(ui.Style { bg: .Some(c_header()), pad: ui.Insets.xy(6.0, 3.0) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(c_muted()) })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(c_text()) })
+    let id_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MONO), color: .Some(c_dim()) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_hover()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 3.0,
+        pad: ui.Insets.all(5.0),
+    })
+    let ph_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 26u8, 30u8, 1.0)),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 2.0,
+    })
 
-    v.col("assets", ui.Box { style: panel_st, w: .Fill, h: .Fixed { pt: 188.0 }, gap: 0.0 }, { mut v =>
-        v.row("a_bar", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 26.0 }, gap: 3.0, align: .Center }, { mut v =>
-            tab_btn(mut v, "at_p", "${tr(s.lang, "Пропы", "Props")} (.b3d) [${s.props_catalog.len()}]", s.bottom_tab == .Props, .SetBottomTab(.Props))
-            tab_btn(mut v, "at_r", "${tr(s.lang, "Комнаты", "Rooms")} (.rmesh) [${s.rooms_catalog.len()}]", s.bottom_tab == .Rooms, .SetBottomTab(.Rooms))
-            tab_btn(mut v, "at_t", "${tr(s.lang, "Текстуры", "Textures")} [${s.textures_catalog.len()}]", s.bottom_tab == .Textures, .SetBottomTab(.Textures))
-            tab_btn(mut v, "at_c", tr(s.lang, "Создать", "Create"), s.bottom_tab == .Create, .SetBottomTab(.Create))
+    let items = build_filtered_library_items(s)
+    let total = items.len()
+    let pages = if total == 0 { 1u64 } else { (total + LIB_PAGE_SIZE - 1u64) / LIB_PAGE_SIZE }
+    let cur_page = if s.library_page >= pages { pages - 1u64 } else { s.library_page }
+    let start = cur_page * LIB_PAGE_SIZE
+    let end = std.num.min(start + LIB_PAGE_SIZE, total)
+
+    v.col("lib_drawer", ui.Box { style: drawer_st, w: .Fill, h: .Fixed { pt: LIB_DRAWER_H }, gap: 0.0 }, { mut v =>
+        v.row("ld_hdr", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }, { mut v =>
+            tab_btn(mut v, "lt_p", "${tr(s.lang, "Пропы", "Props")} (.b3d) [${s.props_catalog.len()}]", s.library_tab == .Props, .SetLibraryTab(.Props))
+            tab_btn(mut v, "lt_t", "${tr(s.lang, "Текстуры", "Textures")} [${s.textures_catalog.len()}]", s.library_tab == .Textures, .SetLibraryTab(.Textures))
+            tab_btn(mut v, "lt_r", "${tr(s.lang, "Комнаты", "Rooms")} (.rmesh) [${s.rooms_catalog.len()}]", s.library_tab == .Rooms, .SetLibraryTab(.Rooms))
+            tab_btn(mut v, "lt_c", tr(s.lang, "Создать", "Create"), s.library_tab == .Create, .SetLibraryTab(.Create))
             v.space()
-            v.text("stat", truncate_ascii(s.status, 56u64), st_txt)
-            v_divider(mut v, "ad")
-            compact_field(mut v, "a_flt", tr(s.lang, "Поиск...", "Search..."), s.asset_filter, .Fixed { pt: 180.0 }, msg_asset_filter)
+            v.text("drag_tip", tr(s.lang, "Тяните карточку прямо во вьюпорт", "Drag any card into the 3D viewport"), muted_st)
+            compact_field(mut v, "a_flt", tr(s.lang, "Поиск...", "Search..."), s.asset_filter, .Fixed { pt: 170.0 }, msg_asset_filter)
+            if s.library_tab != .Create {
+                flat_btn(mut v, "pg_p", "<", false, .LibraryPrevPage)
+                v.text("pg_n", "${cur_page + 1}/${pages}", muted_st)
+                flat_btn(mut v, "pg_n2", ">", false, .LibraryNextPage)
+            }
         })
-        h_divider(mut v, "a_div")
-        v.scroll("a_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets.all(6.0) }, { mut v =>
-            match s.bottom_tab {
-                .Props => draw_asset_grid(s, mut v, s.props_catalog, "prop")
-                .Rooms => draw_asset_grid(s, mut v, s.rooms_catalog, "room")
-                .Textures => draw_asset_grid(s, mut v, s.textures_catalog, "tex")
-                .Create => draw_create_tab(s, mut v)
+        h_div(mut v, "ld_div")
+        v.row("ld_body", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(4.0) }, { mut v =>
+            draw_library_categories(s, mut v)
+            if s.library_tab == .Create {
+                draw_create_in_library(s, mut v)
+            } else if total == 0 {
+                v.col("ld_emp", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
+                    v.text("e", tr(s.lang, "Нет объектов — укажите папку CB2 сверху или в меню «Проект».", "No assets — set CB2 folder in Project hub or top bar."), muted_st)
+                })
+            } else {
+                v.scroll("lib_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, { mut v =>
+                    let cols = if s.last_lib_cols > 0 { s.last_lib_cols } else { 5u64 }
+                    let visible = end - start
+                    let rows = (visible + cols - 1u64) / cols
+                    v.col("lib_grid", ui.Box { w: .Fill, h: .Hug, gap: LIB_CARD_GAP }, { mut v =>
+                        v.on_input(msg_lib_grid_input)
+                        for r in 0u64..rows {
+                            v.row("gr_${r}", ui.Box { w: .Fill, h: .Hug, gap: LIB_CARD_GAP }, { mut v =>
+                                for c in 0u64..cols {
+                                    let rel_i = r * cols + c
+                                    let abs_i = start + rel_i
+                                    if abs_i >= end { break }
+                                    let item = items[abs_i]
+                                    let tid = lookup_thumb_id(s, item.thumb_key)
+                                    let tw: f32 = if item.kind == .Room { 84.0 } else { 68.0 }
+                                    let th: f32 = if item.kind == .Room { 60.0 } else { 68.0 }
+                                    v.col("cd_${rel_i}", ui.Box { style: card_st, w: .Fixed { pt: LIB_CARD_W }, h: .Fixed { pt: LIB_CARD_H }, gap: 2.0, align: .Center }, { mut v =>
+                                        v.col("imbox", ui.Box { style: ph_st, w: .Fixed { pt: tw + 4.0 }, h: .Fixed { pt: th + 4.0 }, align: .Center, justify: .Center }, { mut v =>
+                                            if !tid.is_none() {
+                                                v.image("im", ui.Size.new(tw, th), tid)
+                                            } else {
+                                                v.text("ld", "...", id_st)
+                                            }
+                                        })
+                                        v.text("nm", truncate_utf8(item.name, 18u64), name_st)
+                                        v.text("id", truncate_utf8("${item.cat_short} · ${item.asset_id}", 22u64), id_st)
+                                    })
+                                }
+                            })
+                        }
+                    })
+                })
             }
         })
     })
 }
 
-/// Root Blender/Unity-style desktop UI draw function.
+priv fn draw_bottom_bar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style { bg: .Some(c_header()), border: .Some(c_gutter()), border_w: 1.0, pad: ui.Insets.xy(6.0, 2.0) })
+    let st_txt = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(c_muted()) })
+    let lbl = if s.library_open {
+        tr(s.lang, "▼ Библиотека", "▼ Library")
+    } else {
+        tr(s.lang, "▲ Библиотека", "▲ Library")
+    }
+    v.row("bot_bar", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: LIB_BAR_H }, gap: 8.0, align: .Center }, { mut v =>
+        flat_btn(mut v, "lib_tog", lbl, s.library_open, .ToggleLibrary)
+        v.text("cnts", "${s.props_catalog.len()} .b3d · ${s.textures_catalog.len()} tex · ${s.rooms_catalog.len()} .rmesh", st_txt)
+        v.space()
+        v.text("stat", truncate_utf8(s.status, 64u64), st_txt)
+    })
+}
+
+priv fn draw_splash_modal(s: AppState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(8u8, 8u8, 10u8, 0.76)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let modal_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border: .Some(ui.Color.srgb(72u8, 76u8, 84u8, 1.0)),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.all(16.0),
+    })
+    let col_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(c_text()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(c_muted()) })
+    let cb2_col = if s.cb2_install.game_dir.is_empty() { c_warn() } else { c_ok() }
+    let cb2_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(cb2_col) })
+
+    v.col("splash_ov", ui.Box { style: backdrop_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
+        v.col("splash_box", ui.Box { style: modal_st, w: .Fixed { pt: 760.0 }, h: .Hug, gap: 14.0 }, { mut v =>
+            v.row("sp_top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }, { mut v =>
+                v.col("sp_titles", ui.Box { gap: 2.0 }, { mut v =>
+                    v.text("sp_t", "CBRE-EX-BLOOD", title_st)
+                    v.text("sp_s", tr(s.lang, "Редактор комнат SCP: Containment Breach 2", "SCP: Containment Breach 2 Room Editor"), sub_st)
+                })
+                let status_line = if s.cb2_install.game_dir.is_empty() {
+                    tr(s.lang, "CB2 не найден", "CB2 not found")
+                } else {
+                    "CB2: ${s.props_catalog.len()} .b3d · ${s.rooms_catalog.len()} .rmesh · ${s.textures_catalog.len()} tex"
+                }
+                v.text("sp_cb2", status_line, cb2_st)
+            })
+            h_div(mut v, "sp_d1")
+            v.row("sp_cols", ui.Box { w: .Fill, gap: 18.0 }, { mut v =>
+                // Left: New Project / Room templates (Blender-style)
+                v.col("sp_new", ui.Box { w: .Fixed { pt: 340.0 }, gap: 5.0 }, { mut v =>
+                    v.text("nh", tr(s.lang, "Новый проект / Комната", "New Project / Room"), col_hdr_st)
+                    flat_btn_fill(mut v, "nw_lh", tr(s.lang, "LCZ — Коридор (2 выхода)", "LCZ — Hallway (2 exits)"), true, .CreateNewRoom { zone: .Lcz, shape: .Hallway, close_splash: true })
+                    flat_btn_fill(mut v, "nw_lx", tr(s.lang, "LCZ — Перекрёсток (4 выхода)", "LCZ — Cross (4 exits)"), false, .CreateNewRoom { zone: .Lcz, shape: .Cross, close_splash: true })
+                    flat_btn_fill(mut v, "nw_lc", tr(s.lang, "LCZ — Угол (2 выхода)", "LCZ — Corner (2 exits)"), false, .CreateNewRoom { zone: .Lcz, shape: .Corner, close_splash: true })
+                    flat_btn_fill(mut v, "nw_ld", tr(s.lang, "LCZ — Тупик (1 выход)", "LCZ — DeadEnd (1 exit)"), false, .CreateNewRoom { zone: .Lcz, shape: .DeadEnd, close_splash: true })
+                    flat_btn_fill(mut v, "nw_hh", tr(s.lang, "HCZ — Коридор", "HCZ — Hallway"), false, .CreateNewRoom { zone: .Hcz, shape: .Hallway, close_splash: true })
+                    flat_btn_fill(mut v, "nw_ht", tr(s.lang, "HCZ — Т-узел", "HCZ — T-Junction"), false, .CreateNewRoom { zone: .Hcz, shape: .TJunction, close_splash: true })
+                    flat_btn_fill(mut v, "nw_eh", tr(s.lang, "EZ — Коридор (Офисы)", "EZ — Hallway (Office)"), false, .CreateNewRoom { zone: .Ez, shape: .Hallway, close_splash: true })
+                    flat_btn_fill(mut v, "nw_em", tr(s.lang, "Пустая сцена (пол + свет)", "Empty Scene (floor + light)"), false, .CreateEmptyRoom)
+                })
+                // Right: Open existing .rmesh/.cbrx.json & CB2 folder setup
+                v.col("sp_open", ui.Box { w: .Fill, gap: 6.0 }, { mut v =>
+                    v.text("oh", tr(s.lang, "Открыть существующий", "Open Existing"), col_hdr_st)
+                    v.row("op_r", ui.Box { w: .Fill, gap: 4.0 }, { mut v =>
+                        compact_field(mut v, "sp_op_in", tr(s.lang, "Путь к .rmesh или .cbrx.json", "Path to .rmesh or .cbrx.json"), s.open_path_input, .Fill, msg_open_input)
+                        flat_btn(mut v, "sp_op_b", tr(s.lang, "Открыть", "Open"), true, .OpenRoomFromInput)
+                    })
+                    v.text("ch", tr(s.lang, "Папка игры CB2 (автопоиск):", "CB2 Game Folder (auto-detect):"), sub_st)
+                    v.row("cb_r", ui.Box { w: .Fill, gap: 4.0 }, { mut v =>
+                        compact_field(mut v, "sp_cb_in", tr(s.lang, "Путь к SCP Containment Breach 2", "Path to SCP Containment Breach 2"), s.cb2_game_input, .Fill, msg_cb2_input)
+                        flat_btn(mut v, "sp_cb_b", tr(s.lang, "Авто", "Detect"), false, .DetectCb2)
+                    })
+                    if !s.recent_rooms.is_empty() {
+                        v.text("rh", tr(s.lang, "Недавние:", "Recent:"), sub_st)
+                        for i in 0u64..std.num.min(s.recent_rooms.len(), 3u64) {
+                            let rp = s.recent_rooms[i].clone()
+                            flat_btn_fill(mut v, "rc_${i}", truncate_utf8(rp, 44u64), false, .OpenRoomPath(rp))
+                        }
+                    } else if !s.rooms_catalog.is_empty() {
+                        v.text("qh", tr(s.lang, "Комнаты из игры (.rmesh):", "Game Rooms (.rmesh):"), sub_st)
+                        for i in 0u64..std.num.min(s.rooms_catalog.len(), 5u64) {
+                            let rm = s.rooms_catalog[i]
+                            flat_btn_fill(mut v, "qr_${i}", truncate_utf8("[${rm.category}] ${rm.name}", 42u64), false, .OpenRoomPath(rm.full_path.clone()))
+                        }
+                    }
+                })
+            })
+            h_div(mut v, "sp_d2")
+            v.row("sp_ft", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }, { mut v =>
+                v.text("sp_tip", tr(s.lang, "Внизу есть кнопка «Библиотека» — перетаскивайте пропы и текстуры во вьюпорт.", "Use the Library button at bottom to drag props & textures into the viewport."), sub_st)
+                flat_btn(mut v, "sp_close", tr(s.lang, "Продолжить (Esc)", "Continue (Esc)"), false, .CloseSplash)
+            })
+        })
+    })
+}
+
+priv fn draw_drag_ghost(s: AppState, mut v: ui.View<Msg>) {
+    let over_vp = pt_in_rect(s.drag_x, s.drag_y, s.vp_rect)
+    let ov_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let ghost_st = v.style(ui.Style {
+        bg: .Some(c_header()),
+        border: .Some(if over_vp { c_accent() } else { c_border() }),
+        border_w: 1.5,
+        radius: 3.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+    })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(c_text()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MONO), color: .Some(if over_vp { c_accent() } else { c_muted() }) })
+    let gx = std.f32.max(s.drag_x + 12.0, 4.0)
+    let gy = std.f32.max(s.drag_y + 12.0, 4.0)
+    let hint = if over_vp {
+        tr(s.lang, "Отпустите, чтобы разместить", "Release to drop here")
+    } else {
+        tr(s.lang, "Перетащите во вьюпорт", "Drag onto 3D viewport")
+    }
+    v.col("drag_ov", ui.Box { style: ov_st, w: .Fill, h: .Fill, pad: ui.Insets { left: gx, top: gy, right: 0.0, bottom: 0.0, specified: true } }, { mut v =>
+        v.row("ghost", ui.Box { style: ghost_st, w: .Hug, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            if !s.drag_thumb_id.is_none() {
+                v.image("gim", ui.Size.new(32.0, 32.0), s.drag_thumb_id)
+            }
+            v.col("gt", ui.Box { gap: 1.0 }, { mut v =>
+                v.text("gn", truncate_utf8(s.drag_name, 22u64), txt_st)
+                v.text("gh", hint, sub_st)
+            })
+        })
+    })
+}
+
+/// Root Blender + Unity desktop editor view.
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { bg: .Some(c_root()) })
-    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(4.0) }, { mut v =>
-        draw_top_bar(s, mut v)
-        v.row("mid", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
-            draw_outliner(s, mut v)
-            draw_viewport(s, mut v)
-            draw_inspector(s, mut v)
+    v.stack("root_stack", ui.Box { style: root_st, w: .Fill, h: .Fill }, { mut v =>
+        v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(4.0) }, { mut v =>
+            draw_top_bar(s, mut v)
+            v.row("mid", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, { mut v =>
+                draw_outliner(s, mut v)
+                draw_viewport(s, mut v)
+                draw_inspector(s, mut v)
+            })
+            if s.library_open {
+                draw_library_drawer(s, mut v)
+            }
+            draw_bottom_bar(s, mut v)
         })
-        draw_asset_browser(s, mut v)
+        if s.show_splash {
+            draw_splash_modal(s, mut v)
+        }
+        if s.drag_active {
+            draw_drag_ghost(s, mut v)
+        }
     })
 }
 
-priv fn on_window_info(info: ui.WindowInfo) -> Msg {
-    Msg.WindowResized(info)
-}
+priv fn on_window_info(info: ui.WindowInfo) -> Msg { Msg.WindowResized(info) }
 
 priv fn declare_shell(s: AppState, mut sh: ui.app.Shell<u32, Msg>) {
     let spec = ui.app.WindowSpec.standard(s.win_w, s.win_h)
     sh.window_with(0u32, "CBRE-EX-BLOOD", spec)
     sh.on_change(on_window_info)
+    if s.library_open && s.thumbs_pending_count > 0 {
+        sh.frame()
+    }
 }
 
 priv fn draw_win(_id: u32, s: AppState, mut v: ui.View<Msg>) {
     draw_app(s, mut v)
 }
 
-priv fn upload_viewport_if_dirty(mut r: ui.app.Runner<u32, Msg>, mut s: AppState) needs { ui.WindowHost } {
-    if !s.vp_dirty {
-        return
-    }
-    let rw: u32 = if s.vp_interactive { 420u32 } else { 640u32 }
-    let rh: u32 = if s.vp_interactive { 260u32 } else { 400u32 }
-    let fb = render_viewport_frame(s, rw, rh)
-    if ui.ExternalSlot.new(0u32) is .Some(slot) {
+/// Uploads the live 3D viewport framebuffer via `win.upload_image` / `replace_image`
+/// and streams up to 3 missing Library thumbnail avatars per frame, then invalidates the window.
+priv fn upload_dirty_images(mut r: ui.app.Runner<u32, Msg>, mut s: AppState) needs { ui.WindowHost, std.sys.Fs } {
+    let changed = false
+
+    // 1. Live 3D viewport upload (works natively on Windows D3D12 without ExternalTex cap!).
+    if s.vp_dirty {
+        let rw: u32 = if s.vp_interactive { 420u32 } else { 640u32 }
+        let rh: u32 = if s.vp_interactive { 260u32 } else { 400u32 }
+        let fb = render_viewport_frame(s, rw, rh)
         let _ok = r.with_window(0u32, { mut win =>
-            let _ = win.upload_external(slot, fb.rgba, fb.width.to_u64(), fb.height.to_u64(), .Rgba8)
+            if s.vp_image_id.is_none() {
+                s.vp_image_id = win.upload_image(fb.rgba, fb.width.to_u64(), fb.height.to_u64())
+            } else {
+                s.vp_image_id = win.replace_image(s.vp_image_id, fb.rgba, fb.width.to_u64(), fb.height.to_u64())
+            }
         })
+        s.vp_dirty = false
+        changed = true
     }
-    s.vp_dirty = false
+
+    // 2. Progressive thumbnail avatars for the currently visible Library page (<= 3 per frame).
+    if s.library_open && s.library_tab != .Create {
+        let items = build_filtered_library_items(s)
+        let total = items.len()
+        let pages = if total == 0 { 1u64 } else { (total + LIB_PAGE_SIZE - 1u64) / LIB_PAGE_SIZE }
+        let cur_page = if s.library_page >= pages { pages - 1u64 } else { s.library_page }
+        let start = cur_page * LIB_PAGE_SIZE
+        let end = std.num.min(start + LIB_PAGE_SIZE, total)
+        let missing: u64 = 0
+        let built: u64 = 0
+        let budget: u64 = 3
+        for i in start..end {
+            let item = items[i]
+            if has_thumb_entry(s, item.thumb_key) {
+                continue
+            }
+            if built < budget {
+                let (px, tw, th, failed) = build_item_thumb_rgba(mut s, item)
+                let new_id = ui.ImageId.none()
+                let _ok = r.with_window(0u32, { mut win =>
+                    new_id = win.upload_image(px, tw.to_u64(), th.to_u64())
+                })
+                s.thumb_cache.push(ThumbEntry {
+                    key: item.thumb_key.clone(),
+                    image_id: new_id,
+                    failed,
+                })
+                built += 1
+                changed = true
+            } else {
+                missing += 1
+            }
+        }
+        s.thumbs_pending_count = missing
+    } else {
+        s.thumbs_pending_count = 0
+    }
+
+    if changed {
+        r.invalidate(0u32)
+    }
 }
 
-/// Launch the native Windows Direct3D 12 CBRE-EX-BLOOD desktop editor with live textured 3D viewport.
+/// Launch the native Windows Direct3D 12 CBRE-EX-BLOOD desktop editor.
 pub fn main() -> u8 {
     provide { ui.WindowHost } {
         let state = provide { std.sys.Host } { AppState.init() }
@@ -916,7 +1109,9 @@ pub fn main() -> u8 {
                 }
             },
         ) {
-            upload_viewport_if_dirty(mut runner, mut state)
+            provide { std.sys.Host } {
+                upload_dirty_images(mut runner, mut state)
+            }
         }
         0u8
     }

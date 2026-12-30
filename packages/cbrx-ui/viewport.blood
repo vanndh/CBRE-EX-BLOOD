@@ -13,14 +13,14 @@ pub struct CameraRig {
 
 pub fn CameraRig.default_room() -> CameraRig {
     let rig = CameraRig {
-        pos: cbrx.math.Vec3.new(0.0, 220.0, -560.0),
-        target: cbrx.math.Vec3.new(0.0, 128.0, 0.0),
-        yaw_deg: 24.0,
-        pitch_deg: -14.0,
-        distance: 620.0,
-        fov_deg: 72.0,
+        pos: cbrx.math.Vec3.new(-120.0, 210.0, -640.0),
+        target: cbrx.math.Vec3.new(0.0, 145.0, 140.0),
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        distance: 780.0,
+        fov_deg: 74.0,
     }
-    rig.sync_pos_from_orbit()
+    rig.set_pose(cbrx.math.Vec3.new(-120.0, 210.0, -640.0), cbrx.math.Vec3.new(0.0, 145.0, 140.0))
     rig
 }
 
@@ -253,4 +253,69 @@ pub fn pick_scene_object(
         }
     }
     .None
+}
+
+/// Snaps a world coordinate to `step` units (no-op if `step <= 0`).
+pub fn snap_value(v: f64, step: f64) -> f64 {
+    if step <= 0.001 {
+        return v
+    }
+    std.f64.round(v / step) * step
+}
+
+/// Snaps a Vec3 on X/Z/Y to `step` units.
+pub fn snap_vec3(p: cbrx.math.Vec3, step: f64) -> cbrx.math.Vec3 {
+    cbrx.math.Vec3.new(snap_value(p.x, step), snap_value(p.y, step), snap_value(p.z, step))
+}
+
+/// Computes the lowest local Y of a `.b3d` mesh after auto-scaling so props sit flush on floors.
+pub fn compute_prop_min_y(mesh: cbrx.formats.B3dMesh, scale_y: f64) -> f64 {
+    if mesh.bounds.is_empty() {
+        return 0.0
+    }
+    let bsz = mesh.bounds.size()
+    let max_dim = std.f64.max(bsz.x, std.f64.max(bsz.y, bsz.z))
+    let auto_mul = if max_dim > 0.0001 && max_dim < 4.0 { 32.0 } else { 1.0 }
+    let sy = (if std.f64.abs(scale_y) < 0.0001 { 1.0 } else { scale_y }) * auto_mul
+    mesh.bounds.min.y * sy
+}
+
+/// Raycasts a viewport drop point into world space, returning `(hit_pos, hit_normal)`.
+/// Falls back to intersecting the `Y=0` floor plane inside the CB2 cell if no mesh was hit.
+pub fn pick_world_surface_hit(
+    doc: cbrx.schema.RoomDocument,
+    rig: CameraRig,
+    local_x: f64,
+    local_y: f64,
+    vp_w: f64,
+    vp_h: f64,
+) -> (cbrx.math.Vec3, cbrx.math.Vec3) {
+    let ray = camera_screen_ray(rig, local_x, local_y, vp_w, vp_h)
+    let idx = cbrx.spatial.build_index(doc)
+    if cbrx.spatial.raycast(idx, ray, 8192.0, false) is .Some(hit) {
+        return (hit.point, hit.normal)
+    }
+    if std.f64.abs(ray.dir.y) > 0.001 {
+        let t = -ray.origin.y / ray.dir.y
+        if t > 8.0 && t < 4096.0 {
+            let p = ray.origin.add(ray.dir.scale(t))
+            return (
+                cbrx.math.Vec3.new(
+                    std.f64.clamp(p.x, -960.0, 960.0),
+                    0.0,
+                    std.f64.clamp(p.z, -960.0, 960.0),
+                ),
+                cbrx.math.Vec3.unit_y(),
+            )
+        }
+    }
+    let fallback = rig.pos.add(rig.forward().scale(220.0))
+    (
+        cbrx.math.Vec3.new(
+            std.f64.clamp(fallback.x, -900.0, 900.0),
+            0.0,
+            std.f64.clamp(fallback.z, -900.0, 900.0),
+        ),
+        cbrx.math.Vec3.unit_y(),
+    )
 }

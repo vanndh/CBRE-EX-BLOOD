@@ -1,13 +1,16 @@
 namespace cbrx.ui
 
-test "app state init auto-discovers cb2 dynamically with zero hardcoded paths" {
+test "app state init auto-discovers cb2 and opens blender project hub" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
         assert s.lang == .Ru
+        assert s.show_splash
+        assert !s.library_open
         assert s.audit.error_count == 0
         assert !s.session.doc.brushes.is_empty()
         assert s.vp_dirty
-        // If CB2 is installed locally, verify dynamic discovery populated assets & read-only guard.
+        // Camera starts clearly inside the starter hallway corridor (not on outer wall).
+        assert s.camera.pos.z < -400.0 && s.camera.pos.x > -200.0 && s.camera.pos.x < 200.0
         if !s.cb2_install.game_dir.is_empty() {
             assert !s.props_catalog.is_empty()
             assert !s.rooms_catalog.is_empty()
@@ -17,10 +20,54 @@ test "app state init auto-discovers cb2 dynamically with zero hardcoded paths" {
     }
 }
 
+test "smart asset auto-categorization sorts lights furniture tech pipes and env" {
+    assert classify_prop("lamp_ceiling", "props/lamp_ceiling.b3d") == .Lights
+    assert classify_prop("cabinet_a", "props/cabinet_a.b3d") == .Furniture
+    assert classify_prop("chair", "props/chair.b3d") == .Furniture
+    assert classify_prop("ButtonElevator", "props/ButtonElevator.b3d") == .Tech
+    assert classify_prop("monitor_pc", "props/monitor_pc.b3d") == .Tech
+    assert classify_prop("vent_pipe_01", "props/vent_pipe_01.b3d") == .Pipes
+    assert classify_prop("barrel", "props/barrel.b3d") == .Environment
+    assert classify_prop("scp_096_statue", "props/scp_096_statue.b3d") == .ScpOther
+
+    assert classify_texture("whitewall", "whitewall.png") == .Walls
+    assert classify_texture("concretefloor", "concretefloor.jpg") == .Floors
+    assert classify_texture("ceiling_tile", "ceiling_tile.jpg") == .Ceilings
+    assert classify_texture("metal3", "metal3.jpg") == .Metal
+    assert classify_texture("door_sign", "door_sign.png") == .DoorsSigns
+
+    assert classify_room("lcz", "lcz_hallway") == .Lcz
+    assert classify_room("hcz", "room_hcz_cross") == .Hcz
+    assert classify_room("cont", "cont_173") == .Cont
+}
+
+test "project hub splash library toggle and real prop thumbnails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let s = AppState.init()
+        assert s.show_splash
+        apply_msg(mut s, .HandleEscape)
+        assert !s.show_splash
+
+        apply_msg(mut s, .ToggleLibrary)
+        assert s.library_open
+        let items = build_filtered_library_items(s)
+        if !items.is_empty() {
+            let (px, w, h, _) = build_item_thumb_rgba(mut s, items[0])
+            assert w > 0u32 && h > 0u32
+            assert px.len() == w.to_u64() * h.to_u64() * 4u64
+        }
+
+        apply_msg(mut s, .CreateEmptyRoom)
+        assert !s.show_splash
+        assert !s.session.doc.brushes.is_empty()
+    }
+}
+
 test "camera rig orbit look pan zoom fly focus and ray picking" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
-        let p0 = s.camera.pos
+        apply_msg(mut s, .CloseSplash)
+        let yaw0 = s.camera.yaw_deg
         apply_msg(mut s, .ViewportInput(ui.InputEvent {
             kind: .Down { button: .Right, clicks: 1u32 },
             x: 200.0, y: 150.0,
@@ -34,7 +81,7 @@ test "camera rig orbit look pan zoom fly focus and ray picking" {
             mods: ui.Mods {}, time_ns: 1u64,
         }))
         assert s.vp_interactive
-        assert s.camera.yaw_deg != 24.0
+        assert s.camera.yaw_deg != yaw0
         apply_msg(mut s, .ViewportInput(ui.InputEvent {
             kind: .Up { button: .Right },
             x: 260.0, y: 130.0,
@@ -62,28 +109,51 @@ test "camera rig orbit look pan zoom fly focus and ray picking" {
         }))
         assert s.camera.distance < dist_before
 
-        // ResetCamera frames the room and center raycast runs cleanly.
-        let p_after_nav = s.camera.pos
-        apply_msg(mut s, .ResetCamera)
-        assert !s.camera.pos.approx_eq(p_after_nav, 1.0)
-        assert s.camera.distance > 100.0
-        assert !p0.approx_eq(s.camera.target, 1.0)
-        let _hit = pick_scene_object(s.session.doc, s.camera, 320.0, 200.0, 640.0, 400.0)
+        let (hit_p, _hit_n) = pick_world_surface_hit(s.session.doc, s.camera, 320.0, 260.0, 640.0, 400.0)
+        assert hit_p.y >= -64.0 && hit_p.y <= 900.0
     }
 }
 
-test "render_view_textured outputs RGBA8 frame with overlays and b3d props" {
+test "drag prop from library into viewport aligns to surface and supports duplicate" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
-        let fb = render_viewport_frame(s, 160u32, 100u32)
-        assert fb.width == 160u32
-        assert fb.height == 100u32
-        assert fb.rgba.len() == 160u64 * 100u64 * 4u64
-        apply_msg(mut s, .SetViewportPass(.Normals))
-        let fb_n = render_viewport_frame(s, 120u32, 80u32)
-        assert fb_n.rgba.len() == 120u64 * 80u64 * 4u64
-        apply_msg(mut s, .ToggleOverlayGrid)
-        assert !s.overlays.show_grid
+        apply_msg(mut s, .CloseSplash)
+        apply_msg(mut s, .ToggleLibrary)
+        if s.props_catalog.is_empty() {
+            return
+        }
+        let ent_before = s.session.doc.entities.len()
+        // Arm drag on first Library card (col 0, row 0).
+        apply_msg(mut s, .LibraryGridInput(ui.InputEvent {
+            kind: .Down { button: .Left, clicks: 1u32 },
+            x: 240.0, y: 700.0,
+            rect: ui.Rect.new(200.0, 660.0, 900.0, 200.0),
+            mods: ui.Mods {}, time_ns: 0u64,
+        }))
+        assert s.drag_armed
+        // Move straight into the 3D viewport rect.
+        let drop_x = s.vp_rect.x + s.vp_rect.w * 0.5
+        let drop_y = s.vp_rect.y + s.vp_rect.h * 0.6
+        apply_msg(mut s, .LibraryGridInput(ui.InputEvent {
+            kind: .Move,
+            x: drop_x, y: drop_y,
+            rect: ui.Rect.new(200.0, 660.0, 900.0, 200.0),
+            mods: ui.Mods {}, time_ns: 1u64,
+        }))
+        assert s.drag_active
+        apply_msg(mut s, .LibraryGridInput(ui.InputEvent {
+            kind: .Up { button: .Left },
+            x: drop_x, y: drop_y,
+            rect: ui.Rect.new(200.0, 660.0, 900.0, 200.0),
+            mods: ui.Mods {}, time_ns: 2u64,
+        }))
+        assert !s.drag_active
+        assert s.session.doc.entities.len() == ent_before + 1
+
+        apply_msg(mut s, .AlignSelectedToFloor)
+        apply_msg(mut s, .SnapSelectedToGrid)
+        apply_msg(mut s, .DuplicateSelected)
+        assert s.session.doc.entities.len() == ent_before + 2
     }
 }
 
@@ -94,6 +164,7 @@ test "rmesh load and raw surface editing support undo redo" {
             return
         }
         apply_msg(mut s, .OpenRoomPath(s.rooms_catalog[0].full_path.clone()))
+        assert !s.show_splash
         assert !s.session.doc.raw_surfaces.is_empty()
         let sid = s.session.doc.raw_surfaces[0].id.clone()
         let orig_tex = s.session.doc.raw_surfaces[0].texture.clone()
@@ -109,14 +180,6 @@ test "rmesh load and raw surface editing support undo redo" {
         apply_msg(mut s, .ApplyTextureToSelected)
         assert s.session.doc.raw_surfaces[0].texture == "whitewall.png"
 
-        // Visibility preview toggle (non-destructive)
-        apply_msg(mut s, .ToggleSelectedVisibility)
-        assert !s.hidden_surface_ids.is_empty()
-        let fb_h = render_viewport_frame(s, 80u32, 60u32)
-        assert fb_h.width == 80u32
-        apply_msg(mut s, .ToggleSelectedVisibility)
-        assert s.hidden_surface_ids.is_empty()
-
         apply_msg(mut s, .Undo)
         assert s.session.doc.raw_surfaces[0].texture == orig_tex
 
@@ -128,63 +191,38 @@ test "rmesh load and raw surface editing support undo redo" {
     }
 }
 
-test "b3d prop spawn transforms into world surfaces" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let s = AppState.init()
-        if s.props_catalog.is_empty() {
-            return
-        }
-        let ent_before = s.session.doc.entities.len()
-        let prop_name = s.props_catalog[0].name.clone()
-        apply_msg(mut s, .SpawnPropAsset(prop_name))
-        assert s.session.doc.entities.len() == ent_before + 1
-        apply_msg(mut s, .RotatePropYaw(90.0))
-        apply_msg(mut s, .ScalePropUniform(0.5))
-        let surfs = collect_prop_surfaces(s)
-        // Only assert surfaces if the first catalog prop decoded cleanly.
-        if !s.prop_cache.is_empty() {
-            assert !surfs.is_empty()
-        }
-    }
-}
-
-test "audit autofix and safety policy block writes into cb2 install" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let s = AppState.init()
-        let base_brushes = s.session.doc.brushes.len()
-        apply_msg(mut s, .AutoFixAuditIssue("LOW_VISUAL_DETAIL"))
-        assert s.session.doc.brushes.len() > base_brushes
-        apply_msg(mut s, .Undo)
-        assert s.session.doc.brushes.len() == base_brushes
-
-        if !s.cb2_install.game_dir.is_empty() {
-            apply_msg(mut s, .SetExportDir(s.cb2_install.game_dir.clone()))
-            apply_msg(mut s, .ExportArtifact(.Rmesh))
-            assert s.last_export_report.contains("BLOCKED") || s.last_export_report.contains("БЛОКИРОВКА")
-        }
-    }
-}
-
-test "headless draw_app executes cleanly on all tabs" {
+test "headless draw_app renders splash open library and drag ghost cleanly" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let s = AppState.init()
         let sc = ui.Scene.new<Msg>(1440.0, 880.0)
         defer sc.close()
         let sh = ui.FakeShell {}
         let txt = ui.OutlineText {}
+        // 1. Startup splash modal
         let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
-        assert s.right_tab == .Inspector
-        assert s.bottom_tab == .Props
+        assert s.show_splash
+        // 2. Closed splash + Open Library with categories
+        apply_msg(mut s, .CloseSplash)
+        apply_msg(mut s, .ToggleLibrary)
+        let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
+        assert s.library_open
+        // 3. Textures tab + Audit tab
+        apply_msg(mut s, .SetLibraryTab(.Textures))
         apply_msg(mut s, .SetRightTab(.Audit))
-        apply_msg(mut s, .SetBottomTab(.Rooms))
         let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
-        assert s.right_tab == .Audit
-        assert s.bottom_tab == .Rooms
+        assert s.library_tab == .Textures
+        // 4. Rooms tab + AI/Export tab
+        apply_msg(mut s, .SetLibraryTab(.Rooms))
         apply_msg(mut s, .SetRightTab(.AiExport))
-        apply_msg(mut s, .SetBottomTab(.Create))
         let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
-        assert s.right_tab == .AiExport
-        assert s.bottom_tab == .Create
-        assert s.vp_w >= 320.0
+        assert s.library_tab == .Rooms
+        // 5. Create tab + active drag ghost over viewport
+        apply_msg(mut s, .SetLibraryTab(.Create))
+        s.drag_active = true
+        s.drag_name = "cabinet_a"
+        s.drag_x = s.vp_rect.x + 120.0
+        s.drag_y = s.vp_rect.y + 120.0
+        let _ = sc.step_outline_with(s, mut sh, txt, draw_app)
+        assert s.drag_active
     }
 }

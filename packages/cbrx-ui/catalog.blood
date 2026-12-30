@@ -1,0 +1,366 @@
+namespace cbrx.ui
+
+/// Auto-classified category for CB2 `.b3d` props in the Unity-style Asset Library.
+@derive(Copy, Eq, Show)
+pub enum PropCategory {
+    All
+    Lights
+    Furniture
+    Tech
+    Pipes
+    Environment
+    ScpOther
+}
+
+/// Auto-classified category for CB2 `.png`/`.jpg` textures.
+@derive(Copy, Eq, Show)
+pub enum TexCategory {
+    All
+    Walls
+    Floors
+    Ceilings
+    Metal
+    DoorsSigns
+    Other
+}
+
+/// Auto-classified category for CB2 `.rmesh` rooms.
+@derive(Copy, Eq, Show)
+pub enum RoomCategory {
+    All
+    Lcz
+    Hcz
+    Ez
+    Cont
+    Other
+}
+
+/// Automatically classifies a CB2 `.b3d` prop by name and relative path.
+pub fn classify_prop(name: str, rel_path: str) -> PropCategory {
+    let s = std.text.ascii_lower_str("${rel_path}/${name}")
+    if s.contains("lamp") || s.contains("light") || s.contains("bulb") || s.contains("neon")
+        || s.contains("lantern") || s.contains("sconce") || s.contains("torch")
+        || s.contains("fluoresc") || s.contains("led") || s.contains("beacon")
+    {
+        return .Lights
+    }
+    if s.contains("chair") || s.contains("table") || s.contains("desk") || s.contains("shelf")
+        || s.contains("cabinet") || s.contains("locker") || s.contains("bed") || s.contains("bench")
+        || s.contains("sofa") || s.contains("stool") || s.contains("rack") || s.contains("counter")
+        || s.contains("cupboard") || s.contains("drawer") || s.contains("wardrobe")
+        || s.contains("bookcase") || s.contains("filing") || s.contains("closet")
+    {
+        return .Furniture
+    }
+    if s.contains("monitor") || s.contains("computer") || s.contains("pc") || s.contains("screen")
+        || s.contains("panel") || s.contains("console") || s.contains("server") || s.contains("cam")
+        || s.contains("button") || s.contains("keypad") || s.contains("radio") || s.contains("tv")
+        || s.contains("terminal") || s.contains("mic") || s.contains("phone") || s.contains("radar")
+        || s.contains("scanner") || s.contains("switch") || s.contains("alarm") || s.contains("breaker")
+        || s.contains("speaker") || s.contains("clock") || s.contains("generator") || s.contains("machine")
+        || s.contains("microscope") || s.contains("keyboard") || s.contains("router") || s.contains("sensor")
+        || s.contains("tesla") || s.contains("elevator") || s.contains("lift") || s.contains("control")
+        || s.contains("printer") || s.contains("laptop") || s.contains("display") || s.contains("intercom")
+    {
+        return .Tech
+    }
+    if s.contains("pipe") || s.contains("vent") || s.contains("duct") || s.contains("valve")
+        || s.contains("fan") || s.contains("cable") || s.contains("wire") || s.contains("hose")
+        || s.contains("conduit") || s.contains("flange") || s.contains("steam") || s.contains("tube")
+    {
+        return .Pipes
+    }
+    if s.contains("scp") || s.contains("096") || s.contains("173") || s.contains("106")
+        || s.contains("049") || s.contains("079") || s.contains("682") || s.contains("914")
+        || s.contains("005") || s.contains("012") || s.contains("035") || s.contains("294")
+        || s.contains("513") || s.contains("714") || s.contains("860") || s.contains("895")
+        || s.contains("1048") || s.contains("1123")
+    {
+        return .ScpOther
+    }
+    if s.contains("crate") || s.contains("box") || s.contains("barrel") || s.contains("drum")
+        || s.contains("door") || s.contains("frame") || s.contains("wall") || s.contains("pillar")
+        || s.contains("column") || s.contains("fence") || s.contains("railing") || s.contains("sign")
+        || s.contains("poster") || s.contains("decal") || s.contains("grate") || s.contains("trash")
+        || s.contains("bin") || s.contains("cone") || s.contains("cart") || s.contains("pallet")
+        || s.contains("extinguish") || s.contains("medkit") || s.contains("rock") || s.contains("tunnel")
+        || s.contains("bucket") || s.contains("bowl") || s.contains("book") || s.contains("bottle")
+        || s.contains("cup") || s.contains("mug") || s.contains("plate") || s.contains("folder")
+        || s.contains("paper") || s.contains("clipboard") || s.contains("gas") || s.contains("tank")
+        || s.contains("stair") || s.contains("bridge") || s.contains("catwalk") || s.contains("beam")
+        || s.contains("girder") || s.contains("barrier") || s.contains("glass") || s.contains("window")
+        || s.contains("mirror") || s.contains("toilet") || s.contains("sink") || s.contains("shower")
+        || s.contains("plant") || s.contains("tree") || s.contains("tile") || s.contains("floor")
+        || s.contains("ceiling") || s.contains("gate") || s.contains("baffle") || s.contains("chess")
+        || s.contains("gel") || s.contains("bishop")
+    {
+        return .Environment
+    }
+    .ScpOther
+}
+
+/// Automatically classifies a CB2 texture into a clean material category.
+pub fn classify_texture(name: str, rel_path: str) -> TexCategory {
+    let s = std.text.ascii_lower_str("${rel_path}/${name}")
+    if s.contains("door") || s.contains("sign") || s.contains("label") || s.contains("poster")
+        || s.contains("decal") || s.contains("warning") || s.contains("exit") || s.contains("logo")
+        || s.contains("screen") || s.contains("monitor") || s.contains("keypad")
+    {
+        return .DoorsSigns
+    }
+    if s.contains("ceil") || s.contains("roof") || s.contains("vent") {
+        return .Ceilings
+    }
+    if s.contains("floor") || s.contains("tile") || s.contains("carpet") || s.contains("pave")
+        || s.contains("asphalt") || s.contains("dirt") || s.contains("grass") || s.contains("gravel")
+    {
+        return .Floors
+    }
+    if s.contains("metal") || s.contains("steel") || s.contains("iron") || s.contains("pipe")
+        || s.contains("grate") || s.contains("rust") || s.contains("chrome") || s.contains("alum")
+    {
+        return .Metal
+    }
+    if s.contains("wall") || s.contains("brick") || s.contains("concrete") || s.contains("plaster")
+        || s.contains("office") || s.contains("paint") || s.contains("stone") || s.contains("white")
+    {
+        return .Walls
+    }
+    .Other
+}
+
+/// Classifies a CB2 room entry using its zone hint.
+pub fn classify_room(cat_hint: str, name: str) -> RoomCategory {
+    let s = std.text.ascii_lower_str("${cat_hint} ${name}")
+    if cat_hint == "cont" || s.contains("cont") {
+        return .Cont
+    }
+    if cat_hint == "lcz" || s.contains("lcz") {
+        return .Lcz
+    }
+    if cat_hint == "hcz" || s.contains("hcz") {
+        return .Hcz
+    }
+    if cat_hint == "ez" || s.contains("_ez") || s.starts_with("ez_") {
+        return .Ez
+    }
+    .Other
+}
+
+pub fn prop_cat_label(lang: Lang, c: PropCategory) -> str {
+    match c {
+        .All => tr(lang, "Все", "All")
+        .Lights => tr(lang, "Свет", "Lights")
+        .Furniture => tr(lang, "Мебель", "Furniture")
+        .Tech => tr(lang, "Техника", "Tech")
+        .Pipes => tr(lang, "Трубы/Вент", "Pipes/Vent")
+        .Environment => tr(lang, "Окружение", "Environment")
+        .ScpOther => tr(lang, "SCP / Прочее", "SCP / Other")
+    }
+}
+
+pub fn prop_cat_short(lang: Lang, c: PropCategory) -> str {
+    match c {
+        .All => tr(lang, "Все", "All")
+        .Lights => tr(lang, "Свет", "Light")
+        .Furniture => tr(lang, "Мебель", "Furn")
+        .Tech => tr(lang, "Техн.", "Tech")
+        .Pipes => tr(lang, "Трубы", "Pipe")
+        .Environment => tr(lang, "Окр.", "Env")
+        .ScpOther => tr(lang, "SCP", "SCP")
+    }
+}
+
+pub fn tex_cat_label(lang: Lang, c: TexCategory) -> str {
+    match c {
+        .All => tr(lang, "Все", "All")
+        .Walls => tr(lang, "Стены", "Walls")
+        .Floors => tr(lang, "Полы", "Floors")
+        .Ceilings => tr(lang, "Потолки", "Ceilings")
+        .Metal => tr(lang, "Металл", "Metal")
+        .DoorsSigns => tr(lang, "Двери/Знаки", "Doors/Signs")
+        .Other => tr(lang, "Прочее", "Other")
+    }
+}
+
+pub fn room_cat_label(lang: Lang, c: RoomCategory) -> str {
+    match c {
+        .All => tr(lang, "Все", "All")
+        .Lcz => "LCZ"
+        .Hcz => "HCZ"
+        .Ez => "EZ"
+        .Cont => tr(lang, "Камеры SCP", "Containment")
+        .Other => tr(lang, "Прочее", "Other")
+    }
+}
+
+/// Generates a clean fallback RGBA8 swatch when a preview cannot be decoded from disk.
+pub fn make_fallback_thumb_rgba(r0: u8, g0: u8, b0: u8, size: u32) -> Vec<u8> {
+    let w = size.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(w * w * 4u64)
+    for y in 0u64..w {
+        for x in 0u64..w {
+            let border = x == 0 || y == 0 || x + 1 == w || y + 1 == w
+            let diag = (x + y) % 16u64 < 2u64
+            let cr = if border { 58u8 } else if diag { std.num.min(r0.to_u32() + 14u32, 255u32).to_u8() } else { r0 }
+            let cg = if border { 62u8 } else if diag { std.num.min(g0.to_u32() + 14u32, 255u32).to_u8() } else { g0 }
+            let cb = if border { 70u8 } else if diag { std.num.min(b0.to_u32() + 14u32, 255u32).to_u8() } else { b0 }
+            out.push(cr)
+            out.push(cg)
+            out.push(cb)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+/// Decodes a PNG/JPG texture and scales it to a crisp `size x size` RGBA8 swatch.
+pub fn render_texture_thumb_rgba(bytes: [u8], size: u32) -> Option<Vec<u8>> {
+    let bank = cbrx.render.TextureBank.new()
+    let idx = bank.add_encoded("thumb", bytes)
+    if idx < 0 {
+        return .None
+    }
+    let tex = bank.textures[idx.to_u64()]
+    if tex.width == 0 || tex.height == 0 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64() * size.to_u64() * 4u64)
+    let sw = tex.width.to_u64()
+    let sh = tex.height.to_u64()
+    let d = size.to_u64()
+    for y in 0u64..d {
+        let sy = (y * sh) / d
+        for x in 0u64..d {
+            let sx = (x * sw) / d
+            let si = (sy * sw + sx) * 4u64
+            if si + 3u64 < tex.rgba.len() {
+                out.push(tex.rgba[si])
+                out.push(tex.rgba[si + 1u64])
+                out.push(tex.rgba[si + 2u64])
+                out.push(255u8)
+            } else {
+                out.push(44u8)
+                out.push(46u8)
+                out.push(52u8)
+                out.push(255u8)
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Renders a real studio-lit 3D isometric preview of a decoded `.b3d` prop mesh.
+pub fn render_prop_thumb_rgba(
+    mesh: cbrx.formats.B3dMesh,
+    textures: cbrx.render.TextureBank,
+    size: u32,
+) -> Vec<u8> {
+    if mesh.surfaces.is_empty() {
+        return make_fallback_thumb_rgba(44u8, 48u8, 56u8, size)
+    }
+    let bounds = mesh.bounds
+    let center = if bounds.is_empty() { cbrx.math.Vec3.zero() } else { bounds.center() }
+    let bsz = if bounds.is_empty() { cbrx.math.Vec3.new(32.0, 32.0, 32.0) } else { bounds.size() }
+    let max_dim = std.f64.max(bsz.x, std.f64.max(bsz.y, bsz.z))
+    if max_dim < 0.0001 {
+        return make_fallback_thumb_rgba(44u8, 48u8, 56u8, size)
+    }
+
+    // Normalize prop so it always fits tightly around origin with radius ~ 100 units.
+    let norm_scale = 120.0 / max_dim
+    let surfs: Vec<cbrx.schema.RawSurface> = Vec.with_capacity(mesh.surfaces.len())
+    for s in mesh.surfaces {
+        let verts: Vec<cbrx.schema.RawVertex> = Vec.with_capacity(s.vertices.len())
+        for v in s.vertices {
+            let p = v.pos.sub(center).scale(norm_scale)
+            verts.push(cbrx.schema.RawVertex {
+                pos: p,
+                uv: v.uv,
+                normal: v.normal,
+            })
+        }
+        surfs.push(cbrx.schema.RawSurface {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            texture: s.texture.clone(),
+            alpha: s.alpha,
+            collision: false,
+            vertices: verts,
+            indices: s.indices.clone(),
+        })
+    }
+
+    // Studio document with warm key light + cool fill light so 3D form pops cleanly.
+    let doc = cbrx.schema.RoomDocument.new("thumb", .Lcz, .Custom)
+    doc.ceiling_height = 400.0
+    doc.entities.push(cbrx.schema.Entity {
+        id: "key_l",
+        name: "key",
+        pos: cbrx.math.Vec3.new(200.0, 240.0, -220.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 1200.0,
+            color: cbrx.math.ColorRgb.new(255.0, 248.0, 238.0),
+            intensity: 1.45,
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "fill_l",
+        name: "fill",
+        pos: cbrx.math.Vec3.new(-220.0, 120.0, 180.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 1200.0,
+            color: cbrx.math.ColorRgb.new(175.0, 200.0, 240.0),
+            intensity: 0.95,
+        }),
+    })
+    doc.entities.push(cbrx.schema.Entity {
+        id: "rim_l",
+        name: "rim",
+        pos: cbrx.math.Vec3.new(0.0, -180.0, -160.0),
+        kind: .Light(cbrx.schema.PointLightData {
+            range: 900.0,
+            color: cbrx.math.ColorRgb.new(180.0, 188.0, 204.0),
+            intensity: 0.65,
+        }),
+    })
+
+    let cam = cbrx.render.Camera.perspective(
+        cbrx.math.Vec3.new(148.0, 108.0, -182.0),
+        cbrx.math.Vec3.zero(),
+        42.0,
+    )
+    let ov = cbrx.render.ViewportOverlays {
+        show_grid: false,
+        show_doorways: false,
+        show_gizmos: false,
+    }
+    let fb = cbrx.render.render_view_textured(doc, cam, size, size, .Lit, textures, surfs, ov)
+    fb.rgba
+}
+
+/// Renders a real elevated preview thumbnail of a `.rmesh` room document.
+pub fn render_room_thumb_rgba(
+    doc: cbrx.schema.RoomDocument,
+    textures: cbrx.render.TextureBank,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let bb = cbrx.csg.document_aabb(doc)
+    let center = if bb.is_empty() { cbrx.math.Vec3.new(0.0, 128.0, 0.0) } else { bb.center() }
+    let sz = if bb.is_empty() { cbrx.math.Vec3.new(512.0, 384.0, 512.0) } else { bb.size() }
+    let span = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
+    let dist = std.f64.clamp(span * 0.9, 260.0, 2200.0)
+    let cam = cbrx.render.Camera.perspective(
+        cbrx.math.Vec3.new(center.x + dist * 0.65, center.y + dist * 0.48, center.z - dist * 0.65),
+        center,
+        62.0,
+    )
+    let ov = cbrx.render.ViewportOverlays {
+        show_grid: false,
+        show_doorways: true,
+        show_gizmos: false,
+    }
+    let fb = cbrx.render.render_view_textured(doc, cam, w, h, .Lit, textures, [], ov)
+    fb.rgba
+}
