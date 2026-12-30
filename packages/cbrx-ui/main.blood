@@ -171,14 +171,8 @@ priv fn msg_viewport_input(move ev: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
-priv fn msg_lib_grid_input(move ev: ui.InputEvent) -> ui.Reply<Msg> {
-    match ev.kind {
-        .Down { .. } => .Send(.LibraryGridInput(move ev))
-        .Move => .Send(.LibraryGridInput(move ev))
-        .Up { .. } => .Send(.LibraryGridInput(move ev))
-        .Cancel => .Send(.LibraryGridInput(move ev))
-        _ => .Pass
-    }
+priv fn msg_lib_grid_drag(ev: ui.DragEvent) -> Option<Msg> {
+    .Some(.LibraryGridDrag(ev))
 }
 
 priv fn draw_top_bar(s: AppState, mut v: ui.View<Msg>) {
@@ -826,7 +820,7 @@ priv fn draw_library_drawer(s: AppState, mut v: ui.View<Msg>) {
                     let visible = end - start
                     let rows = (visible + cols - 1u64) / cols
                     v.col("lib_grid", ui.Box { w: .Fill, h: .Hug, gap: LIB_CARD_GAP }, { mut v =>
-                        v.on_input(msg_lib_grid_input)
+                        v.on_drag(msg_lib_grid_drag)
                         for r in 0u64..rows {
                             v.row("gr_${r}", ui.Box { w: .Fill, h: .Hug, gap: LIB_CARD_GAP }, { mut v =>
                                 for c in 0u64..cols {
@@ -1034,10 +1028,13 @@ priv fn draw_win(_id: u32, s: AppState, mut v: ui.View<Msg>) {
 priv fn upload_dirty_images(mut r: ui.app.Runner<u32, Msg>, mut s: AppState) needs { ui.WindowHost, std.sys.Fs } {
     let changed = false
 
-    // 1. Live 3D viewport upload (works natively on Windows D3D12 without ExternalTex cap!).
+    // 1. Live 3D viewport upload at crisp 1:1 native viewport resolution (0.55x while dragging/flying).
     if s.vp_dirty {
-        let rw: u32 = if s.vp_interactive { 420u32 } else { 640u32 }
-        let rh: u32 = if s.vp_interactive { 260u32 } else { 400u32 }
+        let scale = if s.vp_interactive { 0.55 } else { 1.0 }
+        let max_w: f64 = if s.vp_interactive { 720.0 } else { 1280.0 }
+        let max_h: f64 = if s.vp_interactive { 480.0 } else { 900.0 }
+        let rw = std.f64.clamp(std.f64.round(s.vp_w.to_f64() * scale), 320.0, max_w).to_u32()
+        let rh = std.f64.clamp(std.f64.round(s.vp_h.to_f64() * scale), 200.0, max_h).to_u32()
         let fb = render_viewport_frame(s, rw, rh)
         let _ok = r.with_window(0u32, { mut win =>
             if s.vp_image_id.is_none() {

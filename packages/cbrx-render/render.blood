@@ -665,17 +665,17 @@ priv fn shade_pixel(
                 }
                 (hemi, cbrx.math.Vec3.new(headlamp, headlamp, headlamp))
             } else {
-                let base_amb = 0.14 + 0.08 * (0.5 + 0.5 * normal.dot(key_dir))
+                let base_amb = 0.22 + 0.14 * (0.5 + 0.5 * normal.dot(key_dir))
                 let (d, _) = evaluate_lighting(world_pos, normal, lights)
                 (base_amb, d)
             }
-            // Soft shoulder tone-mapping preserves highlight detail without flat clamping.
-            let lin_r = albedo.x * (amb + direct.x * 1.15)
-            let lin_g = albedo.y * (amb + direct.y * 1.15)
-            let lin_b = albedo.z * (amb + direct.z * 1.15)
-            let out_r = lin_r / (1.0 + lin_r * 0.22)
-            let out_g = lin_g / (1.0 + lin_g * 0.22)
-            let out_b = lin_b / (1.0 + lin_b * 0.22)
+            // Soft shoulder tone-mapping preserves highlight detail while keeping dark CB2 floors readable.
+            let lin_r = albedo.x * (amb + direct.x * 1.2)
+            let lin_g = albedo.y * (amb + direct.y * 1.2)
+            let lin_b = albedo.z * (amb + direct.z * 1.2)
+            let out_r = lin_r / (1.0 + lin_r * 0.20)
+            let out_g = lin_g / (1.0 + lin_g * 0.20)
+            let out_b = lin_b / (1.0 + lin_b * 0.20)
             ColorU8 {
                 r: f64_to_u8_channel(out_r),
                 g: f64_to_u8_channel(out_g),
@@ -747,6 +747,7 @@ priv fn rasterize_clipped_tri(
     let uv1 = v1.uv.scale(w1)
     let uv2 = v2.uv.scale(w2)
     let face_n = v0.normal
+    let smooth_n = v0.normal.dot(v1.normal) < 0.999 || v0.normal.dot(v2.normal) < 0.999
 
     let width_u64 = fb.width.to_u64()
     let py = min_y
@@ -800,7 +801,16 @@ priv fn rasterize_clipped_tri(
                         )
                     }
 
-                    let col = shade_pixel(pass, style, world_pos, face_n, uv, lights, textures, basis.pos)
+                    let interp_n = if smooth_n {
+                        cbrx.math.Vec3.new(
+                            b0 * v0.normal.x + b1 * v1.normal.x + b2 * v2.normal.x,
+                            b0 * v0.normal.y + b1 * v1.normal.y + b2 * v2.normal.y,
+                            b0 * v0.normal.z + b1 * v1.normal.z + b2 * v2.normal.z,
+                        ).normalize()
+                    } else {
+                        face_n
+                    }
+                    let col = shade_pixel(pass, style, world_pos, interp_n, uv, lights, textures, basis.pos)
                     let rgba_idx = pidx * 4
                     if style.alpha && pass == .Lit {
                         let a = col.a.to_f64() / 255.0

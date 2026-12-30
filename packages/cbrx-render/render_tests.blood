@@ -480,13 +480,13 @@ test "texture bank add_encoded decodes real png and downsamples oversized textur
         assert c.x > 0.80 && c.y < 0.25 && c.z > 0.70
     }
 
-    // Oversized 512x512 PNG should be downsampled to <= 256x256.
-    let fb_big = Framebuffer.new(512, 512, 48, 200, 96)
+    // Oversized 1024x1024 PNG should be downsampled to <= 512x512.
+    let fb_big = Framebuffer.new(1024, 1024, 48, 200, 96)
     let png_big = encode_png(fb_big)?
     let idx_big = bank.add_encoded("GFX\\map\\HugeWall.PNG", png_big)
     assert idx_big == 1
-    assert bank.textures[1].width == 256
-    assert bank.textures[1].height == 256
+    assert bank.textures[1].width == 512
+    assert bank.textures[1].height == 512
     let sampled_big = bank.sample_rgb(idx_big, cbrx.math.Vec2.new(0.3, 0.7))
     assert sampled_big is .Some(_)
     if sampled_big is .Some(c) {

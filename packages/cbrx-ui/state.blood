@@ -151,7 +151,7 @@ pub enum Msg {
     ResetCamera
     FocusCamera
     ViewportInput(ui.InputEvent)
-    LibraryGridInput(ui.InputEvent)
+    LibraryGridDrag(ui.DragEvent)
     HandleEscape
 
     InspectAuditIssue(u64)
@@ -747,22 +747,22 @@ pub fn build_item_thumb_rgba(mut s: AppState, item: LibraryCardItem) -> (Vec<u8>
                 let idx = find_cached_prop_idx(s.prop_cache, key)
                 if idx >= 0 {
                     let mesh = s.prop_cache[idx.to_u64()].mesh
-                    let pixels = render_prop_thumb_rgba(mesh, s.texture_bank, 72u32)
-                    return (pixels, 72u32, 72u32, false)
+                    let pixels = render_prop_thumb_rgba(mesh, s.texture_bank, 88u32)
+                    return (pixels, 88u32, 88u32, false)
                 }
             }
-            (make_fallback_thumb_rgba(52u8, 56u8, 66u8, 72u32), 72u32, 72u32, true)
+            (make_fallback_thumb_rgba(52u8, 56u8, 66u8, 88u32), 88u32, 88u32, true)
         }
         .Texture => {
             let bytes = std.sys.Fs.read(item.full_path) catch {
                 std.sys.IoError { .. } => {
-                    return (make_fallback_thumb_rgba(48u8, 50u8, 58u8, 64u32), 64u32, 64u32, true)
+                    return (make_fallback_thumb_rgba(48u8, 50u8, 58u8, 80u32), 80u32, 80u32, true)
                 }
             }
-            if render_texture_thumb_rgba(bytes, 64u32) is .Some(pixels) {
-                return (pixels, 64u32, 64u32, false)
+            if render_texture_thumb_rgba(bytes, 80u32) is .Some(pixels) {
+                return (pixels, 80u32, 80u32, false)
             }
-            (make_fallback_thumb_rgba(48u8, 50u8, 58u8, 64u32), 64u32, 64u32, true)
+            (make_fallback_thumb_rgba(48u8, 50u8, 58u8, 80u32), 80u32, 80u32, true)
         }
         .Room => {
             let bytes = std.sys.Fs.read(item.full_path) catch {
@@ -1738,16 +1738,22 @@ priv fn handle_viewport_input(mut s: AppState, move ev: ui.InputEvent) {
     }
 }
 
-priv fn handle_library_grid_input(mut s: AppState, move ev: ui.InputEvent) needs { std.sys.Fs } {
+priv fn handle_library_grid_drag(mut s: AppState, move ev: ui.DragEvent) needs { std.sys.Fs } {
     match ev.kind {
-        .Down { button, clicks: _ } => {
-            if button != .Left { return }
+        .Start => {
             let items = build_filtered_library_items(s)
             let start = s.library_page * LIB_PAGE_SIZE
             if start >= items.len() { return }
-            let cols = if s.last_lib_cols > 0 { s.last_lib_cols } else { 5u64 }
-            let lx = ev.x - ev.rect.x
-            let ly = ev.y - ev.rect.y
+            let cols = if ev.rect.w > 100.0 {
+                let cf = std.f64.floor((ev.rect.w.to_f64() + LIB_CARD_GAP.to_f64()) / (LIB_CARD_W + LIB_CARD_GAP).to_f64())
+                if cf < 1.0 { 1u64 } else { std.num.min(cf.to_u64(), 12u64) }
+            } else if s.last_lib_cols > 0 {
+                s.last_lib_cols
+            } else {
+                5u64
+            }
+            let lx = ev.start_x - ev.rect.x
+            let ly = ev.start_y - ev.rect.y
             if lx < 0.0 || ly < 0.0 { return }
             let stride_x = (LIB_CARD_W + LIB_CARD_GAP).to_f64()
             let stride_y = (LIB_CARD_H + LIB_CARD_GAP).to_f64()
@@ -1765,22 +1771,23 @@ priv fn handle_library_grid_input(mut s: AppState, move ev: ui.InputEvent) needs
             s.drag_full_path = item.full_path.clone()
             s.drag_rel_path = item.rel_path.clone()
             s.drag_thumb_id = lookup_thumb_id(s, item.thumb_key)
-            s.drag_start_x = ev.x
-            s.drag_start_y = ev.y
+            s.drag_start_x = ev.start_x
+            s.drag_start_y = ev.start_y
             s.drag_x = ev.x
             s.drag_y = ev.y
+            s.status = tr(s.lang, "Тяните во вьюпорт: ${item.name}", "Drag to viewport: ${item.name}")
         }
         .Move => {
             if !s.drag_armed { return }
             s.drag_x = ev.x
             s.drag_y = ev.y
             let dist = std.f32.abs(ev.x - s.drag_start_x) + std.f32.abs(ev.y - s.drag_start_y)
-            if dist >= 6.0 {
+            if dist >= 5.0 {
                 s.drag_active = true
             }
         }
-        .Up { button } => {
-            if button != .Left || !s.drag_armed { return }
+        .End => {
+            if !s.drag_armed { return }
             let was_drag = s.drag_active
             let kind = s.drag_kind
             let name = s.drag_name.clone()
@@ -1810,16 +1817,17 @@ priv fn handle_library_grid_input(mut s: AppState, move ev: ui.InputEvent) needs
                             } else {
                                 let _ = ensure_texture_loaded(mut s, rel_path)
                                 s.tex_edit_input = basename_of(rel_path)
-                                s.status = tr(s.lang, "Перетащите текстуру на стену или выберите объект", "Drop texture onto a wall/surface or select an object")
+                                s.status = tr(s.lang, "Отпустите текстуру на стену/пол", "Drop texture onto a wall/floor")
                             }
                         }
                         .Room => {
                             load_room_file(mut s, full_path)
                         }
                     }
+                } else {
+                    s.status = tr(s.lang, "Отменено (отпущено вне вьюпорта)", "Canceled (dropped outside viewport)")
                 }
             } else {
-                // Single click fallback (quick spawn / apply / open).
                 match kind {
                     .Prop => {
                         let (hit_pos, _) = pick_world_surface_hit(s.session.doc, s.camera, (s.vp_w * 0.5).to_f64(), (s.vp_h * 0.62).to_f64(), s.vp_w.to_f64(), s.vp_h.to_f64())
@@ -1832,7 +1840,7 @@ priv fn handle_library_grid_input(mut s: AppState, move ev: ui.InputEvent) needs
                             let tid = s.selected_id.clone()
                             apply_texture_to_id(mut s, tid, rel_path)
                         } else {
-                            s.status = tr(s.lang, "Текстура загружена: ${basename_of(rel_path)} (перетащите во вьюпорт)", "Loaded: ${basename_of(rel_path)} (drag into viewport)")
+                            s.status = tr(s.lang, "Загружено: ${basename_of(rel_path)} (перетащите на стену)", "Loaded: ${basename_of(rel_path)} (drag onto a wall)")
                         }
                     }
                     .Room => {
@@ -1846,7 +1854,6 @@ priv fn handle_library_grid_input(mut s: AppState, move ev: ui.InputEvent) needs
             s.drag_active = false
             s.drag_thumb_id = ui.ImageId.none()
         }
-        _ => {}
     }
 }
 
@@ -2329,7 +2336,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) needs { std.sys.Env, std.sys.Fs
         .ResetCamera => { frame_document_camera(mut s); s.vp_dirty = true }
         .FocusCamera => { focus_selected_or_room(mut s) }
         .ViewportInput(ev) => { handle_viewport_input(mut s, move ev) }
-        .LibraryGridInput(ev) => { handle_library_grid_input(mut s, move ev) }
+        .LibraryGridDrag(ev) => { handle_library_grid_drag(mut s, move ev) }
         .HandleEscape => {
             if s.show_splash { s.show_splash = false; s.vp_dirty = true }
             else if s.drag_active || s.drag_armed { s.drag_active = false; s.drag_armed = false }

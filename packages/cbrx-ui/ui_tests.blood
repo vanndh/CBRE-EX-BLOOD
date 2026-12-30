@@ -123,29 +123,33 @@ test "drag prop from library into viewport aligns to surface and supports duplic
             return
         }
         let ent_before = s.session.doc.entities.len()
-        // Arm drag on first Library card (col 0, row 0).
-        apply_msg(mut s, .LibraryGridInput(ui.InputEvent {
-            kind: .Down { button: .Left, clicks: 1u32 },
+        // Arm drag on first Library card (col 0, row 0) via ui.DragEvent.
+        let lib_rect = ui.Rect.new(200.0, 660.0, 900.0, 200.0)
+        apply_msg(mut s, .LibraryGridDrag(ui.DragEvent {
+            kind: .Start,
             x: 240.0, y: 700.0,
-            rect: ui.Rect.new(200.0, 660.0, 900.0, 200.0),
-            mods: ui.Mods {}, time_ns: 0u64,
+            start_x: 240.0, start_y: 700.0,
+            dx: 0.0, dy: 0.0,
+            rect: lib_rect,
         }))
         assert s.drag_armed
         // Move straight into the 3D viewport rect.
         let drop_x = s.vp_rect.x + s.vp_rect.w * 0.5
         let drop_y = s.vp_rect.y + s.vp_rect.h * 0.6
-        apply_msg(mut s, .LibraryGridInput(ui.InputEvent {
+        apply_msg(mut s, .LibraryGridDrag(ui.DragEvent {
             kind: .Move,
             x: drop_x, y: drop_y,
-            rect: ui.Rect.new(200.0, 660.0, 900.0, 200.0),
-            mods: ui.Mods {}, time_ns: 1u64,
+            start_x: 240.0, start_y: 700.0,
+            dx: drop_x - 240.0, dy: drop_y - 700.0,
+            rect: lib_rect,
         }))
         assert s.drag_active
-        apply_msg(mut s, .LibraryGridInput(ui.InputEvent {
-            kind: .Up { button: .Left },
+        apply_msg(mut s, .LibraryGridDrag(ui.DragEvent {
+            kind: .End,
             x: drop_x, y: drop_y,
-            rect: ui.Rect.new(200.0, 660.0, 900.0, 200.0),
-            mods: ui.Mods {}, time_ns: 2u64,
+            start_x: 240.0, start_y: 700.0,
+            dx: drop_x - 240.0, dy: drop_y - 700.0,
+            rect: lib_rect,
         }))
         assert !s.drag_active
         assert s.session.doc.entities.len() == ent_before + 1
