@@ -1,714 +1,256 @@
 namespace cbrx.ui
 
-@derive(Copy)
-priv struct VpRect {
-    x: f32
-    y: f32
-    w: f32
-    h: f32
+/// Orbit + Fly 3D camera rig in Y-up Left-Handed CB2 coordinates.
+@derive(Show)
+pub struct CameraRig {
+    pub pos: cbrx.math.Vec3
+    pub target: cbrx.math.Vec3
+    pub yaw_deg: f64
+    pub pitch_deg: f64
+    pub distance: f64
+    pub fov_deg: f64
 }
 
-priv struct VpCam {
-    pos: cbrx.math.Vec3
-    right: cbrx.math.Vec3
-    up: cbrx.math.Vec3
-    forward: cbrx.math.Vec3
-    rect: VpRect
-    tan_half_x: f64
-    tan_half_y: f64
+pub fn CameraRig.default_room() -> CameraRig {
+    let rig = CameraRig {
+        pos: cbrx.math.Vec3.new(0.0, 220.0, -560.0),
+        target: cbrx.math.Vec3.new(0.0, 128.0, 0.0),
+        yaw_deg: 24.0,
+        pitch_deg: -14.0,
+        distance: 620.0,
+        fov_deg: 72.0,
+    }
+    rig.sync_pos_from_orbit()
+    rig
 }
 
-@derive(Copy)
-priv struct DepthTri {
-    a: ui.canvas.Pt
-    b: ui.canvas.Pt
-    p: ui.canvas.Pt
-    depth: f64
-    color: ui.Color
+pub fn CameraRig.forward(rig: CameraRig) -> cbrx.math.Vec3 {
+    let yaw = cbrx.math.deg_to_rad(rig.yaw_deg)
+    let pitch = cbrx.math.deg_to_rad(rig.pitch_deg)
+    let cp = std.f64.cos(pitch)
+    cbrx.math.Vec3.new(
+        std.f64.sin(yaw) * cp,
+        std.f64.sin(pitch),
+        std.f64.cos(yaw) * cp,
+    ).normalize()
 }
 
-@derive(Copy)
-priv struct WireEdge {
-    a: ui.canvas.Pt
-    b: ui.canvas.Pt
-    selected: bool
+pub fn CameraRig.right(rig: CameraRig) -> cbrx.math.Vec3 {
+    let fwd = rig.forward()
+    let r = cbrx.math.Vec3.unit_y().cross(fwd)
+    if r.len_sq() < 0.0001 {
+        return cbrx.math.Vec3.unit_x()
+    }
+    r.normalize()
 }
 
-priv fn cmp_depth_tri(a: DepthTri, b: DepthTri) -> Ordering {
-    if a.depth > b.depth {
-        Ordering.Less
-    } else if a.depth < b.depth {
-        Ordering.Greater
-    } else {
-        Ordering.Equal
+pub fn CameraRig.up(rig: CameraRig) -> cbrx.math.Vec3 {
+    rig.forward().cross(rig.right()).normalize()
+}
+
+pub fn CameraRig.sync_pos_from_orbit(mut rig: CameraRig) {
+    let fwd = rig.forward()
+    rig.pos = rig.target.sub(fwd.scale(rig.distance))
+}
+
+pub fn CameraRig.sync_target_from_fly(mut rig: CameraRig) {
+    let fwd = rig.forward()
+    rig.target = rig.pos.add(fwd.scale(rig.distance))
+}
+
+pub fn CameraRig.orbit(mut rig: CameraRig, dx_px: f64, dy_px: f64) {
+    rig.yaw_deg += dx_px * 0.42
+    rig.pitch_deg = std.f64.clamp(rig.pitch_deg - dy_px * 0.35, -85.0, 85.0)
+    rig.sync_pos_from_orbit()
+}
+
+pub fn CameraRig.look(mut rig: CameraRig, dx_px: f64, dy_px: f64) {
+    rig.yaw_deg += dx_px * 0.35
+    rig.pitch_deg = std.f64.clamp(rig.pitch_deg - dy_px * 0.30, -85.0, 85.0)
+    rig.sync_target_from_fly()
+}
+
+pub fn CameraRig.pan(mut rig: CameraRig, dx_px: f64, dy_px: f64) {
+    let speed = std.f64.max(rig.distance * 0.0022, 0.8)
+    let r = rig.right()
+    let u = rig.up()
+    let delta = r.scale(-dx_px * speed).add(u.scale(dy_px * speed))
+    rig.pos = rig.pos.add(delta)
+    rig.target = rig.target.add(delta)
+}
+
+pub fn CameraRig.zoom(mut rig: CameraRig, wheel_dy: f64) {
+    let factor = if wheel_dy > 0.0 { 0.86 } else { 1.16 }
+    rig.distance = std.f64.clamp(rig.distance * factor, 48.0, 3400.0)
+    rig.sync_pos_from_orbit()
+}
+
+pub fn CameraRig.fly_move(mut rig: CameraRig, forward_amt: f64, right_amt: f64, up_amt: f64) {
+    let fwd = rig.forward()
+    let r = rig.right()
+    let delta = fwd.scale(forward_amt)
+        .add(r.scale(right_amt))
+        .add(cbrx.math.Vec3.new(0.0, up_amt, 0.0))
+    rig.pos = rig.pos.add(delta)
+    rig.target = rig.target.add(delta)
+}
+
+pub fn CameraRig.focus_point(mut rig: CameraRig, target: cbrx.math.Vec3, dist: f64) {
+    rig.target = target
+    rig.distance = std.f64.clamp(dist, 96.0, 2200.0)
+    rig.sync_pos_from_orbit()
+}
+
+pub fn CameraRig.set_pose(mut rig: CameraRig, pos: cbrx.math.Vec3, target: cbrx.math.Vec3) {
+    rig.pos = pos
+    rig.target = target
+    let d = target.sub(pos)
+    let len = d.len()
+    if len > 0.001 {
+        rig.distance = std.f64.clamp(len, 48.0, 3400.0)
+        let dir = d.scale(1.0 / len)
+        rig.pitch_deg = std.f64.clamp(cbrx.math.rad_to_deg(std.f64.asin(std.f64.clamp(dir.y, -1.0, 1.0))), -85.0, 85.0)
+        rig.yaw_deg = cbrx.math.rad_to_deg(std.f64.atan2(dir.x, dir.z))
     }
 }
 
-priv fn make_vp_cam(pos: cbrx.math.Vec3, target: cbrx.math.Vec3, rect: VpRect) -> VpCam {
-    let raw_fwd = target.sub(pos)
-    let forward = if raw_fwd.len_sq() > 0.0001 {
-        raw_fwd.normalize()
-    } else {
-        cbrx.math.Vec3.unit_z()
-    }
-    let up_ref = if std.f64.abs(forward.y) > 0.96 {
-        cbrx.math.Vec3.unit_z()
-    } else {
-        cbrx.math.Vec3.unit_y()
-    }
-    let right = up_ref.cross(forward).normalize()
-    let up = forward.cross(right).normalize()
-    let aspect = if rect.h > 1.0 { rect.w.to_f64() / rect.h.to_f64() } else { 1.5 }
-    let tan_half_y = std.f64.tan(cbrx.math.deg_to_rad(32.0))
-    let tan_half_x = tan_half_y * aspect
-    VpCam { pos, right, up, forward, rect, tan_half_x, tan_half_y }
+pub fn CameraRig.to_render_camera(rig: CameraRig) -> cbrx.render.Camera {
+    cbrx.render.Camera.perspective(rig.pos, rig.target, rig.fov_deg)
 }
 
-priv fn project_3d(cam: VpCam, world: cbrx.math.Vec3) -> Option<(ui.canvas.Pt, f64)> {
-    let d = world.sub(cam.pos)
-    let z = d.dot(cam.forward)
-    if z <= 12.0 {
-        return .None
-    }
-    let x = d.dot(cam.right)
-    let y = d.dot(cam.up)
-    let ndc_x = x / (z * cam.tan_half_x)
-    let ndc_y = y / (z * cam.tan_half_y)
-    if ndc_x < -2.4 || ndc_x > 2.4 || ndc_y < -2.4 || ndc_y > 2.4 {
-        return .None
-    }
-    let sx = cam.rect.x + ((ndc_x * 0.5 + 0.5) * cam.rect.w.to_f64()).to_f32()
-    let sy = cam.rect.y + ((0.5 - ndc_y * 0.5) * cam.rect.h.to_f64()).to_f32()
-    .Some((ui.canvas.Pt.new(sx, sy), z))
+/// Computes a world-space picking ray from a local pixel coordinate inside `[0..vp_w] x [0..vp_h]`.
+pub fn camera_screen_ray(
+    rig: CameraRig,
+    local_x: f64,
+    local_y: f64,
+    vp_w: f64,
+    vp_h: f64,
+) -> cbrx.math.Ray {
+    let w = std.f64.max(vp_w, 1.0)
+    let h = std.f64.max(vp_h, 1.0)
+    let ndc_x = (local_x / w) * 2.0 - 1.0
+    let ndc_y = 1.0 - (local_y / h) * 2.0
+    let tan_half_y = std.f64.tan(cbrx.math.deg_to_rad(rig.fov_deg) * 0.5)
+    let tan_half_x = tan_half_y * (w / h)
+    let fwd = rig.forward()
+    let right = rig.right()
+    let up = rig.up()
+    let dir = fwd
+        .add(right.scale(ndc_x * tan_half_x))
+        .add(up.scale(ndc_y * tan_half_y))
+        .normalize()
+    cbrx.math.Ray { origin: rig.pos, dir }
 }
 
-priv fn stroke_s(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
-    ui.canvas.StrokeStyle { width, ink }
+/// Cached decoded Blitz3D `.b3d` prop entry.
+@derive(Show)
+pub struct CachedPropMesh {
+    pub key_lower: str
+    pub mesh: cbrx.formats.B3dMesh
 }
 
-priv fn draw_line_capped(
-    mut c: ui.canvas.Ctx,
-    a: ui.canvas.Pt,
-    b: ui.canvas.Pt,
-    st: ui.canvas.StrokeStyle,
-    limit: u64,
+priv fn rotate_euler_deg(v: cbrx.math.Vec3, rot_deg: cbrx.math.Vec3) -> cbrx.math.Vec3 {
+    let px = cbrx.math.deg_to_rad(rot_deg.x)
+    let py = cbrx.math.deg_to_rad(rot_deg.y)
+    let pz = cbrx.math.deg_to_rad(rot_deg.z)
+
+    // Pitch (X)
+    let cx = std.f64.cos(px)
+    let sx = std.f64.sin(px)
+    let y1 = v.y * cx - v.z * sx
+    let z1 = v.y * sx + v.z * cx
+    let x1 = v.x
+
+    // Yaw (Y)
+    let cy = std.f64.cos(py)
+    let sy = std.f64.sin(py)
+    let x2 = x1 * cy + z1 * sy
+    let z2 = -x1 * sy + z1 * cy
+    let y2 = y1
+
+    // Roll (Z)
+    let cz = std.f64.cos(pz)
+    let sz = std.f64.sin(pz)
+    cbrx.math.Vec3.new(x2 * cz - y2 * sz, x2 * sz + y2 * cz, z2)
+}
+
+/// Transforms a decoded `.b3d` prop mesh into world-space `RawSurface`s for `render_view_textured`.
+pub fn transform_b3d_prop_surfaces(
+    mesh: cbrx.formats.B3dMesh,
+    pos: cbrx.math.Vec3,
+    rot_deg: cbrx.math.Vec3,
+    scale: cbrx.math.Vec3,
+    mut out: Vec<cbrx.schema.RawSurface>,
 ) {
-    if c.len() >= limit { return }
-    c.line(a, b, st)
-}
+    // CB2 props in Blitz3D are authored in room-scale units; scale by 16 if tiny (< 4 units tall).
+    let bsz = mesh.bounds.size()
+    let max_dim = std.f64.max(bsz.x, std.f64.max(bsz.y, bsz.z))
+    let auto_mul = if max_dim > 0.0001 && max_dim < 4.0 { 32.0 } else { 1.0 }
+    let sx = (if std.f64.abs(scale.x) < 0.0001 { 1.0 } else { scale.x }) * auto_mul
+    let sy = (if std.f64.abs(scale.y) < 0.0001 { 1.0 } else { scale.y }) * auto_mul
+    let sz = (if std.f64.abs(scale.z) < 0.0001 { 1.0 } else { scale.z }) * auto_mul
 
-priv fn draw_arc_capped(
-    mut c: ui.canvas.Ctx,
-    center: ui.canvas.Pt,
-    radius: f32,
-    a0: f32,
-    a1: f32,
-    st: ui.canvas.StrokeStyle,
-    limit: u64,
-) {
-    if c.len() >= limit { return }
-    c.arc(center, radius, a0, a1, st)
-}
-
-priv fn draw_line_3d(
-    mut c: ui.canvas.Ctx,
-    cam: VpCam,
-    a: cbrx.math.Vec3,
-    b: cbrx.math.Vec3,
-    st: ui.canvas.StrokeStyle,
-    limit: u64,
-) {
-    if c.len() >= limit { return }
-    let .Some((pa, _)) = project_3d(cam, a) else { return }
-    let .Some((pb, _)) = project_3d(cam, b) else { return }
-    c.line(pa, pb, st)
-}
-
-priv fn draw_box_wire_3d(
-    mut c: ui.canvas.Ctx,
-    cam: VpCam,
-    b: cbrx.math.Aabb,
-    st: ui.canvas.StrokeStyle,
-    limit: u64,
-) {
-    let p000 = cbrx.math.Vec3.new(b.min.x, b.min.y, b.min.z)
-    let p100 = cbrx.math.Vec3.new(b.max.x, b.min.y, b.min.z)
-    let p101 = cbrx.math.Vec3.new(b.max.x, b.min.y, b.max.z)
-    let p001 = cbrx.math.Vec3.new(b.min.x, b.min.y, b.max.z)
-    let p010 = cbrx.math.Vec3.new(b.min.x, b.max.y, b.min.z)
-    let p110 = cbrx.math.Vec3.new(b.max.x, b.max.y, b.min.z)
-    let p111 = cbrx.math.Vec3.new(b.max.x, b.max.y, b.max.z)
-    let p011 = cbrx.math.Vec3.new(b.min.x, b.max.y, b.max.z)
-    draw_line_3d(mut c, cam, p000, p100, st, limit)
-    draw_line_3d(mut c, cam, p100, p101, st, limit)
-    draw_line_3d(mut c, cam, p101, p001, st, limit)
-    draw_line_3d(mut c, cam, p001, p000, st, limit)
-    draw_line_3d(mut c, cam, p010, p110, st, limit)
-    draw_line_3d(mut c, cam, p110, p111, st, limit)
-    draw_line_3d(mut c, cam, p111, p011, st, limit)
-    draw_line_3d(mut c, cam, p011, p010, st, limit)
-    draw_line_3d(mut c, cam, p000, p010, st, limit)
-    draw_line_3d(mut c, cam, p100, p110, st, limit)
-    draw_line_3d(mut c, cam, p101, p111, st, limit)
-    draw_line_3d(mut c, cam, p001, p011, st, limit)
-}
-
-/// Draw crisp vector letter glyphs in pane corners (`TOP`, `FRONT`, `SIDE`, `3D`).
-priv fn draw_glyph(
-    mut c: ui.canvas.Ctx,
-    ch: u8,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    st: ui.canvas.StrokeStyle,
-    limit: u64,
-) {
-    let mid_x = x + w * 0.5
-    let mid_y = y + h * 0.5
-    let r_x = x + w
-    let b_y = y + h
-    let tau: f32 = 6.2831853
-    let half_pi: f32 = 1.5707963
-
-    if ch == 84u8 {
-        // 'T'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(r_x, y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(mid_x, y), ui.canvas.Pt.new(mid_x, b_y), st, limit)
-    } else if ch == 79u8 {
-        // 'O'
-        draw_arc_capped(mut c, ui.canvas.Pt.new(mid_x, mid_y), w * 0.5, 0.0, tau, st, limit)
-    } else if ch == 80u8 {
-        // 'P'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, b_y), st, limit)
-        draw_arc_capped(mut c, ui.canvas.Pt.new(x + w * 0.35, y + h * 0.27), h * 0.27, -half_pi, half_pi, st, limit)
-    } else if ch == 70u8 {
-        // 'F'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, b_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(r_x, y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, mid_y), ui.canvas.Pt.new(x + w * 0.8, mid_y), st, limit)
-    } else if ch == 82u8 {
-        // 'R'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, b_y), st, limit)
-        draw_arc_capped(mut c, ui.canvas.Pt.new(x + w * 0.35, y + h * 0.27), h * 0.27, -half_pi, half_pi, st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x + w * 0.35, mid_y), ui.canvas.Pt.new(r_x, b_y), st, limit)
-    } else if ch == 78u8 {
-        // 'N'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, b_y), ui.canvas.Pt.new(x, y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(r_x, b_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(r_x, b_y), ui.canvas.Pt.new(r_x, y), st, limit)
-    } else if ch == 83u8 {
-        // 'S'
-        draw_line_capped(mut c, ui.canvas.Pt.new(r_x, y), ui.canvas.Pt.new(x, y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, mid_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, mid_y), ui.canvas.Pt.new(r_x, mid_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(r_x, mid_y), ui.canvas.Pt.new(r_x, b_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(r_x, b_y), ui.canvas.Pt.new(x, b_y), st, limit)
-    } else if ch == 73u8 {
-        // 'I'
-        draw_line_capped(mut c, ui.canvas.Pt.new(mid_x, y), ui.canvas.Pt.new(mid_x, b_y), st, limit)
-    } else if ch == 68u8 {
-        // 'D'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, b_y), st, limit)
-        draw_arc_capped(mut c, ui.canvas.Pt.new(x + w * 0.25, mid_y), h * 0.5, -half_pi, half_pi, st, limit)
-    } else if ch == 69u8 {
-        // 'E'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, b_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(r_x, y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, mid_y), ui.canvas.Pt.new(x + w * 0.8, mid_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, b_y), ui.canvas.Pt.new(r_x, b_y), st, limit)
-    } else if ch == 51u8 {
-        // '3'
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(r_x, y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(r_x, y), ui.canvas.Pt.new(r_x, b_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x + w * 0.2, mid_y), ui.canvas.Pt.new(r_x, mid_y), st, limit)
-        draw_line_capped(mut c, ui.canvas.Pt.new(x, b_y), ui.canvas.Pt.new(r_x, b_y), st, limit)
-    }
-}
-
-priv fn draw_pane_label(
-    mut c: ui.canvas.Ctx,
-    rect: VpRect,
-    label: str,
-    ink: ui.Color,
-    limit: u64,
-) {
-    let st = stroke_s(ink, 1.35)
-    let gw: f32 = 5.5
-    let gh: f32 = 8.0
-    let gap: f32 = 3.0
-    let x: f32 = rect.x + 8.0
-    let y: f32 = rect.y + 8.0
-    for i in 0u64..label.len() {
-        draw_glyph(mut c, label.byte(i), x, y, gw, gh, st, limit)
-        x += gw + gap
-    }
-}
-
-priv fn shade_cached_face(
-    shade: ViewShade,
-    face: CachedFace,
-    key_dir: cbrx.math.Vec3,
-    fill_dir: cbrx.math.Vec3,
-    col_light_dir: cbrx.math.Vec3,
-    selected: bool,
-) -> ui.Color {
-    if selected {
-        return ui.Color.srgb(245u8, 168u8, 52u8, 0.94)
-    }
-    let normal = face.normal
-    match shade {
-        .Normals => {
-            let r = std.f64.clamp((normal.x * 0.5 + 0.5) * 255.0, 0.0, 255.0).to_u8()
-            let g = std.f64.clamp((normal.y * 0.5 + 0.5) * 255.0, 0.0, 255.0).to_u8()
-            let b = std.f64.clamp((normal.z * 0.5 + 0.5) * 255.0, 0.0, 255.0).to_u8()
-            ui.Color.srgb(r, g, b, 0.95)
+    for surf in mesh.surfaces {
+        let verts: Vec<cbrx.schema.RawVertex> = Vec.with_capacity(surf.vertices.len())
+        for v in surf.vertices {
+            let sp = cbrx.math.Vec3.new(v.pos.x * sx, v.pos.y * sy, v.pos.z * sz)
+            let rp = rotate_euler_deg(sp, rot_deg).add(pos)
+            let rn = rotate_euler_deg(v.normal, rot_deg).normalize()
+            verts.push(cbrx.schema.RawVertex {
+                pos: rp,
+                uv: v.uv,
+                normal: rn,
+            })
         }
-        .Collision => {
-            let k = 0.42 + 0.58 * std.f64.max(0.0, normal.dot(col_light_dir))
-            let r = std.f64.clamp(38.0 * k, 0.0, 255.0).to_u8()
-            let g = std.f64.clamp(192.0 * k, 0.0, 255.0).to_u8()
-            let b = std.f64.clamp(196.0 * k, 0.0, 255.0).to_u8()
-            ui.Color.srgb(r, g, b, 0.88)
-        }
-        .Wireframe => ui.Color.srgb(120u8, 198u8, 232u8, 0.14)
-        .Lit => {
-            let ndl = std.f64.max(0.0, normal.dot(key_dir))
-            let ndf = std.f64.max(0.0, normal.dot(fill_dir))
-            let lum = 0.28 + 0.62 * ndl + 0.18 * ndf
-            let r = std.f64.clamp(face.base_r.to_f64() * lum, 0.0, 255.0).to_u8()
-            let g = std.f64.clamp(face.base_g.to_f64() * lum, 0.0, 255.0).to_u8()
-            let b = std.f64.clamp(face.base_b.to_f64() * lum, 0.0, 255.0).to_u8()
-            let alpha: f32 = if face.is_alpha { 0.55 } else { 0.96 }
-            ui.Color.srgb(r, g, b, alpha)
-        }
+        out.push(cbrx.schema.RawSurface {
+            id: surf.id.clone(),
+            name: surf.name.clone(),
+            texture: surf.texture.clone(),
+            alpha: surf.alpha,
+            collision: surf.collision,
+            vertices: verts,
+            indices: surf.indices.clone(),
+        })
     }
 }
 
-priv fn draw_doorway_portals_3d(
-    mut c: ui.canvas.Ctx,
-    cam: VpCam,
+/// Picks the closest entity (by ray distance) or brush/surface (via BVH raycast) under the cursor.
+pub fn pick_scene_object(
     doc: cbrx.schema.RoomDocument,
-    limit: u64,
-) {
-    let portal_st = stroke_s(ui.Color.srgb(64u8, 224u8, 132u8, 0.92), 2.0)
-    let hw = cbrx.math.DOOR_HALF_WIDTH
-    let dh = cbrx.math.DOOR_HEIGHT
-    let half = cbrx.math.CELL_HALF
-    for side in doc.meta.shape.exit_sides() {
-        let (a, b, d, e) = match side {
-            .North => (
-                cbrx.math.Vec3.new(-hw, 0.0, half),
-                cbrx.math.Vec3.new(-hw, dh, half),
-                cbrx.math.Vec3.new(hw, dh, half),
-                cbrx.math.Vec3.new(hw, 0.0, half),
-            )
-            .South => (
-                cbrx.math.Vec3.new(-hw, 0.0, -half),
-                cbrx.math.Vec3.new(-hw, dh, -half),
-                cbrx.math.Vec3.new(hw, dh, -half),
-                cbrx.math.Vec3.new(hw, 0.0, -half),
-            )
-            .East => (
-                cbrx.math.Vec3.new(half, 0.0, -hw),
-                cbrx.math.Vec3.new(half, dh, -hw),
-                cbrx.math.Vec3.new(half, dh, hw),
-                cbrx.math.Vec3.new(half, 0.0, hw),
-            )
-            .West => (
-                cbrx.math.Vec3.new(-half, 0.0, -hw),
-                cbrx.math.Vec3.new(-half, dh, -hw),
-                cbrx.math.Vec3.new(-half, dh, hw),
-                cbrx.math.Vec3.new(-half, 0.0, hw),
-            )
-        }
-        draw_line_3d(mut c, cam, a, b, portal_st, limit)
-        draw_line_3d(mut c, cam, b, d, portal_st, limit)
-        draw_line_3d(mut c, cam, d, e, portal_st, limit)
-    }
-}
+    rig: CameraRig,
+    local_x: f64,
+    local_y: f64,
+    vp_w: f64,
+    vp_h: f64,
+) -> Option<str> {
+    let ray = camera_screen_ray(rig, local_x, local_y, vp_w, vp_h)
 
-priv fn draw_entities_3d(mut c: ui.canvas.Ctx, cam: VpCam, s: AppState, limit: u64) {
-    let spot_st = stroke_s(ui.Color.srgb(255u8, 214u8, 92u8, 0.90), 1.5)
-    let tube_st = stroke_s(ui.Color.srgb(154u8, 224u8, 255u8, 0.95), 2.4)
-    let probe_st = stroke_s(ui.Color.srgb(56u8, 216u8, 232u8, 0.72), 1.2)
-    let wp_st = stroke_s(ui.Color.srgb(245u8, 198u8, 66u8, 0.95), 1.6)
-    let prop_st = stroke_s(ui.Color.srgb(186u8, 134u8, 255u8, 0.92), 1.6)
-
-    for ent in s.session.doc.entities {
-        if c.len() >= limit { break }
-        match ent.kind {
-            .Spotlight(_) => {
-                let top = ent.pos
-                let tip_y = std.f64.max(12.0, top.y - 120.0)
-                let c0 = cbrx.math.Vec3.new(top.x - 42.0, tip_y, top.z - 42.0)
-                let c1 = cbrx.math.Vec3.new(top.x + 42.0, tip_y, top.z - 42.0)
-                let c2 = cbrx.math.Vec3.new(top.x + 42.0, tip_y, top.z + 42.0)
-                let c3 = cbrx.math.Vec3.new(top.x - 42.0, tip_y, top.z + 42.0)
-                draw_line_3d(mut c, cam, top, c0, spot_st, limit)
-                draw_line_3d(mut c, cam, top, c1, spot_st, limit)
-                draw_line_3d(mut c, cam, top, c2, spot_st, limit)
-                draw_line_3d(mut c, cam, top, c3, spot_st, limit)
-            }
-            .Light(pl) => {
-                if pl.tube_length > 0.01 {
-                    let half_l = 52.0
-                    let yaw_r = cbrx.math.deg_to_rad(pl.tube_yaw)
-                    let dx = std.f64.cos(yaw_r) * half_l
-                    let dz = std.f64.sin(yaw_r) * half_l
-                    let a = cbrx.math.Vec3.new(ent.pos.x - dx, ent.pos.y, ent.pos.z - dz)
-                    let b = cbrx.math.Vec3.new(ent.pos.x + dx, ent.pos.y, ent.pos.z + dz)
-                    draw_line_3d(mut c, cam, a, b, tube_st, limit)
-                } else {
-                    let a = cbrx.math.Vec3.new(ent.pos.x - 18.0, ent.pos.y, ent.pos.z)
-                    let b = cbrx.math.Vec3.new(ent.pos.x + 18.0, ent.pos.y, ent.pos.z)
-                    draw_line_3d(mut c, cam, a, b, spot_st, limit)
-                }
-            }
-            .ReflectionProbe(rp) => {
-                draw_box_wire_3d(mut c, cam, rp.bounds, probe_st, limit)
-            }
-            .Waypoint => {
-                if c.len() + 4u64 <= limit {
-                    if project_3d(cam, ent.pos) is .Some((pt, _)) {
-                        let r: f32 = 6.0
-                        let n = ui.canvas.Pt.new(pt.x, pt.y - r)
-                        let e = ui.canvas.Pt.new(pt.x + r, pt.y)
-                        let so = ui.canvas.Pt.new(pt.x, pt.y + r)
-                        let w = ui.canvas.Pt.new(pt.x - r, pt.y)
-                        c.line(n, e, wp_st)
-                        c.line(e, so, wp_st)
-                        c.line(so, w, wp_st)
-                        c.line(w, n, wp_st)
-                    }
-                }
-            }
-            .PropMesh(_) => {
-                let pb = cbrx.math.Aabb.from_min_max(
-                    cbrx.math.Vec3.new(ent.pos.x - 24.0, ent.pos.y, ent.pos.z - 24.0),
-                    cbrx.math.Vec3.new(ent.pos.x + 24.0, ent.pos.y + 72.0, ent.pos.z + 24.0),
-                )
-                draw_box_wire_3d(mut c, cam, pb, prop_st, limit)
-            }
-            _ => {}
-        }
-    }
-}
-
-priv fn draw_perspective_pane(
-    s: AppState,
-    rect: VpRect,
-    max_tris: u64,
-    stroke_budget: u64,
-    corner_label: str,
-    mut c: ui.canvas.Ctx,
-) {
-    c.set_clip(ui.Rect.new(rect.x, rect.y, rect.w, rect.h))
-    let limit = std.num.min(c.len() + stroke_budget, 254u64)
-    let cam = make_vp_cam(s.cam_pos, s.cam_target, rect)
-    let doc = s.session.doc
-
-    // Hoisted light direction constants (computed once per frame)
-    let key_dir = cbrx.math.Vec3.new(0.38, 0.84, -0.39).normalize()
-    let fill_dir = cbrx.math.Vec3.new(-0.55, 0.28, 0.78).normalize()
-    let col_light_dir = cbrx.math.Vec3.new(0.45, 0.80, -0.38).normalize()
-
-    // 1. Subtle 3D floor grid at Y = 0
-    let grid_st = stroke_s(ui.Color.srgb(58u8, 66u8, 78u8, 0.45), 1.0)
-    let step: i64 = if stroke_budget < 120u64 { 1024 } else { 512 }
-    let g: i64 = -1024
-    while g <= 1024 {
-        let gf = g.to_f64()
-        draw_line_3d(mut c, cam, cbrx.math.Vec3.new(gf, 0.0, -1024.0), cbrx.math.Vec3.new(gf, 0.0, 1024.0), grid_st, limit)
-        draw_line_3d(mut c, cam, cbrx.math.Vec3.new(-1024.0, 0.0, gf), cbrx.math.Vec3.new(1024.0, 0.0, gf), grid_st, limit)
-        g += step
-    }
-
-    // 2. Collect & depth-sort brush triangles from cached CSG faces (zero per-frame CSG)
-    let tris: Vec<DepthTri> = Vec.with_capacity(256)
-    let wire_edges: Vec<WireEdge> = Vec.with_capacity(64)
-    let ceiling_cut = doc.ceiling_height - 4.0
-    let high_overview = s.cam_pos.y > doc.ceiling_height + 60.0
-    let is_col = s.view_shade == .Collision
-    let is_wire = s.view_shade == .Wireframe
-
-    for b in s.cached_brushes {
-        if is_col && !b.solid_collision { continue }
-        if !is_col && !b.visible { continue }
-        if high_overview && !b.aabb.is_empty() && b.aabb.min.y >= ceiling_cut {
+    // 1. Check entities first with a generous 36-unit selection sphere.
+    let best_ent_t: f64 = 1_000_000.0
+    let best_ent_id = ""
+    for e in doc.entities {
+        let to_e = e.pos.sub(ray.origin)
+        let proj = to_e.dot(ray.dir)
+        if proj < 4.0 || proj >= best_ent_t {
             continue
         }
-        let is_sel = !s.selected_id.is_empty() && b.id == s.selected_id
-        for face in b.faces {
-            let n = face.verts.len()
-            if n < 3 { continue }
-            if face.is_removed { continue }
-            if !is_col && face.is_collision_only { continue }
-            // Backface cull relative to camera
-            let to_cam = cam.pos.sub(face.verts[0])
-            if face.normal.dot(to_cam) <= 0.0 { continue }
-
-            // Collect polygon boundary edges ONLY in Wireframe mode or for selected brushes
-            if is_wire || is_sel {
-                for k in 0u64..n {
-                    let next_k = if k + 1u64 < n { k + 1u64 } else { 0u64 }
-                    if project_3d(cam, face.verts[k]) is .Some((pa, _)) {
-                        if project_3d(cam, face.verts[next_k]) is .Some((pb, _)) {
-                            wire_edges.push(WireEdge { a: pa, b: pb, selected: is_sel })
-                        }
-                    }
-                }
-            }
-
-            if !is_wire {
-                let col = shade_cached_face(s.view_shade, face, key_dir, fill_dir, col_light_dir, is_sel)
-                let .Some((p0, z0)) = project_3d(cam, face.verts[0]) else { continue }
-                for k in 1u64..(n - 1) {
-                    let .Some((p1, z1)) = project_3d(cam, face.verts[k]) else { continue }
-                    let .Some((p2, z2)) = project_3d(cam, face.verts[k + 1]) else { continue }
-                    tris.push(DepthTri {
-                        a: p0,
-                        b: p1,
-                        p: p2,
-                        depth: (z0 + z1 + z2) / 3.0,
-                        color: col,
-                    })
-                }
-            }
+        let closest = ray.origin.add(ray.dir.scale(proj))
+        let dist_sq = closest.sub(e.pos).len_sq()
+        if dist_sq <= 36.0 * 36.0 {
+            best_ent_t = proj
+            best_ent_id = e.id.clone()
         }
     }
+    if !best_ent_id.is_empty() {
+        return .Some(best_ent_id)
+    }
 
-    // Sort back-to-front (largest depth drawn first)
-    if !tris.is_empty() {
-        tris.sort_by(cmp_depth_tri)
-        let start_idx: u64 = if tris.len() > max_tris { tris.len() - max_tris } else { 0 }
-        for i in start_idx..tris.len() {
-            if c.tri_len() >= 126u64 { break }
-            let t = tris[i]
-            c.tri_solid(t.a, t.b, t.p, t.color, 0u32)
+    // 2. Raycast against brushes and imported .rmesh raw surfaces.
+    let idx = cbrx.spatial.build_index(doc)
+    if cbrx.spatial.raycast(idx, ray, 8192.0, false) is .Some(hit) {
+        if !hit.source_id.is_empty() {
+            return .Some(hit.source_id)
         }
     }
-
-    // Draw polygon boundary edges (wireframe or selected brush highlight — no interior diagonals)
-    if !wire_edges.is_empty() {
-        let wire_st = stroke_s(ui.Color.srgb(122u8, 212u8, 248u8, 0.85), 1.2)
-        let sel_edge_st = stroke_s(ui.Color.srgb(255u8, 198u8, 72u8, 0.98), 1.8)
-        let edge_limit = if limit > 26u64 { limit - 26u64 } else { limit }
-        for e in wire_edges {
-            if c.len() >= edge_limit { break }
-            let est = if e.selected { sel_edge_st } else { wire_st }
-            c.line(e.a, e.b, est)
-        }
-    }
-
-    // 3. Canonical [-1024..+1024] CB2 cell cage (amber when valid, red on overflow)
-    let fits = s.audit.bounds.is_empty() || s.audit.bounds.fits_cb2_cell(0.5)
-    let cage_col = if fits {
-        ui.Color.srgb(236u8, 168u8, 56u8, 0.62)
-    } else {
-        ui.Color.srgb(242u8, 72u8, 72u8, 0.92)
-    }
-    let cell_aabb = cbrx.math.Aabb.from_min_max(
-        cbrx.math.Vec3.new(-cbrx.math.CELL_HALF, 0.0, -cbrx.math.CELL_HALF),
-        cbrx.math.Vec3.new(cbrx.math.CELL_HALF, doc.ceiling_height, cbrx.math.CELL_HALF),
-    )
-    let label_reserve: u64 = if corner_label.is_empty() { 0u64 } else { 8u64 }
-    let geom_limit = if limit > label_reserve { limit - label_reserve } else { limit }
-    draw_box_wire_3d(mut c, cam, cell_aabb, stroke_s(cage_col, 1.4), geom_limit)
-
-    // 4. Doorway 192x320 green portal frames & entity gizmos
-    draw_doorway_portals_3d(mut c, cam, doc, geom_limit)
-    draw_entities_3d(mut c, cam, s, geom_limit)
-
-    if !corner_label.is_empty() {
-        draw_pane_label(mut c, rect, corner_label, ui.Color.srgb(240u8, 166u8, 56u8, 0.92), limit)
-    }
-    c.clear_clip()
-}
-
-/// Orthographic 2D projection helper (`axis`: 0=Top X/Z, 1=Front X/Y, 2=Side Z/Y).
-priv fn draw_ortho_pane(
-    s: AppState,
-    rect: VpRect,
-    axis: u8,
-    stroke_budget: u64,
-    corner_label: str,
-    mut c: ui.canvas.Ctx,
-) {
-    c.set_clip(ui.Rect.new(rect.x, rect.y, rect.w, rect.h))
-    let limit = std.num.min(c.len() + stroke_budget, 254u64)
-    let label_reserve: u64 = if corner_label.is_empty() { 0u64 } else { 14u64 }
-    let geom_limit = if limit > label_reserve { limit - label_reserve } else { limit }
-
-    let cx = rect.x + rect.w * 0.5
-    let cy = rect.y + rect.h * 0.5
-    let pad_scale = std.f32.min(rect.w, rect.h) * 0.43
-    let world_half: f32 = 1120.0
-    let scale = pad_scale / world_half
-
-    let doc = s.session.doc
-    let grid_st = stroke_s(ui.Color.srgb(52u8, 60u8, 72u8, 0.45), 1.0)
-    let step_w: i64 = if stroke_budget < 80u64 {
-        1024
-    } else if axis == 0u8 {
-        256
-    } else {
-        512
-    }
-    let g: i64 = -1024
-    while g <= 1024 {
-        if c.len() + 2u64 > geom_limit { break }
-        let d = g.to_f32() * scale
-        c.line(ui.canvas.Pt.new(cx + d, cy - pad_scale), ui.canvas.Pt.new(cx + d, cy + pad_scale), grid_st)
-        c.line(ui.canvas.Pt.new(cx - pad_scale, cy + d), ui.canvas.Pt.new(cx + pad_scale, cy + d), grid_st)
-        g += step_w
-    }
-
-    // 2048x2048 CB2 cell boundary box (turns red on overflow)
-    let fits = s.audit.bounds.is_empty() || s.audit.bounds.fits_cb2_cell(0.5)
-    let border_col = if fits {
-        ui.Color.srgb(236u8, 168u8, 56u8, 0.85)
-    } else {
-        ui.Color.srgb(244u8, 68u8, 68u8, 0.96)
-    }
-    let border_st = stroke_s(border_col, 1.8)
-    let half_px = 1024.0 * scale
-    let b_tl = ui.canvas.Pt.new(cx - half_px, cy - half_px)
-    let b_tr = ui.canvas.Pt.new(cx + half_px, cy - half_px)
-    let b_br = ui.canvas.Pt.new(cx + half_px, cy + half_px)
-    let b_bl = ui.canvas.Pt.new(cx - half_px, cy + half_px)
-    draw_line_capped(mut c, b_tl, b_tr, border_st, geom_limit)
-    draw_line_capped(mut c, b_tr, b_br, border_st, geom_limit)
-    draw_line_capped(mut c, b_br, b_bl, border_st, geom_limit)
-    draw_line_capped(mut c, b_bl, b_tl, border_st, geom_limit)
-
-    // Brushes as architectural outlines (from cached AABBs — zero per-frame CSG)
-    let wall_st = stroke_s(ui.Color.srgb(172u8, 206u8, 232u8, 0.86), 1.3)
-    let detail_st = stroke_s(ui.Color.srgb(112u8, 214u8, 198u8, 0.90), 1.4)
-    let sel_st = stroke_s(ui.Color.srgb(255u8, 196u8, 64u8, 0.98), 2.0)
-    let ceiling_cut = doc.ceiling_height - 4.0
-    let brush_limit = if geom_limit > 10u64 { geom_limit - 10u64 } else { geom_limit }
-
-    for b in s.cached_brushes {
-        if c.len() + 4u64 > brush_limit { break }
-        if !b.visible { continue }
-        let ba = b.aabb
-        if ba.is_empty() { continue }
-        if axis == 0u8 && ba.min.y >= ceiling_cut { continue }
-        let (u0, v0, u1, v1) = if axis == 0u8 {
-            (ba.min.x, -ba.max.z, ba.max.x, -ba.min.z)
-        } else if axis == 1u8 {
-            (ba.min.x, -ba.max.y + 320.0, ba.max.x, -ba.min.y + 320.0)
-        } else {
-            (ba.min.z, -ba.max.y + 320.0, ba.max.z, -ba.min.y + 320.0)
-        }
-        let p0 = ui.canvas.Pt.new(cx + u0.to_f32() * scale, cy + v0.to_f32() * scale)
-        let p1 = ui.canvas.Pt.new(cx + u1.to_f32() * scale, cy + v0.to_f32() * scale)
-        let p2 = ui.canvas.Pt.new(cx + u1.to_f32() * scale, cy + v1.to_f32() * scale)
-        let p3 = ui.canvas.Pt.new(cx + u0.to_f32() * scale, cy + v1.to_f32() * scale)
-        let st = if !s.selected_id.is_empty() && b.id == s.selected_id {
-            sel_st
-        } else if b.group != "architecture" {
-            detail_st
-        } else {
-            wall_st
-        }
-        c.line(p0, p1, st)
-        c.line(p1, p2, st)
-        c.line(p2, p3, st)
-        c.line(p3, p0, st)
-    }
-
-    // Doorway green markers in Top-Down view
-    if axis == 0u8 {
-        let door_st = stroke_s(ui.Color.srgb(68u8, 230u8, 138u8, 0.96), 3.0)
-        let dw = cbrx.math.DOOR_HALF_WIDTH.to_f32() * scale
-        for side in doc.meta.shape.exit_sides() {
-            if c.len() >= geom_limit { break }
-            match side {
-                .North => c.line(ui.canvas.Pt.new(cx - dw, cy - half_px), ui.canvas.Pt.new(cx + dw, cy - half_px), door_st)
-                .South => c.line(ui.canvas.Pt.new(cx - dw, cy + half_px), ui.canvas.Pt.new(cx + dw, cy + half_px), door_st)
-                .East => c.line(ui.canvas.Pt.new(cx + half_px, cy - dw), ui.canvas.Pt.new(cx + half_px, cy + dw), door_st)
-                .West => c.line(ui.canvas.Pt.new(cx - half_px, cy - dw), ui.canvas.Pt.new(cx - half_px, cy + dw), door_st)
-            }
-        }
-    }
-
-    // Entities: lights (yellow), waypoints (gold diamond), probes (cyan), props (violet)
-    let light_st = stroke_s(ui.Color.srgb(255u8, 214u8, 84u8, 0.95), 1.8)
-    let wp_st = stroke_s(ui.Color.srgb(245u8, 198u8, 66u8, 0.95), 1.6)
-    let probe_st = stroke_s(ui.Color.srgb(56u8, 216u8, 232u8, 0.85), 1.5)
-    let prop_st = stroke_s(ui.Color.srgb(190u8, 138u8, 255u8, 0.95), 1.8)
-    let tau: f32 = 6.2831853
-
-    for ent in doc.entities {
-        if c.len() >= geom_limit { break }
-        let (eu, ev) = if axis == 0u8 {
-            (ent.pos.x, -ent.pos.z)
-        } else if axis == 1u8 {
-            (ent.pos.x, -ent.pos.y + 320.0)
-        } else {
-            (ent.pos.z, -ent.pos.y + 320.0)
-        }
-        let pt = ui.canvas.Pt.new(cx + eu.to_f32() * scale, cy + ev.to_f32() * scale)
-        match ent.kind {
-            .Spotlight(_) => draw_arc_capped(mut c, pt, 5.0, 0.0, tau, light_st, geom_limit)
-            .Light(_) => draw_arc_capped(mut c, pt, 4.0, 0.0, tau, light_st, geom_limit)
-            .ReflectionProbe(_) => draw_arc_capped(mut c, pt, 6.0, 0.0, tau, probe_st, geom_limit)
-            .Waypoint => {
-                if c.len() + 4u64 <= geom_limit {
-                    c.line(ui.canvas.Pt.new(pt.x, pt.y - 4.0), ui.canvas.Pt.new(pt.x + 4.0, pt.y), wp_st)
-                    c.line(ui.canvas.Pt.new(pt.x + 4.0, pt.y), ui.canvas.Pt.new(pt.x, pt.y + 4.0), wp_st)
-                    c.line(ui.canvas.Pt.new(pt.x, pt.y + 4.0), ui.canvas.Pt.new(pt.x - 4.0, pt.y), wp_st)
-                    c.line(ui.canvas.Pt.new(pt.x - 4.0, pt.y), ui.canvas.Pt.new(pt.x, pt.y - 4.0), wp_st)
-                }
-            }
-            .PropMesh(_) => {
-                if c.len() + 2u64 <= geom_limit {
-                    c.line(ui.canvas.Pt.new(pt.x - 4.0, pt.y - 4.0), ui.canvas.Pt.new(pt.x + 4.0, pt.y + 4.0), prop_st)
-                    c.line(ui.canvas.Pt.new(pt.x + 4.0, pt.y - 4.0), ui.canvas.Pt.new(pt.x - 4.0, pt.y + 4.0), prop_st)
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !corner_label.is_empty() {
-        draw_pane_label(mut c, rect, corner_label, ui.Color.srgb(168u8, 186u8, 212u8, 0.90), limit)
-    }
-    c.clear_clip()
-}
-
-/// Render the active CBRE-EX-BLOOD 3D/2D/Quad viewport into hardware-accelerated D3D12 `ui.canvas.Ctx`.
-pub fn draw_viewport_canvas(s: AppState, mut c: ui.canvas.Ctx) {
-    let w = if c.bounds.w > 1.0 { c.bounds.w } else { 732.0 }
-    let h = if c.bounds.h > 1.0 { c.bounds.h } else { 560.0 }
-    let full = VpRect { x: 0.0, y: 0.0, w, h }
-
-    match s.view_layout {
-        .Perspective3D => {
-            draw_perspective_pane(s, full, 120u64, 250u64, "", mut c)
-        }
-        .TopDown2D => {
-            draw_ortho_pane(s, full, 0u8, 250u64, "TOP", mut c)
-        }
-        .QuadView => {
-            let hw = w * 0.5
-            let hh = h * 0.5
-            let tl = VpRect { x: 0.0, y: 0.0, w: hw, h: hh }
-            let tr_r = VpRect { x: hw, y: 0.0, w: hw, h: hh }
-            let bl = VpRect { x: 0.0, y: hh, w: hw, h: hh }
-            let br = VpRect { x: hw, y: hh, w: hw, h: hh }
-
-            // Fair per-pane stroke quotas (56 + 56 + 56 + 84 = 252 + 2 dividers = 254 <= 256)
-            draw_ortho_pane(s, tl, 0u8, 56u64, "TOP", mut c)
-            draw_ortho_pane(s, tr_r, 1u8, 56u64, "FRONT", mut c)
-            draw_ortho_pane(s, bl, 2u8, 56u64, "SIDE", mut c)
-            draw_perspective_pane(s, br, 120u64, 84u64, "3D", mut c)
-
-            let div_st = stroke_s(ui.Color.srgb(94u8, 108u8, 128u8, 0.90), 1.5)
-            draw_line_capped(mut c, ui.canvas.Pt.new(hw, 0.0), ui.canvas.Pt.new(hw, h), div_st, 256u64)
-            draw_line_capped(mut c, ui.canvas.Pt.new(0.0, hh), ui.canvas.Pt.new(w, hh), div_st, 256u64)
-        }
-    }
+    .None
 }

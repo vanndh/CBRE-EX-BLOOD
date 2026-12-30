@@ -2,7 +2,7 @@ namespace cbrx.acp
 
 priv fn make_test_policy() -> SafetyPolicy {
     SafetyPolicy {
-        project_root: "E:\\04_Projects\\CustomRooms\\my_lcz_mod",
+        project_root: "C:\\Projects\\CustomRooms\\my_lcz_mod",
         readonly_game_roots: [
             "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SCP Containment Breach 2",
             "C:\\CB2Server\\Server\\GFX",
